@@ -13782,7 +13782,13 @@ private extension AppKitSmoke {
 
     private func runSyncScheduleSmoke() async throws {
         let store = SyncServices.store
-        let profile = SyncProfile(name: "Smoke Schedule", left: leftPath, right: rightPath)
+        let source = targetPath.appendingPathComponent("manual-source")
+        let peer = targetPath.appendingPathComponent("manual-peer")
+        for folder in [source, peer] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let survivor = peer.appendingPathComponent("survivor")
+        try Data("keep".utf8).write(to: survivor)
+        var profile = SyncProfile(name: "Smoke Schedule", left: source, right: peer)
+        profile.mode = .mirrorRight
         try store.save(profile)
         guard let menu = application.mainMenu?.items.compactMap(\.submenu).first(where: {
             $0.items.contains { ($0.representedObject as? String) == "utility.synchronizeDirectories" }
@@ -13790,7 +13796,14 @@ private extension AppKitSmoke {
         menu.delegate?.menuNeedsUpdate?(menu)
         guard let item = menu.items.first(where: { $0.identifier?.rawValue == "sync-profiles" })?.submenu?.items.first,
               item.title == profile.name else { throw smokeFailure("Missing saved profile menu") }
-        appDelegate.commandDispatcher.dispatchMenuItem(item)
+        guard let toolbar = appDelegate.window?.toolbar?.items.first(where: {
+            $0.itemIdentifier.rawValue == "utility.synchronizeDirectories"
+        }) as? NSMenuToolbarItem else { throw smokeFailure("Missing sync toolbar menu") }
+        toolbar.menu.delegate?.menuNeedsUpdate?(toolbar.menu)
+        guard let shortcut = toolbar.menu.items.first, shortcut.title == item.title,
+              let invocation = shortcut.representedObject as? CommandMenuInvocation,
+              invocation.payload as? UUID == profile.id else { throw smokeFailure("Missing profile shortcut") }
+        appDelegate.commandDispatcher.dispatchMenuItem(shortcut)
         guard let controller = application.windows.compactMap({ $0.windowController as? SyncWindowController }).first,
               let content = controller.window?.contentView,
               let name = findSmokeView("sync-name", in: content) as? NSTextField, name.stringValue == profile.name,
@@ -13817,6 +13830,28 @@ private extension AppKitSmoke {
         for _ in 0..<100 where applied.isEmpty { await Task.yield() }
         guard applied.count == 1, applied[0].0 == .daily(hour: 9, minute: 15), applied[0].1 == 3,
               try store.automation(profile.id) == nil else { throw smokeFailure("Schedule mock did not receive daily time and delay") }
+
+        guard let policy = findSmokeView("sync-recovery", in: content) as? NSPopUpButton,
+              let folder = findSmokeView("sync-version-folder", in: content) as? NSTextField,
+              let table = findSmokeView("utility-sync-results-table", in: content) as? NSTableView,
+              let execute = findSmokeView("utility-sync-execute", in: content) as? NSButton,
+              policy.indexOfSelectedItem == 0, folder.isEnabled else { throw smokeFailure("Missing version controls") }
+        var manual = profile
+        manual.recoveryPolicy = .permanent
+        policy.selectItem(at: 2)
+        _ = policy.sendAction(policy.action, to: policy.target)
+        controller.show(try DirectorySync().preview(manual, store: store))
+        guard !folder.isEnabled, !execute.isEnabled, table.numberOfRows == 1,
+              let check = table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSButton,
+              check.state == .off else { throw smokeFailure("Removal must require selection") }
+        var warned = false
+        controller.confirmChanges = { alert in
+            warned = alert.buttons.count == 2 && alert.buttons[1].hasDestructiveAction
+            return false
+        }
+        check.performClick(nil)
+        execute.performClick(nil)
+        guard warned, try String(contentsOf: survivor) == "keep" else { throw smokeFailure("Missing permanent deletion warning") }
 
         let mock = SyncProfileStore(directory: targetPath.appendingPathComponent("mock-watch"))
         try mock.save(profile)

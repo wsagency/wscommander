@@ -64,8 +64,10 @@ public struct SyncPreview: Sendable {
 
     public var expiredVersions: Int { expired.count }
     let store: SyncProfileStore
+    let savedProfile: SyncStamp?
     let state: SyncCheckpoint
     let roots: [SyncIdentity]
+    let histories: [SyncHistory]
     let entries: [String: SyncPair]
     let expired: [SyncVersion]
     let vanished: Set<String>
@@ -111,6 +113,8 @@ extension DirectorySync {
         }
         let state = try store.checkpoint(profile)
         guard roots[0] != roots[1], state.roots.isEmpty || state.roots == roots else { throw SyncFailure.unsafeRoots }
+        let histories = try SyncHistory.capture(profile)
+        let savedProfile = try store.checkSavedDestinations(profile, roots: roots, history: histories[0].customFolder)
         let include = SyncPatterns(profile.include), exclude = SyncPatterns(profile.exclude)
         var entries: [String: SyncPair] = [:]
         var ignored = Set<String>()
@@ -272,8 +276,12 @@ extension DirectorySync {
                 return false
             }
         })
-        return SyncPreview(profile: profile, rows: rows, store: store, state: state, roots: roots, entries: entries,
-                           expired: SyncVersion.expired(state.versions, profile: profile, now: Date()), vanished: vanished)
+        let records = state.versions.filter {
+            profile.recoveryPolicy == .versioning && $0.customFolder == histories[$0.left ? 0 : 1].customFolder
+        }
+        return SyncPreview(profile: profile, rows: rows, store: store, savedProfile: savedProfile, state: state, roots: roots,
+                           histories: histories, entries: entries,
+                           expired: SyncVersion.expired(records, profile: profile, now: Date()), vanished: vanished)
     }
 
     static func validPath(_ path: String) -> Bool {

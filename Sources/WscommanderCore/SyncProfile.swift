@@ -9,6 +9,10 @@ public enum SyncMethod: String, Codable, CaseIterable, Sendable {
     case timeAndSize, content, size
 }
 
+public enum SyncRecoveryPolicy: String, Codable, CaseIterable, Sendable {
+    case versioning, trash, permanent
+}
+
 public enum SyncRule: String, Codable, CaseIterable, Sendable {
     case skip, copyRight, copyLeft, removeLeft, removeRight
 }
@@ -29,6 +33,13 @@ public struct SyncProfile: Codable, Equatable, Sendable {
     public var include = ""
     public var exclude = ".DS_Store;.git/;node_modules/"
     public var maximumBytes: Int64?
+    // A missing value in schema 1 profiles and scheduler grants means versioning.
+    private var recovery: SyncRecoveryPolicy?
+    public var recoveryPolicy: SyncRecoveryPolicy {
+        get { recovery ?? .versioning }
+        set { recovery = newValue == .versioning ? nil : newValue }
+    }
+    public var versionFolder: URL?
     public var maximumVersions: Int?
     public var maximumDays: Int?
     public var rules: [SyncCategory: SyncRule] = [.leftOnly: .copyRight, .rightOnly: .copyLeft,
@@ -41,7 +52,9 @@ public struct SyncProfile: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
-        guard [left, right].allSatisfy({ $0.isFileURL && ($0.host ?? "").isEmpty && $0.path.hasPrefix("/") }),
+        guard ([left, right] + [versionFolder].compactMap { $0 }).allSatisfy({
+            $0.isFileURL && ($0.host ?? "").isEmpty && $0.path.hasPrefix("/") && !$0.path.contains("\0")
+        }),
               tolerance.isFinite, tolerance >= 0, maximumBytes ?? 0 >= 0,
               maximumVersions ?? 1 > 0, maximumDays ?? 1 > 0 else { throw SyncFailure.invalidProfile }
     }
@@ -49,7 +62,7 @@ public struct SyncProfile: Codable, Equatable, Sendable {
 
 public enum SyncFailure: Error, Equatable {
     case invalidProfile, unsafeRoots, changed(String), unsupported(String), missingProfile, missingParent(String), busy
-    case hardLinkedTarget(String)
+    case hardLinkedTarget(String), unsafeHistory, recoveryKept(String)
 }
 
 /// Profile documents and their independent, atomically replaced checkpoints live outside both trees.
@@ -62,6 +75,7 @@ public struct SyncProfileStore: Sendable {
         var schema = 1
         let profile: SyncProfile
         var pins: [SyncRootPin]?
+        var versionFolderIdentity: SyncIdentity?
     }
 
     func url(_ id: UUID) -> URL {
@@ -87,7 +101,8 @@ public struct SyncProfileStore: Sendable {
               !overlapsRoots(profile) else { throw SyncFailure.invalidProfile }
         let lock = try acquireLock()
         defer { close(lock) }
-        let document = Document(profile: profile, pins: try? SyncRootPin.capture(profile))
+        let document = Document(profile: profile, pins: try? SyncRootPin.capture(profile),
+                                versionFolderIdentity: try profile.versionFolder.map(SyncHistory.customIdentity))
         try JSONEncoder().encode(document).write(to: url(profile.id), options: .atomic)
     }
 
@@ -97,8 +112,19 @@ public struct SyncProfileStore: Sendable {
         return document.pins
     }
 
+    func checkSavedDestinations(_ profile: SyncProfile, roots: [SyncIdentity], history: SyncIdentity?) throws -> SyncStamp? {
+        let file = url(profile.id)
+        guard let stamp = try SyncStamp.read(file) else { return nil }
+        let document = try JSONDecoder().decode(Document.self, from: Data(contentsOf: file))
+        guard document.profile.left == profile.left, document.profile.right == profile.right,
+              document.pins?.map(\.identity) ?? roots == roots else { throw SyncFailure.unsafeRoots }
+        if let history, document.profile.versionFolder?.path == profile.versionFolder?.path,
+           document.versionFolderIdentity != history { throw SyncFailure.unsafeHistory }
+        return stamp
+    }
+
     func overlapsRoots(_ profile: SyncProfile) -> Bool {
-        let paths = [profile.left, profile.right, directory].map {
+        let paths = ([profile.left, profile.right, directory] + [profile.versionFolder].compactMap { $0 }).map {
             $0.resolvingSymlinksInPath().standardizedFileURL.path.lowercased() + "/"
         }
         return paths.indices.contains { i in paths.indices.contains { j in
@@ -206,6 +232,8 @@ struct SyncVersion: Codable, Sendable {
     let left: Bool
     let date: Date
     let stamp: SyncStamp
+    // Older records always belong to the default history under the affected root.
+    var customFolder: SyncIdentity?
 
     /// Only known records are candidates. Never enumerate a version folder to infer ownership.
     static func expired(_ records: [Self], profile: SyncProfile, now: Date) -> [Self] {

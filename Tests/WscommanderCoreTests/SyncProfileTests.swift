@@ -388,6 +388,230 @@ final class SyncProfileTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: right.appendingPathComponent("rightGone/b").path))
     }
 
+    func testLegacyProfilesDefaultToVersioningAndPoliciesRoundTrip() throws {
+        try store.save(profile)
+        let data = try Data(contentsOf: store.url(profile.id))
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let old = try XCTUnwrap(document["profile"] as? [String: Any])
+        XCTAssertNil(old["recovery"])
+        XCTAssertNil(old["versionFolder"])
+        XCTAssertEqual(try store.profiles().first?.recoveryPolicy, .versioning)
+        for policy in SyncRecoveryPolicy.allCases {
+            profile.recoveryPolicy = policy
+            try store.save(profile)
+            XCTAssertEqual(try store.profiles().first, profile)
+        }
+    }
+
+    func testCustomHistoryStoresRelativePathsAndPrunesOnlyReviewedVersions() async throws {
+        let history = root.appendingPathComponent("History")
+        try write("foreign", "untracked", in: history)
+        profile.mode = .mirrorRight
+        profile.versionFolder = history
+        profile.maximumVersions = 1
+        try store.save(profile)
+        profile = try XCTUnwrap(store.profiles().first)
+        try write("first", "sub/file", in: right)
+        try write("extra", "removed", in: right)
+        try write("second", "sub/file", in: left)
+        try await applyPreview()
+        try write("third", "sub/file", in: left)
+        try await applyPreview()
+        let plan = try preview()
+        XCTAssertEqual(plan.state.versions.count, 3)
+        let expired = try XCTUnwrap(plan.expired.first)
+        XCTAssertEqual(expired.path, "sub/file")
+        XCTAssertTrue(expired.folder.contains("T"))
+        XCTAssertEqual(try read(expired.folder + "/sub/file", in: history), "first")
+        let removed = try XCTUnwrap(plan.state.versions.first { $0.path == "removed" })
+        XCTAssertEqual(try read(removed.folder + "/removed", in: history), "extra")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: right.appendingPathComponent(DirectorySync.historyName).path))
+        let bin = root.appendingPathComponent("mock-trash")
+        let pruning = DirectorySync { try FileManager.default.moveItem(at: $0, to: bin) }
+        try await pruning.apply(plan, selecting: [], prune: true)
+        XCTAssertEqual(try read("mock-trash", in: root), "first")
+        XCTAssertEqual(try read("untracked", in: history), "foreign")
+        XCTAssertEqual(try preview().expiredVersions, 0)
+        XCTAssertEqual(try store.checkpoint(profile).versions.count, 2)
+    }
+
+    func testChangingHistoryNeverRedirectsPruningOrTrashesChangedFiles() async throws {
+        let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
+        for folder in [first, second] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false) }
+        profile.mode = .mirrorRight
+        profile.versionFolder = first
+        profile.maximumVersions = 1
+        try store.save(profile)
+        try write("original", "x", in: right)
+        for value in ["second", "third"] {
+            try write(value, "x", in: left)
+            try await applyPreview()
+        }
+        let record = try XCTUnwrap(preview().expired.first)
+        profile.versionFolder = second
+        try store.save(profile)
+        XCTAssertEqual(try preview().expiredVersions, 0)
+        profile.versionFolder = first
+        try store.save(profile)
+        let plan = try preview()
+        try write("changed", record.folder + "/x", in: first)
+        let guarded = DirectorySync { _ in XCTFail("trashed an edited version") }
+        do { try await guarded.apply(plan, selecting: [], prune: true); XCTFail("pruned changed history") }
+        catch SyncFailure.changed {}
+        XCTAssertEqual(try read(record.folder + "/x", in: first), "changed")
+        XCTAssertEqual(try store.checkpoint(profile).versions.count, 2)
+    }
+
+    func testDestructivePoliciesRejectHardLinksAndChangedTargetsBeforeAnyWrite() async throws {
+        profile.mode = .mirrorRight
+        let guarded = DirectorySync { _ in XCTFail("trashed an unverified target") }
+        try write("addition", "added", in: left)
+        try write("old", "extra", in: right)
+        try FileManager.default.linkItem(at: right.appendingPathComponent("extra"), to: root.appendingPathComponent("alias"))
+        for policy in [SyncRecoveryPolicy.trash, .permanent] {
+            profile.recoveryPolicy = policy
+            do { try await guarded.apply(preview(), selecting: ["extra", "added"]); XCTFail("accepted hard link") }
+            catch SyncFailure.hardLinkedTarget {}
+            XCTAssertEqual(try read("extra", in: right), "old")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: right.appendingPathComponent("added").path))
+        }
+    }
+
+    func testHistoryCannotOverlapRootsOrStoreOrChangeAfterSaveOrPreview() async throws {
+        profile.mode = .mirrorRight
+        try write("keep", "remove", in: right)
+        try write("addition", "add", in: left)
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: right)
+        for url in [root, left, right, right.appendingPathComponent("nested"), store.directory,
+                    store.directory.appendingPathComponent("nested"), link, root.appendingPathComponent("missing")] {
+            profile.versionFolder = url
+            XCTAssertThrowsError(try preview())
+            XCTAssertThrowsError(try store.save(profile))
+        }
+        let history = root.appendingPathComponent("history")
+        try FileManager.default.createDirectory(at: history, withIntermediateDirectories: false)
+        profile.versionFolder = history
+        try store.save(profile)
+        let stale = try preview()
+        try FileManager.default.moveItem(at: history, to: root.appendingPathComponent("original"))
+        try FileManager.default.createDirectory(at: history, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try preview())
+        do { try await engine.apply(stale, selecting: ["add", "remove"]); XCTFail("used a new history") }
+        catch SyncFailure.unsafeHistory {}
+        XCTAssertEqual(try read("remove", in: right), "keep")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: right.appendingPathComponent("add").path))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: history.path).isEmpty)
+    }
+
+    func testResavedPolicyInvalidatesDestructivePreviewAndReplacedRootIsRefused() async throws {
+        profile.mode = .mirrorRight
+        profile.recoveryPolicy = .permanent
+        try store.save(profile)
+        try write("keep", "remove", in: right)
+        let plan = try preview()
+        profile.recoveryPolicy = .versioning
+        try store.save(profile)
+        do { try await engine.apply(plan, selecting: ["remove"]); XCTFail("applied stale policy") }
+        catch SyncFailure.changed {}
+        XCTAssertEqual(try read("remove", in: right), "keep")
+        try FileManager.default.moveItem(at: right, to: root.appendingPathComponent("prior"))
+        try FileManager.default.createDirectory(at: right, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try preview()) { XCTAssertEqual($0 as? SyncFailure, .unsafeRoots) }
+    }
+
+    func testDefaultHistoryAppearingAfterPreviewIsNotTrusted() async throws {
+        profile.mode = .mirrorRight
+        try write("keep", "remove", in: right)
+        let stale = try preview()
+        try FileManager.default.createDirectory(at: right.appendingPathComponent(DirectorySync.historyName),
+                                                withIntermediateDirectories: false)
+        do { try await engine.apply(stale, selecting: ["remove"]); XCTFail("used unexpected history") }
+        catch SyncFailure.unsafeHistory {}
+        XCTAssertEqual(try read("remove", in: right), "keep")
+    }
+
+    func testTrashPolicyUsesOriginalNamesForReplacementsRemovalsAndEmptyFolders() async throws {
+        profile.mode = .mirrorRight
+        profile.recoveryPolicy = .trash
+        try store.save(profile)
+        let bin = root.appendingPathComponent("mock-trash")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: false)
+        let trash = DirectorySync { try FileManager.default.moveItem(at: $0, to: bin.appendingPathComponent($0.lastPathComponent)) }
+        try write("new", "file", in: left)
+        try write("old", "file", in: right)
+        try write("extra", "folder/extra", in: right)
+        let plan = try preview()
+        do { try await trash.apply(plan, selecting: ["folder"]); XCTFail("trashed unchecked child") }
+        catch SyncFailure.changed {}
+        XCTAssertEqual(try read("folder/extra", in: right), "extra")
+        try await trash.apply(plan, selecting: ["file", "folder", "folder/extra"])
+        XCTAssertEqual(try read("file", in: right), "new")
+        XCTAssertEqual(try read("file", in: bin), "old")
+        XCTAssertEqual(try read("extra", in: bin), "extra")
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: bin.appendingPathComponent("folder").path).isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: right.path), ["file"])
+        XCTAssertTrue(try store.checkpoint(profile).versions.isEmpty)
+    }
+
+    func testTrashFailureRollsBackSwapAndDoesNotAdvanceCheckpoint() async throws {
+        profile.recoveryPolicy = .trash
+        try twoWay()
+        try write("before", "item", in: left)
+        try await applyPreview()
+        let previous = try store.checkpoint(profile)
+        try write("after", "item", in: left)
+        let trash = DirectorySync { _ in throw CocoaError(.fileWriteNoPermission) }
+        do { try await trash.apply(preview(), selecting: ["item"]); XCTFail("ignored Trash failure") }
+        catch CocoaError.fileWriteNoPermission {}
+        XCTAssertEqual(try read("item", in: right), "before")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: right.path), ["item"])
+        XCTAssertEqual(try store.checkpoint(profile).revision, previous.revision)
+        try FileManager.default.removeItem(at: left.appendingPathComponent("item"))
+        do { try await trash.apply(preview(), selecting: ["item"]); XCTFail("fell back to permanent deletion") }
+        catch CocoaError.fileWriteNoPermission {}
+        XCTAssertEqual(try read("item", in: right), "before")
+    }
+
+    func testFailedTrashKeepsBothChangedDestinationAndRecovery() async throws {
+        profile.recoveryPolicy = .trash
+        profile.mode = .mirrorRight
+        try write("new", "file", in: left)
+        try write("old", "file", in: right)
+        let file = right.appendingPathComponent("file")
+        let trash = DirectorySync { _ in
+            try Data("edited after swap".utf8).write(to: file)
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        do { try await trash.apply(preview(), selecting: ["file"]); XCTFail("lost original") }
+        catch SyncFailure.recoveryKept(let path) {
+            XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "old")
+        }
+        XCTAssertEqual(try read("file", in: right), "edited after swap")
+    }
+
+    func testPermanentOnlyRemovesConfirmedUnchangedTargets() async throws {
+        profile.mode = .mirrorLeft
+        profile.recoveryPolicy = .permanent
+        try store.save(profile)
+        try write("old", "file", in: left)
+        try write("new", "file", in: right)
+        try write("keep", "folder/child", in: left)
+        try write("remove", "extra", in: left)
+        let stale = try preview()
+        try write("changed", "extra", in: left)
+        do { try await engine.apply(stale, selecting: ["file", "extra"]); XCTFail("accepted changed target") }
+        catch SyncFailure.changed {}
+        XCTAssertEqual(try read("file", in: left), "old")
+        try await applyPreview(["file", "extra"])
+        XCTAssertEqual(try read("file", in: left), "new")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: left.path).sorted(), ["file", "folder"])
+        do { try await applyPreview(["folder"]); XCTFail("removed unchecked child") }
+        catch is CorePOSIXError {}
+        XCTAssertEqual(try read("folder/child", in: left), "keep")
+        XCTAssertTrue(try store.checkpoint(profile).versions.isEmpty)
+    }
+
     func testMalformedCheckpointAndUnsafeRootsFailClosed() throws {
         try twoWay()
         try Data("bad".utf8).write(to: store.checkpointURL(profile))

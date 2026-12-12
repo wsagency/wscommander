@@ -72,6 +72,33 @@ final class SyncAutomationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.checkpointURL(profile).path))
     }
 
+    func testNoManualPolicyCanAuthorizeUnattendedDestruction() async throws {
+        profile.mode = .mirrorRight
+        let extra = right.appendingPathComponent("extra")
+        try Data("keep".utf8).write(to: extra)
+        try Data("add".utf8).write(to: left.appendingPathComponent("addition"))
+        for policy in SyncRecoveryPolicy.allCases {
+            profile.recoveryPolicy = policy
+            try store.save(profile)
+            try scheduler.configure(profile, schedule: .interval(minutes: 10), debounce: 4)
+            let approval = try XCTUnwrap(store.automation(profile.id))
+            for trigger in [SyncTrigger.command, .schedule(approval.token), .watch(approval.token)] {
+                let result = await runner.run(name: profile.name, trigger: trigger)
+                XCTAssertEqual(result, .failure(.needsReview))
+            }
+            XCTAssertEqual(try String(contentsOf: extra), "keep")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: right.path), ["extra"])
+            try scheduler.configure(profile, schedule: .off, debounce: nil)
+        }
+        try FileManager.default.removeItem(at: extra)
+        let addition = await runner.run(name: profile.name)
+        XCTAssertEqual(addition, .success(1))
+        try Data("changed".utf8).write(to: left.appendingPathComponent("addition"))
+        let replacement = await runner.run(name: profile.name)
+        XCTAssertEqual(replacement, .failure(.needsReview))
+        XCTAssertEqual(try String(contentsOf: right.appendingPathComponent("addition")), "add")
+    }
+
     func testMissingMountAndReplacedRootBeforeFirstRun() async throws {
         let ghost = SyncProfile(name: "ghost", left: left, right: URL(fileURLWithPath: "/Volumes/Unplugged/Photos"))
         XCTAssertThrowsError(try SyncRootPin.capture(ghost, volumes: [

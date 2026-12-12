@@ -214,7 +214,9 @@ public struct SyncExecutionReport: Sendable {
 
 /// Compares two directory trees and creates non-destructive copy plans.
 public struct DirectorySync: Sendable {
-    public init() {}
+    let trashOverride: (@Sendable (URL) throws -> Void)?
+    public init() { trashOverride = nil }
+    init(trash: @escaping @Sendable (URL) throws -> Void) { trashOverride = trash }
 
     /// Resolves each root alias, but skips symlinks encountered inside the trees.
     /// Inaccessible directories are reported without aborting the comparison.

@@ -15,19 +15,29 @@ extension DirectorySync {
         try Task.checkCancellation()
         let lock = try plan.store.acquireLock()
         defer { close(lock) }
-        return try await applyLocked(plan, selecting: paths, prune: prune, validate: {})
+        return try await applyLocked(plan, selecting: paths, prune: prune, additionsOnly: false, validate: {})
     }
 
     /// The headless runner takes the same lock before preview to cover the entire run.
-    func applyLocked(_ plan: SyncPreview, selecting paths: Set<String>, prune: Bool,
+    func applyLocked(_ plan: SyncPreview, selecting paths: Set<String>, prune: Bool, additionsOnly: Bool,
                      validate: () throws -> Void) async throws -> Int {
         try validate()
         let profile = plan.profile
         guard try plan.store.checkpoint(profile).revision == plan.state.revision,
               !plan.store.overlapsRoots(profile) else { throw SyncFailure.changed(profile.name) }
         let selected = plan.rows.filter { $0.selected(by: paths) && $0.action != .skip }
+        guard !additionsOnly || (!prune && !selected.contains(where: \.replacesOrRemoves)) else {
+            throw SyncRunError.needsReview
+        }
+        var histories = plan.histories
         let selectedPaths = Set(selected.map(\.path))
-        let saved = try plan.store.profiles().contains { $0.id == profile.id }
+        let saved = plan.savedProfile != nil
+        func checkProfile() throws {
+            guard try SyncStamp.read(plan.store.url(profile.id)) == plan.savedProfile else {
+                throw SyncFailure.changed(profile.name)
+            }
+        }
+        try checkProfile()
         var state = plan.state
         state.roots = plan.roots
         // Recovery records must survive an interrupted run. Keep the new two-way baseline
@@ -45,6 +55,7 @@ extension DirectorySync {
         func check(_ row: SyncRow) throws {
             try Task.checkCancellation()
             try validate()
+            try checkProfile()
             for (side, root) in roots.enumerated() {
                 guard try SyncStamp.read(root)?.identity == plan.roots[side] else { throw SyncFailure.unsafeRoots }
                 var path = ""
@@ -64,6 +75,10 @@ extension DirectorySync {
         // Check the entire selection before any write, then again at each commit point.
         for row in selected {
             try check(row)
+            if row.replacesOrRemoves && !row.pair.isDirectory && profile.recoveryPolicy == .versioning {
+                let side = row.writesLeft ? 0 : 1
+                try histories[side].validate(on: plan.roots[side].device)
+            }
             let parent = (row.path as NSString).deletingLastPathComponent
             if !parent.isEmpty && !selectedPaths.contains(parent) {
                 if (row.action == .copyLeft && expected[parent]?.left == nil)
@@ -95,27 +110,50 @@ extension DirectorySync {
             let parent = destination.deletingLastPathComponent()
             guard try SyncStamp.read(parent)?.identity.directory == true else { throw SyncFailure.changed(parent.path) }
 
-            if row.pair.isDirectory {
+            let side = left ? 0 : 1
+            let device = plan.roots[side].device
+            if remove, let old, profile.recoveryPolicy == .trash {
+                try await trash(destination, expected: old)
+            } else if row.pair.isDirectory {
                 if remove {
                     // rmdir is deliberately non-recursive and fails closed if anything remains.
                     guard rmdir(destination.path) == 0 else { throw CorePOSIXError(code: errno, path: row.path) }
                 } else {
                     try await FileOperationQueue(operations: LocalFileOperations()).performSyncStep(.createDirectory(at: destination), path: row.path)
                 }
+            } else if remove && profile.recoveryPolicy == .permanent {
+                try check(row)
+                guard unlink(destination.path) == 0 else { throw CorePOSIXError(code: errno, path: row.path) }
             } else {
                 let date = Date()
                 let folder = date.ISO8601Format().replacingOccurrences(of: ":", with: "-") + "_" + UUID().uuidString
                 let stage: URL
-                if old != nil {
-                    stage = try versionPath(root: root, folder: folder, path: row.path, create: true)
+                let versioning = old != nil && profile.recoveryPolicy == .versioning
+                let temporary = parent.appendingPathComponent(Self.stagingPrefix + UUID().uuidString)
+                if versioning {
+                    stage = try histories[side].versionPath(folder: folder, path: row.path, on: device, create: true)
+                } else if old != nil {
+                    // Preserve the leaf name in the Trash, even when replacing a file.
+                    guard mkdir(temporary.path, 0o700) == 0 else { throw CorePOSIXError(code: errno, path: temporary.path) }
+                    stage = temporary.appendingPathComponent(destination.lastPathComponent)
                 } else {
-                    stage = parent.appendingPathComponent(Self.stagingPrefix + UUID().uuidString)
+                    stage = temporary
+                }
+                let stageParent = stage.deletingLastPathComponent()
+                guard let parentID = try SyncStamp.read(stageParent)?.identity, parentID.directory,
+                      parentID.device == device else { throw SyncFailure.changed(stageParent.path) }
+                func checkStageParent() throws {
+                    guard try SyncStamp.read(stageParent)?.identity == parentID else { throw SyncFailure.changed(stageParent.path) }
+                    if versioning {
+                        _ = try histories[side].versionPath(folder: folder, path: row.path, on: device, create: false)
+                    }
                 }
                 var stagedIdentity: StagedEntry.Identity?
                 var installed = false
                 defer {
-                    if !installed, let stagedIdentity {
-                        _ = StagedEntry.remove(stage, created: stagedIdentity)
+                    if (try? SyncStamp.read(stageParent)?.identity) == parentID {
+                        if !installed, let stagedIdentity { _ = StagedEntry.remove(stage, created: stagedIdentity) }
+                        if old != nil && !versioning { _ = rmdir(stageParent.path) }
                     }
                 }
                 if !remove {
@@ -138,11 +176,7 @@ extension DirectorySync {
                     stagedIdentity = identity
                 }
                 try check(row)
-                if old != nil {
-                    guard try versionPath(root: root, folder: folder, path: row.path, create: false) == stage else {
-                        throw SyncFailure.changed(stage.path)
-                    }
-                }
+                try checkStageParent()
                 if remove {
                     guard renamex_np(destination.path, stage.path, UInt32(RENAME_EXCL)) == 0 else {
                         throw CorePOSIXError(code: errno, path: row.path)
@@ -154,22 +188,51 @@ extension DirectorySync {
                         throw SyncFailure.changed(stage.path)
                     }
                     try check(row)
+                    try checkStageParent()
                     var expectedCopy = copy
                     expectedCopy.digest = nil
                     guard try SyncStamp.read(stage) == expectedCopy else { throw SyncFailure.changed(stage.path) }
-                    // The exchange itself retains the previous file at the timestamped recovery
-                    // path. Never fall back to deleting the target if the volume lacks atomic swap.
+                    // The exchange retains the previous file until the selected policy can
+                    // finish. Never delete the target first on a volume without atomic swap.
                     guard renamex_np(stage.path, destination.path, UInt32(old == nil ? RENAME_EXCL : RENAME_SWAP)) == 0 else {
                         throw CorePOSIXError(code: errno, path: stage.path)
                     }
                 }
                 installed = true
                 if let old {
-                    guard let displaced = try SyncStamp.read(stage), displaced.identity == old.identity else {
+                    try checkStageParent()
+                    guard let displaced = try SyncStamp.read(stage, requireSingleLink: true),
+                          displaced.identity == old.identity, displaced.size == old.size, displaced.modified == old.modified else {
                         throw SyncFailure.changed(stage.path)
                     }
-                    state.versions.append(SyncVersion(folder: folder, path: row.path, left: left, date: date, stamp: displaced))
-                    try persist()
+                    if versioning {
+                        state.versions.append(SyncVersion(folder: folder, path: row.path, left: left, date: date,
+                                                          stamp: displaced, customFolder: histories[side].customFolder))
+                        try persist()
+                    } else {
+                        guard let stagedIdentity, StagedEntry.identity(at: destination) == stagedIdentity,
+                              let replacement = try SyncStamp.read(destination) else { throw SyncFailure.recoveryKept(stage.path) }
+                        do {
+                            try Task.checkCancellation()
+                            if profile.recoveryPolicy == .trash {
+                                try await trash(stage, expected: displaced)
+                            } else {
+                                guard try SyncStamp.read(stage) == displaced else { throw SyncFailure.changed(stage.path) }
+                                guard unlink(stage.path) == 0 else { throw CorePOSIXError(code: errno, path: stage.path) }
+                            }
+                        } catch {
+                            // Reverse the exchange only while both names still hold our files.
+                            // Otherwise keep the displaced bytes and report the recovery path.
+                            guard (try? SyncStamp.read(stageParent)?.identity) == parentID,
+                                  (try? SyncStamp.read(stage)) == displaced,
+                                  (try? SyncStamp.read(destination)) == replacement,
+                                  renamex_np(stage.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
+                                throw SyncFailure.recoveryKept(stage.path)
+                            }
+                            installed = false
+                            throw error
+                        }
+                    }
                 }
             }
             let current = try SyncStamp.read(destination, hash: profile.mode == .twoWay)
@@ -187,14 +250,15 @@ extension DirectorySync {
         if prune {
             for record in plan.expired {
                 try Task.checkCancellation()
+                try checkProfile()
                 let side = record.left ? 0 : 1
                 guard try SyncStamp.read(roots[side])?.identity == plan.roots[side],
                       !record.stamp.identity.directory else { throw SyncFailure.unsafeRoots }
-                let file = try versionPath(root: roots[side], folder: record.folder, path: record.path, create: false)
+                let file = try histories[side].versionPath(folder: record.folder, path: record.path,
+                                                           on: plan.roots[side].device, create: false)
                 if let current = try SyncStamp.read(file) {
                     guard current == record.stamp else { throw SyncFailure.changed(file.path) }
-                    try await FileOperationQueue(operations: LocalFileOperations()).performSyncStep(.trash(sources: [file], protecting: ProtectedLocations()),
-                                                    path: file.path, expectedVersion: record.stamp, url: file)
+                    try await trash(file, expected: record.stamp)
                 }
                 state.versions.removeAll { $0.folder == record.folder }
                 try persist()
@@ -202,24 +266,30 @@ extension DirectorySync {
         }
         try Task.checkCancellation()
         try validate()
+        try checkProfile()
         state.common = nextCommon
         try persist()
         return completed
     }
 
-    private func versionPath(root: URL, folder: String, path: String, create: Bool) throws -> URL {
-        guard Self.validPath(path), Self.validPath(folder), !folder.contains("/"),
-              UUID(uuidString: String(folder.suffix(36))) != nil else { throw SyncFailure.invalidProfile }
-        var result = root
-        let components = [Self.historyName, folder] + path.split(separator: "/").dropLast().map(String.init)
-        for (index, component) in components.enumerated() {
-            result.appendPathComponent(component, isDirectory: true)
-            if create && mkdir(result.path, 0o700) != 0 && (index != 0 || errno != EEXIST) {
-                throw CorePOSIXError(code: errno, path: result.path)
-            }
-            guard try SyncStamp.read(result)?.identity.directory == true else { throw SyncFailure.changed(result.path) }
+    private func trash(_ url: URL, expected: SyncStamp) async throws {
+        try Task.checkCancellation()
+        try ProtectedLocations().validate(url)
+        var version = expected
+        version.digest = nil
+        guard Self.canTrash(url, version) else { throw SyncFailure.changed(url.path) }
+        if let trashOverride {
+            try trashOverride(url)
+        } else {
+            try await FileOperationQueue(operations: LocalFileOperations()).performSyncStep(
+                .trash(sources: [url], protecting: ProtectedLocations()), path: url.path, expectedVersion: version, url: url
+            )
         }
-        return result.appendingPathComponent((path as NSString).lastPathComponent)
+    }
+
+    fileprivate static func canTrash(_ url: URL, _ expected: SyncStamp) -> Bool {
+        guard (try? SyncStamp.read(url, requireSingleLink: true)) == expected else { return false }
+        return !expected.identity.directory || (try? FileManager.default.contentsOfDirectory(atPath: url.path).isEmpty) == true
     }
 }
 
@@ -229,7 +299,7 @@ private extension FileOperationQueue {
         try Task.checkCancellation()
         let id = enqueue(operation, id: UUID(), mayStart: {
             guard let expectedVersion, let url else { return true }
-            return (try? SyncStamp.read(url)) == expectedVersion
+            return DirectorySync.canTrash(url, expectedVersion)
         })
         await withTaskCancellationHandler {
             await waitUntilFinished(id)

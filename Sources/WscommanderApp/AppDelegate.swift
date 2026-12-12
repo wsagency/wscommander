@@ -3158,7 +3158,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let id = CommandID(itemIdentifier.rawValue)
         guard let definition = commandRegistry.command(id: id) else { return nil }
         let title = String(localized: String.LocalizationValue(definition.titleKey))
-        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        let item: NSToolbarItem
+        if id == "utility.synchronizeDirectories" {
+            let sync = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            sync.menu = commandMenuBuilder.syncToolbarMenu()
+            item = sync
+        } else {
+            item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        }
         item.label = title
         item.paletteLabel = title
         if let symbol = definition.symbolName,

@@ -181,7 +181,7 @@ public enum BuiltInCommands {
     public static let toolbarOrder: [BuiltInToolbarItem] = [
         .command("navigation.back"), .command("navigation.forward"), .command("navigation.refresh"),
         .paneViewModes, .command("pane.newTab"), .command("search.find"), .command("file.batchRename"),
-        .command("window.showOperations"), .command("view.toggleHiddenFiles"), .command("pane.swap")
+        .command("utility.synchronizeDirectories"), .command("window.showOperations"), .command("view.toggleHiddenFiles"), .command("pane.swap")
     ]
     public static let toolbarViewModesIdentifier = "pane.viewModes"
     public static let toolbarViewModeCommandIDs: [CommandID] = ["view.modeFull", "view.modeBrief", "view.modeThumbnails"]
@@ -307,7 +307,8 @@ public enum BuiltInCommands {
         command("utility.createHardLink", "Create Hard Link…", .utilities, app, menu: ["Files"]),
         command("utility.encodeFile", "Encode File…", .utilities, app, menu: ["Files"]),
         command("utility.decodeFile", "Decode File…", .utilities, app, menu: ["Files"]),
-        command("utility.synchronizeDirectories", "Synchronize Directories…", .utilities, app, menu: ["Commands"]),
+        command("utility.synchronizeDirectories", "Synchronize Directories…", .utilities, [.menu, .toolbar, .palette],
+                menu: ["Commands"], symbolName: "arrow.triangle.2.circlepath"),
         command("utility.findDuplicates", "Find Duplicate Files…", .utilities, app, menu: ["Commands"]),
         command("utility.uninstallApplication", "Uninstall Application…", .utilities, app, menu: ["Commands"]),
         command("utility.safeCleaner", "Safe Cleaner & Project Purge…", .utilities, app, menu: ["Commands"]),

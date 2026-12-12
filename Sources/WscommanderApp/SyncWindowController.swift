@@ -24,6 +24,9 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private let include = NSTextField()
     private let exclude = NSTextField()
     private let size = NSTextField()
+    private let recovery = NSPopUpButton()
+    private let versionFolder = NSTextField()
+    private let chooseFolder = NSButton()
     private let versions = NSTextField()
     private let days = NSTextField()
     private let custom = NSStackView()
@@ -43,6 +46,7 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private let saveSchedule = NSButton()
     typealias Configure = (SyncProfileStore, SyncProfile, SyncSchedule, Int?) async throws -> Void
     var configureAutomation: Configure = SyncServices.configure
+    var confirmChanges: (NSAlert) -> Bool = { $0.runModal() == .alertSecondButtonReturn }
     var confirmAutomation: (NSAlert) -> Bool = { $0.runModal() == .alertSecondButtonReturn }
 
     static func open(left: URL, right: URL, store: SyncProfileStore, profileID: UUID? = nil, refresh: @escaping () -> Void) {
@@ -153,9 +157,18 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
             label(maximum), field(size, maximum, 118))
         include.setAccessibilityLabel(String(localized: "Include"))
         exclude.setAccessibilityLabel(String(localized: "Exclude"))
+        let policyLabel = String(localized: "Replaced and removed files")
+        recovery.addItems(withTitles: SyncRecoveryPolicy.allCases.map(\.title))
+        setup(recovery, policyLabel, #selector(invalidate))
+        recovery.setAccessibilityIdentifier("sync-recovery")
+        versionFolder.setAccessibilityIdentifier("sync-version-folder")
+        setup(chooseFolder, String(localized: "Choose Folder…"), #selector(chooseVersionFolder))
+        row(label(policyLabel), recovery, field(versionFolder, String(localized: "Version folder"), 300), chooseFolder)
+        versionFolder.placeholderString = ".wscommander-versions"
+        versionFolder.toolTip = String(localized: "Leave blank to keep versions under each affected folder.")
         let keep = String(localized: "Max versions"), age = String(localized: "Max days")
         row(label(keep), field(versions, keep, 85), label(age), field(days, age, 85),
-            label(String(localized: "Blank limits keep all versions in .wscommander-versions.")))
+            label(String(localized: "Blank limits keep all versions.")))
         let scheduleLabel = String(localized: "Schedule")
         let delayLabel = String(localized: "Delay in seconds")
         schedule.addItems(withTitles: [String(localized: "Off"), String(localized: "Every (minutes)"), String(localized: "Daily at")])
@@ -255,6 +268,8 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         include.stringValue = p.include
         exclude.stringValue = p.exclude
         size.stringValue = p.maximumBytes.map(String.init) ?? ""
+        recovery.selectItem(at: SyncRecoveryPolicy.allCases.firstIndex(of: p.recoveryPolicy)!)
+        versionFolder.stringValue = p.versionFolder?.path ?? ""
         versions.stringValue = p.maximumVersions.map(String.init) ?? ""
         days.stringValue = p.maximumDays.map(String.init) ?? ""
         for (category, popup) in rules {
@@ -326,6 +341,17 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         }
     }
 
+    @objc private func chooseVersionFolder() {
+        let panel = NSOpenPanel()
+        panel.title = String(localized: "Version folder")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        versionFolder.stringValue = url.path
+        invalidate()
+    }
+
     private func settings() throws -> SyncProfile {
         var p = selectedProfile
         p.name = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -342,8 +368,15 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
             return value
         }
         p.maximumBytes = try limit(size).map(Int64.init)
-        p.maximumVersions = try limit(versions)
-        p.maximumDays = try limit(days)
+        p.recoveryPolicy = SyncRecoveryPolicy.allCases[recovery.indexOfSelectedItem]
+        let versioning = p.recoveryPolicy == .versioning
+        let folder = versionFolder.stringValue
+        if versioning && !folder.isEmpty {
+            guard folder.hasPrefix("/") else { throw SyncFailure.unsafeHistory }
+            p.versionFolder = URL(fileURLWithPath: folder, isDirectory: true)
+        } else { p.versionFolder = nil }
+        p.maximumVersions = versioning ? try limit(versions) : nil
+        p.maximumDays = versioning ? try limit(days) : nil
         for (category, popup) in rules {
             let choice = (popup.selectedItem?.representedObject as? String).flatMap(SyncRule.init)
             if choice != .skip || p.rules[category] != nil { p.rules[category] = choice }
@@ -368,6 +401,8 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
     func controlTextDidChange(_ obj: Notification) { invalidate() }
     @objc private func invalidate() {
         updateAutomation()
+        let versioning = recovery.indexOfSelectedItem == SyncRecoveryPolicy.allCases.firstIndex(of: .versioning)
+        for control in [versionFolder, chooseFolder, versions, days] as [NSControl] { control.isEnabled = versioning }
         custom.isHidden = mode.indexOfSelectedItem != SyncMode.allCases.firstIndex(of: .custom)
         plan = nil
         checked.removeAll()
@@ -481,15 +516,33 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         guard let plan, work == nil, (try? settings()) == plan.profile else { invalidate(); return }
         let selected = selection
         let pruning = prune.isEnabled && prune.state == .on
-        if pruning || visible.contains(where: { selected.contains($0.path) && $0.replacesOrRemoves }) {
+        let destructive = visible.filter { selected.contains($0.path) && $0.replacesOrRemoves }
+        if pruning || !destructive.isEmpty {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = String(localized: "Apply the selected replacements and removals?")
-            alert.informativeText = String(localized: "Previous files move to .wscommander-versions in the affected folder. Only empty folders can be removed.")
-            if pruning { alert.informativeText += "\n" + String(localized: "Expired versions will move to the Trash.") }
+            let removed = destructive.filter { $0.action == .removeLeft || $0.action == .removeRight }.count
+            let replaced = destructive.count - removed
+            var details = [paths.stringValue, String(localized: "Replacements: \(replaced) · Removals: \(removed)")]
+            let policy = plan.profile.recoveryPolicy
+            switch policy {
+            case .versioning:
+                if let folder = plan.profile.versionFolder {
+                    details.append(String(localized: "Previous files move to \(folder.path). Only empty folders can be removed."))
+                } else {
+                    details.append(String(localized: "Previous files move to .wscommander-versions in the affected folder. Only empty folders can be removed."))
+                }
+            case .trash:
+                details.append(String(localized: "Previous files and empty folders move to the Trash. If Trash is unavailable, sync stops."))
+            case .permanent:
+                details.append(String(localized: "Previous files and removed empty folders will be permanently deleted. You cannot undo this."))
+            }
+            if pruning { details.append(String(localized: "Expired versions will move to the Trash.")) }
+            alert.informativeText = details.joined(separator: "\n\n")
             alert.addButton(withTitle: String(localized: "Cancel"))
-            alert.addButton(withTitle: String(localized: "Synchronize"))
-            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            let proceed = alert.addButton(withTitle: policy == .permanent ? String(localized: "Permanently delete") : String(localized: "Synchronize"))
+            proceed.hasDestructiveAction = policy == .permanent
+            guard confirmChanges(alert) else { return }
         }
         busy(true)
         work = Task {
@@ -510,6 +563,10 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
             status.stringValue = String(localized: "Could not apply automatic sync. Check the saved profile, folders and LaunchAgents.")
         case SyncFailure.invalidProfile: status.stringValue = String(localized: "Check the profile name, folders and numeric limits.")
         case SyncFailure.unsafeRoots: status.stringValue = String(localized: "Choose separate, unchanged folders outside protected locations.")
+        case SyncFailure.unsafeHistory:
+            status.stringValue = String(localized: "Choose an existing, separate version folder on the same volume as the files it protects.")
+        case SyncFailure.recoveryKept(let path):
+            status.stringValue = String(localized: "Could not restore the previous file. Check the recovery path: \(path)")
         case SyncFailure.missingProfile: status.stringValue = String(localized: "Save this profile before previewing.")
         case SyncFailure.missingParent(let path): status.stringValue = String(localized: "Select the parent folder too. \(path)")
         case SyncFailure.hardLinkedTarget(let path):
@@ -531,7 +588,7 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         case "selected":
             let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle(_:)))
             check.identifier = NSUserInterfaceItemIdentifier("sync-row-check")
-            check.setAccessibilityLabel(String(localized: "Synchronize \(item.path)"))
+            check.setAccessibilityLabel(String(localized: "Synchronize \(item.path)") + " · " + item.actionTitle)
             check.state = item.selected(by: checked) ? .on : .off
             check.isEnabled = item.action != .skip && !item.isRestorationParent
             check.tag = row
@@ -549,7 +606,7 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
                 popup.action = #selector(resolve(_:))
                 return popup
             }
-            let label = NSTextField(labelWithString: item.action.title)
+            let label = NSTextField(labelWithString: item.actionTitle)
             if item.replacesOrRemoves { label.textColor = .systemOrange }
             return label
         default:
@@ -571,6 +628,26 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         let path = visible[sender.tag].path
         if sender.state == .on { checked.insert(path) } else { checked.remove(path) }
         if visible[sender.tag].category == .conflict { reload() } else { summary() }
+    }
+}
+
+private extension SyncRow {
+    var actionTitle: String {
+        switch action {
+        case .copyLeft where replacesOrRemoves: return String(localized: "Replace left")
+        case .copyRight where replacesOrRemoves: return String(localized: "Replace right")
+        default: return action.title
+        }
+    }
+}
+
+private extension SyncRecoveryPolicy {
+    var title: String {
+        switch self {
+        case .versioning: return String(localized: "Keep versions")
+        case .trash: return String(localized: "Move to Trash")
+        case .permanent: return String(localized: "Permanently delete")
+        }
     }
 }
 

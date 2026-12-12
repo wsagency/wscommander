@@ -357,8 +357,8 @@ public enum HelpCatalog {
             symbolName: "wrench.and.screwdriver",
             keywords: [
                 "find", "search", "cmd+f", "regex", "batch rename", "cmd+shift+m", "synchronize",
-                "compare", "duplicates", "checksum", "blake3", "sha3", "crc-32", "split", "combine",
-                "symlink", "hardlink", "attributes"
+                "versioning", "trash", "compare", "duplicates", "checksum", "blake3", "sha3",
+                "crc-32", "split", "combine", "symlink", "hardlink", "attributes"
             ],
             sections: [
                 HelpSection(
@@ -402,15 +402,26 @@ public enum HelpCatalog {
                         "Separate Include and Exclude patterns with ;. Use *.txt for names, photos/*.jpg for paths and .git/ for folders. Max bytes skips a pair if either file exceeds the limit.",
                         "Click Preview. Check the actions you want to run, including parent folders for new files. Hidden rows stay out of the run. Review both names of a rename. For a two-way file conflict, choose a direction under Action or leave Skip selected.",
                         "Click Synchronize to apply the selected changes and record matching paths for two-way sync. If the run stops, check completed files and preview again."
+                    ]
+                ),
+                HelpSection(
+                    heading: "Keep or remove previous files",
+                    anchor: "keep-or-remove-previous-files",
+                    body: "Before you click Preview, choose how to handle Replaced and removed files. Replacements and removals start unchecked. Select the changes you want, click Synchronize, then check the folders, counts and policy before you confirm. Sync removes folders only when empty.",
+                    bullets: [
+                        "Choose Keep versions (the default) to keep previous files under .wscommander-versions in each affected folder. Press Shift+Cmd+. in Finder to see hidden folders. Open the timestamped folder and follow the original relative path to recover a file.",
+                        "To use a different location, click Choose Folder…. Pick an existing folder outside both sync trees and the profile store, on the same volume as each file you replace or remove. Clear the path to use the default.",
+                        "To limit retention, save Max versions or Max days in a profile. The count applies to each path on each side. Review the expired count on a later preview and select Trash expired versions to move those versions to the Trash. Changing the version folder leaves earlier history in place.",
+                        "Choose Move to Trash to recover previous files from the macOS Trash. If the volume has no Trash, sync stops."
                     ],
                     callouts: [
-                        HelpCallout(kind: .warning, text: "Replacements and removals start unchecked. Previous files move to .wscommander-versions under the affected root. Press Shift+Cmd+. in Finder to see them. To limit retention, save Max versions or Max days in a profile. Review the expired count on a later preview and select Trash expired versions to move them to the Trash.")
+                        HelpCallout(kind: .warning, text: "Permanently delete discards the previous files without keeping versions or using the Trash. You cannot undo this. Scheduled runs, watches and wsc sync only add new items, regardless of the policy.")
                     ]
                 ),
                 HelpSection(
                     heading: "Schedule a saved sync or watch for changes",
                     anchor: "schedule-a-saved-sync-or-watch-for-changes",
-                    body: "Save a profile with a unique name while both folders are available. Open it from Commands > Saved sync profiles. Automatic sync starts off. It copies new files and folders only.",
+                    body: "Save a profile with a unique name while both folders are available. Open it from Commands > Saved sync profiles or the arrow beside Synchronize Directories… in the toolbar. Automatic sync starts off. It copies new files and folders only.",
                     bullets: [
                         "Choose Every (minutes) and enter 1–1440 minutes, or choose Daily at and enter a local time such as 09:15. Your LaunchAgent runs while you are logged in, even after you quit WS Commander.",
                         "Select Watch folders and set Delay in seconds to 1–3600. Keep WS Commander open. Changes under either folder and reconnecting a matching volume trigger a fresh comparison after the delay. Some network shares do not send file events. Use a schedule for those shares.",

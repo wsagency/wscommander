@@ -129,7 +129,7 @@ public struct SyncRunner: Sendable {
             try authorize()
             // Check the saved documents again before each commit. Normal saves and
             // scheduler edits use the same lock. Also reject out-of-band edits.
-            let count = try await engine.applyLocked(plan, selecting: Set(plan.rows.map(\.path)), prune: false) {
+            let count = try await engine.applyLocked(plan, selecting: Set(plan.rows.map(\.path)), prune: false, additionsOnly: true) {
                 guard try files.map({ try SyncStamp.read($0) }) == originals else { throw SyncRunError.changedProfile }
             }
             try log(trigger, id, "completed \(count)")
