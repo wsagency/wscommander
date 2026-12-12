@@ -302,7 +302,7 @@ enum FileOpenRoutingSmoke {
             try navigate(left, location)
             try select(name)
             let before = recording.requests.count
-            try check(!dispatcher.isAvailable("file.edit"), "Editing was available outside a local pane.")
+            if case .archive = location { try check(!dispatcher.isAvailable("file.edit"), "Editing was available in an archive.") }
             _ = dispatcher.invoke("file.inspect")
             try expectLister(name, mode: 0)
             try check(recording.requests.count == before, "A staged file was sent to an external viewer.")
@@ -321,6 +321,49 @@ enum FileOpenRoutingSmoke {
         try wait("fixture SFTP connection") { connection != nil }
         try connection?.get()
         try expectStagedFile(.remote(profileID: remote.id, path: remote.initialPath), name: remoteName)
+        let before = recording.requests.count
+        try check(dispatcher.invoke("file.edit"), "F4 unavailable for connected remote file.")
+        try wait("remote editor") { app.textEditors.controllers.contains { $0.fileURL.lastPathComponent == remoteName } }
+        guard let editor = app.textEditors.controllers.first(where: { $0.fileURL.lastPathComponent == remoteName }),
+              let window = editor.window else { throw failure("Missing remote editor.") }
+        let staging = editor.fileURL.deletingLastPathComponent()
+        try check(editor.fileURL != remoteFile && editor.textView.string == "remote payload\n", "Wrong remote working copy.")
+        _ = dispatcher.invoke("file.edit")
+        try check(app.textEditors.controllers.filter { $0.fileURL.lastPathComponent == remoteName }.count == 1,
+                  "F4 duplicated a remote session.")
+        editor.textView.string = "first save"
+        editor.saveDocument(nil)
+        editor.textView.string = "second save"
+        editor.saveDocument(nil)
+        try wait("queued remote saves") {
+            (try? Data(contentsOf: remoteFile)) == Data("second save".utf8) && window.subtitle.contains("Uploaded")
+        }
+        try Data("other edits".utf8).write(to: remoteFile)
+        editor.textView.string = "conflicting save"
+        editor.saveDocument(nil)
+        try wait("remote conflict sheet") { window.attachedSheet != nil }
+        guard let sheet = window.attachedSheet, let content = sheet.contentView,
+              let cancel = first(in: content, matching: { (button: NSButton) in button.title == "Cancel" }),
+              first(in: content, matching: { (button: NSButton) in button.title == "Save Copy…" }) != nil else {
+            throw failure("Missing remote conflict actions.")
+        }
+        cancel.performClick(nil)
+        try wait("cancelled remote conflict") { window.attachedSheet == nil }
+        let unchanged = try Data(contentsOf: remoteFile)
+        try check(unchanged == Data("other edits".utf8), "Cancelling replaced remote edits.")
+        editor.saveDocument(nil)
+        try wait("retry remote conflict") { window.attachedSheet != nil }
+        guard let content = window.attachedSheet?.contentView,
+              let overwrite = first(in: content, matching: { (button: NSButton) in button.title == "Overwrite Remote" }) else {
+            throw failure("Missing remote overwrite action.")
+        }
+        overwrite.performClick(nil)
+        try wait("explicit remote overwrite") {
+            (try? Data(contentsOf: remoteFile)) == Data("conflicting save".utf8) && window.subtitle.contains("Uploaded")
+        }
+        editor.close()
+        try wait("remote staging cleanup") { !FileManager.default.fileExists(atPath: staging.path) }
+        try check(recording.requests.count == before, "Remote F4 launched another application.")
     }
 
     private static func verifyAppDiscovery(in directory: URL) throws {

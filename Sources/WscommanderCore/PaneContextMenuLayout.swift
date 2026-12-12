@@ -139,6 +139,8 @@ public enum PaneContextMenuLayout {
     static func isUnsupported(_ rule: CommandAvailability, locationKind: PaneLocationKind,
                               capabilities: PaneCapabilities) -> Bool {
         switch rule {
+        case .editableSelection:
+            return !rule.evaluate(.init(locationKind: locationKind, capabilities: capabilities, selectionCount: 1)).isAvailable
         case .localPane, .localSelection, .localBothPanes: return locationKind != .local
         case .requiresPaneCapabilities(let required): return !required.isSubset(of: capabilities)
         case .always, .selection, .ubiquitousSelection, .localOtherPane: return false

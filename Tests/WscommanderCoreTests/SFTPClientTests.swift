@@ -146,6 +146,29 @@ final class SFTPClientTests: XCTestCase {
         XCTAssertEqual(URL(fileURLWithPath: canonicalDirectory).lastPathComponent, "sub")
     }
 
+    func testRemoteEditChecksDestinationAgainAfterSendingBytes() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (client, _) = try makeClient(root: root)
+        defer { Task { await client.disconnect() } }
+        let before = root.appendingPathComponent("before")
+        let destination = root.appendingPathComponent("document")
+        let saved = root.appendingPathComponent("saved")
+        try Data("original".utf8).write(to: before)
+        try Data("original".utf8).write(to: destination)
+        try Data("mine".utf8).write(to: saved)
+        let other = Data("external".utf8)
+        do {
+            _ = try await RemoteEditUpload.$replacing.withValue(before) {
+                try await client.upload(from: saved, to: destination.path, conflict: .replace) { _ in
+                    try? other.write(to: destination)
+                }
+            }
+            XCTFail("Published over a file changed while the upload was in flight")
+        } catch { }
+        XCTAssertEqual(try Data(contentsOf: destination), other)
+    }
+
     func testPipelinedMultiChunkUploadAndDownloadAreByteIdentical() async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

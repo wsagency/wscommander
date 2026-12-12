@@ -265,7 +265,11 @@ public actor FTPClient: RemoteFileSystem {
             // the lookups of the final name, so that those are not older than they have to be
             // when the rename is sent. An upload to a name that must be unused reads nothing back.
             let proof = try await proveStagedUpload(stagingPath, sentFrom: localURL, replacing: conflict == .replace)
+            if let before = RemoteEditUpload.replacing {
+                guard try await compareContents(path, equals: before) else { throw RemoteFileSystemError.conflict(path) }
+            }
             let current = try await nameEvidence(for: path)
+            if RemoteEditUpload.replacing != nil, current != .taken(.file) { throw RemoteFileSystemError.conflict(path) }
             try Self.requirePermission(replacing: conflict == .replace && current != .unused ? path : nil)
             if conflict != .replace {
                 // Without a decision to replace, the name must still be unused: RNTO would
@@ -569,6 +573,11 @@ public actor FTPClient: RemoteFileSystem {
         try Task.checkCancellation()
         try await ensureConnected()
         let safePath = try Self.safeArgument(Self.resolve(remotePath, relativeTo: profile.initialPath))
+        return try await compareContents(safePath, equals: localURL)
+    }
+
+    private func compareContents(_ remotePath: String, equals localURL: URL) async throws -> Bool {
+        let safePath = remotePath
         let local = try LocalComparison(localURL)
         defer { local.close() }
         var dataTask: URLSessionStreamTask?

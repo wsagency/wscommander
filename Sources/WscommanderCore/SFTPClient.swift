@@ -457,6 +457,11 @@ public actor SFTPClient: RemoteFileSystem {
         try Task.checkCancellation()
         try await ensureInitialized()
         let path = try resolve(remotePath)
+        return try await compareContents(path, equals: localURL)
+    }
+
+    private func compareContents(_ remotePath: String, equals localURL: URL) async throws -> Bool {
+        let path = remotePath
         let attributes = try await attributes(path: path, requestType: .stat)
         guard let totalSize = attributes.size else {
             throw RemoteFileSystemError.invalidResponse("SFTP STAT did not report the file size.")
@@ -1130,6 +1135,11 @@ public actor SFTPClient: RemoteFileSystem {
         // The data has arrived; an automation API operation asks before it publishes the file,
         // and before an existing file goes.
         try requirePermission()
+        if let before = RemoteEditUpload.replacing {
+            let item = try await attributes(path: destination, requestType: .lstat)
+            guard replacingExisting, !item.isDirectory, !item.isSymlink,
+                  try await compareContents(destination, equals: before) else { throw RemoteFileSystemError.conflict(destination) }
+        }
         guard replacingExisting && !supportsPosixRename else {
             try await publish(stagingPath, sentFrom: localURL, as: destination, usePosixOverwrite: replacingExisting,
                               evidence: replacingExisting ? .digestOrReadBack : .digestIfOffered, before: requirePermission)

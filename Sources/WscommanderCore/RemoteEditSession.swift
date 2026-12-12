@@ -1,0 +1,221 @@
+import CryptoKit
+import Darwin
+import Foundation
+import os
+
+/// Edit identity includes the listing's connection and exact wire name. Swift String equality
+/// alone collapses canonically equivalent names that may be distinct on a server.
+public struct RemoteEditSession: Sendable {
+    public struct Version: Equatable, Sendable {
+        let entry: RemoteEntry
+        let hash: SHA256.Digest
+    }
+
+    public let fileURL: URL
+    public let version: Version
+    let folder: StagedEntry.Folder
+    private let workingCopy: OSAllocatedUnfairLock<TextFileSnapshot>
+    let profileID: String
+    let generation: UUID
+    let path: String
+    var parent: String { (path as NSString).deletingLastPathComponent }
+
+    public func matches(_ entry: PaneEntry) -> Bool {
+        guard case .remote(let id, let name) = entry.reference else { return false }
+        return profileID == id && generation == entry.remoteSessionGeneration && path.utf8.elementsEqual(name.utf8)
+    }
+
+    public static func open(_ item: PaneEntry, in location: PaneLocation, provider: RemotePaneLocationProvider,
+                            root: URL = FileManager.default.temporaryDirectory) async throws -> Self {
+        guard case .remote(let id, let path) = item.reference, case .remote(let profileID, let parent) = location,
+              id == profileID, let generation = item.remoteSessionGeneration, item.kind == .file,
+              !item.name.isEmpty, item.name != ".", item.name != "..", !item.name.contains("/"),
+              !item.name.utf8.contains(0), !item.name.contains("\r"), !item.name.contains("\n"),
+              path.utf8.elementsEqual(RemotePaneLocationProvider.normalize(parent + "/" + item.name).utf8)
+        else { throw RemoteFileSystemError.permissionDenied(item.name) }
+        let fs = try await provider.sessions.connectedSession(profileID: id, expectedGeneration: generation)
+        let entry = try await metadata(fs, path: path)
+        guard entry.size == item.size, entry.modified == item.modifiedAt else { throw RemoteFileSystemError.conflict(path) }
+        let folder = try StagedEntry.createFolder(at: root.appendingPathComponent("ws-edit-\(UUID())", isDirectory: true))
+        let file = folder.url.appendingPathComponent(item.name)
+        do {
+            let version = try await download(fs, path: path, entry: entry, to: file, in: folder)
+            guard let snapshot = TextFileSnapshot.current(at: file), folder.owns(file) else {
+                throw RemoteFileSystemError.conflict(file.path)
+            }
+            return Self(fileURL: file, version: version, folder: folder, workingCopy: .init(initialState: snapshot),
+                        profileID: id, generation: generation, path: path)
+        } catch {
+            if let kept = folder.remove() { throw RemoteFileSystemError.io(kept) }
+            throw error
+        }
+    }
+
+    static func metadata(_ fs: any RemoteFileSystem, path: String) async throws -> RemoteEntry {
+        let name = (path as NSString).lastPathComponent
+        let entries = try await fs.list(path: (path as NSString).deletingLastPathComponent)
+            .filter { $0.name.utf8.elementsEqual(name.utf8) }
+        guard entries.count == 1, let entry = entries.first, !entry.isSymlink, !entry.isDirectory else {
+            throw RemoteFileSystemError.conflict(path)
+        }
+        if let size = entry.size, size > TextDocumentCodec.maximumEditableFileSize {
+            throw TextDocumentError.tooLarge(size: size, limit: TextDocumentCodec.maximumEditableFileSize)
+        }
+        return entry
+    }
+
+    static func download(_ fs: any RemoteFileSystem, path: String, entry: RemoteEntry, to file: URL,
+                         in folder: StagedEntry.Folder) async throws -> Version {
+        guard StagedEntry.identity(at: folder.url) == folder.created else { throw RemoteFileSystemError.conflict(file.path) }
+        let result = try await folder.recording { try await fs.download(from: path, to: file, conflict: .fail, progress: { _ in }) }
+        // Injected providers may not record their outputs through StagedEntry.
+        if folder.contents.isEmpty { folder.adopt([.init(path: file.lastPathComponent, kind: .file, size: entry.size)]) }
+        let identity = StagedEntry.identity(at: file)
+        guard folder.contents.contains(identity) else { throw RemoteFileSystemError.conflict(file.path) }
+        let handle = try StagedEntry.openCreated(file, identity)
+        defer { try? handle.close() }
+        var info = stat()
+        guard result == .completed, fstat(handle.fileDescriptor, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, info.st_uid == geteuid(),
+              fchmod(handle.fileDescriptor, 0o600) == 0 else { throw RemoteFileSystemError.conflict(file.path) }
+        let data = try handle.read(upToCount: Int(TextDocumentCodec.maximumEditableFileSize) + 1) ?? Data()
+        guard data.count <= TextDocumentCodec.maximumEditableFileSize, data.count == info.st_size,
+              entry.size == nil || entry.size == UInt64(data.count),
+              try await metadata(fs, path: path) == entry else { throw RemoteFileSystemError.conflict(path) }
+        try Task.checkCancellation()
+        return Version(entry: entry, hash: SHA256.hash(data: data))
+    }
+
+    /// Reject replacement, linking or redirection of a staged editor file. A user can still
+    /// save their text to another location without handing that location to the upload.
+    public func validateWorkingCopy() throws {
+        var info = stat()
+        guard StagedEntry.identity(at: folder.url) == folder.created,
+              lstat(fileURL.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1, workingCopy.withLock({ $0 }) == TextFileSnapshot(info)
+        else { throw RemoteFileSystemError.permissionDenied(fileURL.path) }
+    }
+
+    /// The editor writes atomically, so a save owns a new inode. Never adopt a later occupant.
+    public func recordSave(_ snapshot: TextFileSnapshot) throws {
+        var info = stat()
+        guard StagedEntry.identity(at: folder.url) == folder.created,
+              lstat(fileURL.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1, TextFileSnapshot(info) == snapshot else {
+            throw RemoteFileSystemError.conflict(fileURL.path)
+        }
+        folder.contents.record(StagedEntry.Identity(info))
+        workingCopy.withLock { $0 = snapshot }
+    }
+
+    public func cleanup() -> String? {
+        if StagedEntry.identity(at: fileURL) != nil, (try? validateWorkingCopy()) == nil {
+            return StagedEntry.kept(at: fileURL.path)
+        }
+        return folder.remove()
+    }
+
+    /// Only the editor's saved bytes are eligible for recovery, never a later occupant of its path.
+    public func recover(_ data: Data, in root: URL) throws -> URL {
+        let recovery = try StagedEntry.createFolder(at: root.appendingPathComponent("Remote Edit \(UUID())", isDirectory: true))
+        let url = recovery.url.appendingPathComponent(fileURL.lastPathComponent)
+        do {
+            try Self.write(data, to: url, in: recovery)
+            return url
+        } catch {
+            _ = recovery.remove()
+            throw error
+        }
+    }
+
+    static func write(_ data: Data, to url: URL, in folder: StagedEntry.Folder) throws {
+        let created = try folder.createFile(at: url)
+        let handle = FileHandle(fileDescriptor: created.descriptor, closeOnDealloc: true)
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+        try handle.close()
+    }
+}
+
+/// A single queued save. A conflict returns the version the user may approve. An approved
+/// retry runs the entire check again after queue admission, so it cannot approve a later edit.
+public final class RemoteEditUpload: Sendable {
+    public enum Result: Sendable {
+        case uploaded(RemoteEditSession.Version)
+        case conflict(RemoteEditSession.Version)
+    }
+    private let session: RemoteEditSession
+    private let expected: RemoteEditSession.Version
+    private let bytes: OSAllocatedUnfairLock<Data?>
+    private let outcome = OSAllocatedUnfairLock<Result?>(initialState: nil)
+    public var result: Result? { outcome.withLock { $0 } }
+
+    public init(session: RemoteEditSession, expected: RemoteEditSession.Version, bytes: Data) {
+        self.session = session
+        self.expected = expected
+        self.bytes = .init(initialState: bytes)
+    }
+
+    public var operation: PaneOperation {
+        var operation = PaneOperation.copy([.local(session.fileURL)], to: .remote(profileID: session.profileID, path: session.parent))
+        operation.remoteEdit = self
+        return operation
+    }
+
+    /// During an edit the protocol clients compare the old bytes again inside their serialized
+    /// upload, after sending the new file and before replacing or setting aside the old one.
+    @TaskLocal static var replacing: URL?
+
+    func perform(_ operation: PaneOperation, provider: RemotePaneLocationProvider,
+                 progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
+        let destination = PaneEntryReference.remote(profileID: session.profileID, path: session.path)
+        func report(_ value: PaneOperationOutcome) -> PaneOperationReport {
+            .init(items: [.init(source: operation.sources.first, destination: destination, outcome: value)],
+                  wasCancelled: value == .cancelled)
+        }
+        do {
+            try Task.checkCancellation()
+            guard OperationAuthority.current == nil, let bytes = bytes.withLock({ value in
+                defer { value = nil }
+                return value
+            }) else { throw CancellationError() }
+            let fs = try await provider.sessions.connectedSession(profileID: session.profileID, expectedGeneration: session.generation)
+            guard await fs.canReplaceUploadedFile() else { throw RemoteFileSystemError.replacementUnsupported(session.path) }
+            let entry = try await RemoteEditSession.metadata(fs, path: session.path)
+            let work = try StagedEntry.createFolder(at: session.folder.url.deletingLastPathComponent()
+                .appendingPathComponent("ws-save-\(UUID())", isDirectory: true))
+            defer { _ = work.remove() }
+            let before = work.url.appendingPathComponent("before")
+            let current = try await RemoteEditSession.download(fs, path: session.path, entry: entry, to: before, in: work)
+            let hash = SHA256.hash(data: bytes)
+            if hash != current.hash {
+                guard current == expected else {
+                    outcome.withLock { $0 = .conflict(current) }
+                    return report(.skipped)
+                }
+                let saved = work.url.appendingPathComponent("saved")
+                try RemoteEditSession.write(bytes, to: saved, in: work)
+                try Task.checkCancellation()
+                let result = try await Self.$replacing.withValue(before) {
+                    try await StagedEntry.$delivering.withValue(work) {
+                        try await fs.upload(from: saved, to: session.path, conflict: .replace) { update in
+                            progress(.init(completedItems: 0, totalItems: 1, currentPath: update.path,
+                                           bytesCopied: Int64(clamping: update.bytesTransferred), totalBytes: Int64(bytes.count)))
+                        }
+                    }
+                }
+                guard result == .completed, try await fs.content(of: session.path, equals: saved) else {
+                    throw RemoteFileSystemError.conflict(session.path)
+                }
+            }
+            let final = try await RemoteEditSession.metadata(fs, path: session.path)
+            guard final.size == nil || final.size == UInt64(bytes.count) else { throw RemoteFileSystemError.conflict(session.path) }
+            outcome.withLock { $0 = .uploaded(.init(entry: final, hash: hash)) }
+            return report(.completed)
+        } catch is CancellationError {
+            return report(.cancelled)
+        } catch {
+            return report(.failed(error.localizedDescription))
+        }
+    }
+}

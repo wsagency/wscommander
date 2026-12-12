@@ -84,29 +84,7 @@ final class TextEditorCoordinator {
         }
         switch result {
         case .success(let loaded):
-            let controller = TextEditorWindowController(
-                loaded: loaded,
-                fontSize: actions.fontSize(),
-                wordWrap: actions.wordWrap(),
-                markdownImagePolicy: actions.markdownImagePolicy(),
-                syntaxHighlightingEnabled: actions.syntaxHighlightingEnabled()
-            )
-            controller.onClose = { [weak self, weak controller] in
-                guard let self, let controller else { return }
-                self.controllers.removeAll { $0 === controller }
-            }
-            controller.otherEditor = { [weak self, weak controller] url in
-                guard let self, let other = self.controller(for: url), other !== controller else { return nil }
-                return other
-            }
-            controllers.append(controller)
-            let offset = CGFloat((controllers.count - 1) % 8) * 22
-            controller.showWindow(nil)
-            WindowCentering.center(controller.window, on: request.parent)
-            if offset > 0, let window = controller.window {
-                window.setFrameOrigin(NSPoint(x: window.frame.minX + offset, y: window.frame.minY - offset))
-            }
-            controller.present()
+            present(loaded, parent: request.parent)
         case .failure(let error):
             switch error {
             case .binaryContent, .undecodable, .tooLarge:
@@ -115,6 +93,34 @@ final class TextEditorCoordinator {
             }
             presentOpenFailure(error, for: url, parent: request.parent, status: request.status)
         }
+    }
+
+    @discardableResult
+    func present(_ loaded: LoadedTextDocument, parent: NSWindow?, remote: Bool = false) -> TextEditorWindowController {
+        let controller = TextEditorWindowController(
+            loaded: loaded,
+            fontSize: actions.fontSize(),
+            wordWrap: actions.wordWrap(),
+            markdownImagePolicy: remote ? .none : actions.markdownImagePolicy(),
+            syntaxHighlightingEnabled: actions.syntaxHighlightingEnabled()
+        )
+        controller.onClose = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            self.controllers.removeAll { $0 === controller }
+        }
+        controller.otherEditor = { [weak self, weak controller] url in
+            guard let self, let other = self.controller(for: url), other !== controller else { return nil }
+            return other
+        }
+        controllers.append(controller)
+        let offset = CGFloat((controllers.count - 1) % 8) * 22
+        controller.showWindow(nil)
+        WindowCentering.center(controller.window, on: parent)
+        if offset > 0, let window = controller.window {
+            window.setFrameOrigin(NSPoint(x: window.frame.minX + offset, y: window.frame.minY - offset))
+        }
+        controller.present()
+        return controller
     }
 
     private func presentOpenFailure(_ error: TextDocumentError, for url: URL, parent: NSWindow?, status: (String) -> Void) {
@@ -165,7 +171,7 @@ final class TextEditorCoordinator {
 
     func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
         for controller in controllers {
-            controller.applyViewerSettings(markdownImagePolicy: markdownImagePolicy,
+            controller.applyViewerSettings(markdownImagePolicy: controller.onRemoteSave == nil ? markdownImagePolicy : .none,
                                            syntaxHighlightingEnabled: syntaxHighlightingEnabled)
         }
     }
@@ -236,6 +242,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private let actionsPopup = NSPopUpButton(frame: .zero, pullsDown: true)
 
     var onClose: (() -> Void)?
+    var remoteSession: RemoteEditSession?
+    var onRemoteSave: ((URL, Data, TextFileSnapshot) -> Void)?
     /// Returns another open editor already editing `url`, if any; Save As refuses such targets.
     var otherEditor: ((URL) -> TextEditorWindowController?)?
 
@@ -706,7 +714,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     @objc func saveDocumentAs(_ sender: Any?) {
         guard let window else { return }
         let panel = NSSavePanel()
-        panel.directoryURL = fileURL.deletingLastPathComponent()
+        if onRemoteSave == nil { panel.directoryURL = fileURL.deletingLastPathComponent() }
         panel.nameFieldStringValue = fileURL.lastPathComponent
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
@@ -770,10 +778,12 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private func performWrite(to url: URL, completion: ((Bool) -> Void)?) {
         do {
             let data = try TextDocumentCodec.encode(textView.string, format: format)
+            if let remoteSession, remoteSession.fileURL == url { try remoteSession.validateWorkingCopy() }
             let snapshot = try TextDocumentFile.write(data, to: url, discardingTextEncodingAttribute: format.encoding != savedEncoding)
             changeTracker.didLoadOrSave(snapshot)
             savedEncoding = format.encoding
             hasUnsavedChanges = false
+            onRemoteSave?(url, data, snapshot)
             completion?(true)
         } catch {
             showError(String(localized: "Could not save “\(url.lastPathComponent)”.", comment: "Editor alert title when saving fails."), error) {
