@@ -4,7 +4,14 @@ import Foundation
 /// Receives the lines of one connection and sends its replies.
 public protocol AutomationConnectionHandling: AnyObject, Sendable {
     func receive(_ line: Data, reply: @escaping @Sendable (Data) -> Void)
+    func receiverForBatch(reply: @escaping @Sendable (Data) -> Void) -> (Data) -> Void
     func closed()
+}
+
+public extension AutomationConnectionHandling {
+    func receiverForBatch(reply: @escaping @Sendable (Data) -> Void) -> (Data) -> Void {
+        { [self] line in receive(line, reply: reply) }
+    }
 }
 
 /// Bounds the requests that run at the same time and that wait for a turn, for each connection
@@ -143,15 +150,19 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
     }
 
     public func receive(_ line: Data, reply: @escaping @Sendable (Data) -> Void) {
-        receive(decode: { AutomationRequest.decode(line) }, reply: reply)
+        receiverForBatch(reply: reply)(line)
     }
 
-    /// The pause generation and client name belong to receipt, before any potentially
-    /// expensive decoding or waiting for a slot. The decoder runs synchronously.
-    func receive(decode: () -> Result<AutomationRequest, AutomationRequest.Rejection>,
-                 reply: @escaping @Sendable (Data) -> Void) {
+    /// One socket read can carry several requests. A pause or a change of identity
+    /// during decoding must not grant fresh access to the rest of that read.
+    public func receiverForBatch(reply: @escaping @Sendable (Data) -> Void) -> (Data) -> Void {
         let context = dispatcher.captureContext(for: self)
-        switch decode() {
+        return { [self] line in receive(line, context: context, reply: reply) }
+    }
+
+    private func receive(_ line: Data, context: AutomationDispatcher.RequestContext,
+                         reply: @escaping @Sendable (Data) -> Void) {
+        switch AutomationRequest.decode(line) {
         case .failure(let rejection):
             dispatcher.audit(context, method: "(invalid)", tier: "", outcome: rejection.error.code.rawValue)
             reply(AutomationResponse.failure(id: rejection.id, error: rejection.error))

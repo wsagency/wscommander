@@ -1012,16 +1012,50 @@ final class AutomationDispatcherTests: XCTestCase {
         let line = AutomationRequest(id: .int(1), method: "operation.copy", params: copy).line
         let replies = ReplyCollector()
         dispatcher.setWritesPaused(true)
-        session.receive(decode: {
-            // Deterministically resume inside the receive call, before decoding finishes.
-            self.dispatcher.setWritesPaused(false)
-            return AutomationRequest.decode(line)
-        }, reply: replies.add)
+        let receive = session.receiverForBatch(reply: replies.add)
+        dispatcher.setWritesPaused(false)
+        receive(line)
         let reply = try await replies.next()
         XCTAssertEqual(reply["error"]?["data"]?["code"], "permissionDenied")
         XCTAssertTrue(host.submissions.isEmpty)
         let fresh = await call(.operationCopy, copy)
         XCTAssertNotNil(fresh.value)
+    }
+
+    func testResumeDuringFirstReplyCannotAuthorizeBatchedOrFragmentedWrites() async throws {
+        let copy: JSONValue = ["sources": [local(fixture.file)], "destination": local(fixture.right)]
+        func line(_ id: Int64) -> Data {
+            AutomationRequest(id: .int(id), method: "operation.copy", params: copy).line + Data([0x0a])
+        }
+        let replies = ReplyCollector()
+        let handler: any AutomationConnectionHandling = session
+        let dispatcher = self.dispatcher!
+        var buffer = AutomationLineBuffer(maximumBytes: AutomationAPI.maximumMessageBytes)
+        dispatcher.setWritesPaused(true)
+        let first = handler.receiverForBatch { response in
+            // A malformed first line replies synchronously, before the next line is decoded.
+            dispatcher.setWritesPaused(false)
+            replies.add(response)
+        }
+        let fragmented = line(2)
+        XCTAssertFalse(buffer.deliver(Data("{oops\n".utf8) + line(1) + fragmented.prefix(10), to: first))
+        let second = handler.receiverForBatch(reply: replies.add)
+        XCTAssertFalse(buffer.deliver(fragmented.dropFirst(10) + line(3), to: second))
+        let malformed = try await replies.next()
+        XCTAssertEqual(malformed["error"]?["data"]?["code"], "parseError")
+        var rejected = Set<Int>()
+        for _ in 0..<3 {
+            let reply = try await replies.next()
+            let id = try XCTUnwrap(reply["id"]?.intValue)
+            if id == 3 {
+                XCTAssertNotNil(reply["result"])
+            } else {
+                XCTAssertEqual(reply["error"]?["data"]?["code"], "permissionDenied")
+                rejected.insert(id)
+            }
+        }
+        XCTAssertEqual(rejected, [1, 2])
+        XCTAssertEqual(host.submissions.count, 1)
     }
 
     func testClientNameIsStableAcrossReidentificationDuringSubmission() async throws {

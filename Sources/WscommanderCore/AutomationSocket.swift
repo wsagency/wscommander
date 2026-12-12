@@ -84,17 +84,43 @@ struct AutomationLineBuffer {
 
     init(maximumBytes: Int) { self.maximumBytes = maximumBytes }
 
+    /// Keep the receiver from the first byte of a fragmented request. The rest of
+    /// the lines in this read share the new receiver, even if an earlier reply
+    /// synchronously changes the session's permissions.
+    private var partialReceiver: ((Data) -> Void)?
+
+    mutating func deliver(_ bytes: Data, to receive: @escaping (Data) -> Void) -> Bool {
+        var current = partialReceiver ?? receive
+        let overflow = split(bytes) { line in
+            if !Self.isBlank(line) { current(line) }
+            current = receive
+        }
+        partialReceiver = pending.isEmpty || overflow ? nil : current
+        return overflow
+    }
+
     /// Returns complete lines; `overflow` is true when a message exceeded the limit.
     mutating func append(_ bytes: Data) -> (lines: [Data], overflow: Bool) {
-        pending.append(bytes)
         var lines: [Data] = []
+        let overflow = split(bytes) { line in
+            if !Self.isBlank(line) { lines.append(line) }
+        }
+        return (lines, overflow)
+    }
+
+    private static func isBlank(_ line: Data) -> Bool {
+        line.isEmpty || (line.count == 1 && line.first == 0x0d)
+    }
+
+    private mutating func split(_ bytes: Data, emit: (Data) -> Void) -> Bool {
+        pending.append(bytes)
         while let newline = pending.firstIndex(of: 0x0a) {
             let line = pending.subdata(in: pending.startIndex..<newline)
             pending.removeSubrange(pending.startIndex...newline)
-            if line.count > maximumBytes { return (lines, true) }
-            if !line.isEmpty, line != Data([0x0d]) { lines.append(line) }
+            if line.count > maximumBytes { return true }
+            emit(line)
         }
-        return (lines, pending.count > maximumBytes)
+        return pending.count > maximumBytes
     }
 }
 
@@ -378,11 +404,9 @@ public final class AutomationSocketServer: @unchecked Sendable {
             let count = chunk.withUnsafeMutableBytes { read(connection.descriptor, $0.baseAddress, $0.count) }
             if count < 0, errno == EINTR { continue }
             guard count > 0 else { break }
-            let (lines, overflow) = buffer.append(Data(chunk[0..<count]))
-            for line in lines {
-                connection.handler?.receive(line) { [weak connection] reply in connection?.send(reply) }
-            }
-            if overflow {
+            guard let handler = connection.handler else { break }
+            let receive = handler.receiverForBatch { [weak connection] reply in connection?.send(reply) }
+            if buffer.deliver(Data(chunk[0..<count]), to: receive) {
                 connection.send(AutomationResponse.failure(id: nil, error: AutomationError(.invalidRequest, "The message exceeds 1 MiB.")))
                 refusedMessage = true
                 break reading
