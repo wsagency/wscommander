@@ -1017,18 +1017,17 @@ public struct LocalFileOperations: FileOperations {
                     let isDirectory = rootInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
                     let sourceIsUbiquitous = isUbiquitousSource(source)
                     var usedDirectoryClone = false
-                    var cloneSource: Data?
+                    var publishedClone: UndoReceipt.Stamp?
                     if isDirectory {
                         let sourceVolume = try capabilities.volumeIdentifier(for: source)
                         let destinationVolume = try capabilities.volumeIdentifier(for: output.deletingLastPathComponent())
                         if sourceVolume == destinationVolume && !sourceIsUbiquitous {
                             try Task.checkCancellation()
-                            if operationSettings.cloneEnabled, streamingBuffer.undoVersions != nil {
-                                cloneSource = UndoReceipt.CloneDigest.source(source, expected: rootInfo)
-                            }
                             usedDirectoryClone = operationSettings.cloneEnabled
                                 ? try cloneDirectoryRoot(source, expected: rootInfo, to: output, created: created,
-                                                         contents: streamingBuffer.contents)
+                                                         contents: streamingBuffer.contents,
+                                                         forUndo: streamingBuffer.undoVersions != nil,
+                                                         published: &publishedClone)
                                 : false
                         }
                     }
@@ -1041,11 +1040,11 @@ public struct LocalFileOperations: FileOperations {
                         }
                     }
                     if replacementDestination == nil, let versions = streamingBuffer.undoVersions,
-                       !usedDirectoryClone || cloneSource != nil {
+                       !usedDirectoryClone || publishedClone != nil {
                         undoReceipt = .capture(.copy, from: source, to: output, expected: created.identity,
                                                created: streamingBuffer.contents,
                                                versions: usedDirectoryClone ? nil : versions,
-                                               cloneSource: usedDirectoryClone ? cloneSource : nil)
+                                               publishedClone: publishedClone)
                     }
                     if !usedDirectoryClone { transfer?.flush() }
                     if operationSettings.verifyCopiesWithChecksum {
@@ -2021,7 +2020,8 @@ public struct LocalFileOperations: FileOperations {
     /// scanned source, so a root renamed or replaced during a conflict decision is
     /// never cloned in its place.
     private func cloneDirectoryRoot(_ source: URL, expected: stat, to output: URL, created: CreatedOutput,
-                                    contents: StagedEntry.Manifest) throws -> Bool {
+                                    contents: StagedEntry.Manifest, forUndo: Bool,
+                                    published: inout UndoReceipt.Stamp?) throws -> Bool {
         try requireTransferSource(source)
         let sourceDirectory = try openDirectoryNoFollow(source)
         defer { _ = Darwin.close(sourceDirectory) }
@@ -2034,13 +2034,113 @@ public struct LocalFileOperations: FileOperations {
         let destinationParent = try openDirectory(output.deletingLastPathComponent())
         defer { _ = Darwin.close(destinationParent) }
         try requireTransferDestination(output.deletingLastPathComponent(), in: destinationParent)
+        // A whole-tree clone has no per-entry creation callbacks. Only the
+        // native descriptor operation in a private workshop can issue a receipt.
+        // Keep provider, archive delivery and unstaged copies on their original
+        // path, without adopting anything from a publicly visible listing.
+        if forUndo, capabilities is DarwinFileSystemCapabilities, stagedSources == nil,
+           StagedEntry.recording == nil, ExpansionBudget.extraction == nil {
+            try OperationAuthority.current?.requireFileChanges()
+            if let result = try stageDirectoryClone(sourceDirectory, source: source, parent: destinationParent,
+                                                    output: output, created: created, contents: contents,
+                                                    published: &published) {
+                return result
+            }
+        }
+        try requireTransferDestination(output.deletingLastPathComponent(), in: destinationParent)
+        try OperationAuthority.current?.requireFileChanges()
         guard try capabilities.cloneFile(sourceDescriptor: sourceDirectory, source: source,
                                          destinationDirectory: destinationParent,
                                          destinationName: output.lastPathComponent, destination: output) else { return false }
         created.identity = StagedEntry.identity(named: output.lastPathComponent, in: destinationParent)
-        // One call made the whole tree: it is read directly after that call.
-        StagedEntry.recordTree(named: output.lastPathComponent, in: destinationParent, into: contents)
+        if !forUndo { StagedEntry.recordTree(named: output.lastPathComponent, in: destinationParent, into: contents) }
         return true
+    }
+
+    @TaskLocal static var beforeClonePublication: (@Sendable (URL, URL) -> Void)?
+    @TaskLocal static var afterClonePublication: (@Sendable (URL) -> Void)?
+
+    /// Nil means a private workshop was unavailable. A failed publication
+    /// never retries through the unguarded path or replaces an occupied name.
+    private func stageDirectoryClone(_ sourceDirectory: Int32, source: URL, parent: Int32,
+                                     output: URL, created: CreatedOutput, contents: StagedEntry.Manifest,
+                                     published: inout UndoReceipt.Stamp?) throws -> Bool? {
+        let folder = output.deletingLastPathComponent()
+        let name = StagedEntry.Workshop.namePrefix + UUID().uuidString
+        let workURL = folder.appendingPathComponent(name, isDirectory: true)
+        guard mkdirat(parent, name, 0o700) == 0 else { return nil }
+        let work = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard work >= 0 else { throw Self.stagedEntryKept(at: workURL.path) }
+        defer { close(work) }
+        var info = stat()
+        guard fstat(work, &info) == 0 else { throw Self.stagedEntryKept(at: workURL.path) }
+        let stage = StagedEntry.Folder(url: workURL, created: .init(info))
+        let staged = workURL.appendingPathComponent("payload", isDirectory: true)
+        func removeEmptyWorkshop() throws {
+            guard StagedEntry.identity(named: name, in: parent) == stage.created,
+                  unlinkat(parent, name, AT_REMOVEDIR) == 0 else { throw Self.stagedEntryKept(at: workURL.path) }
+        }
+        guard info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o700,
+              (try? smbReservationHasNoACL(work, at: workURL)) == true else {
+            try removeEmptyWorkshop()
+            return nil
+        }
+        var before: UndoReceipt.Stamp?
+        let result: Bool?
+        do {
+            try Task.checkCancellation()
+            try OperationAuthority.current?.requireFileChanges()
+            if try capabilities.cloneFile(sourceDescriptor: sourceDirectory, source: source,
+                                          destinationDirectory: work, destinationName: "payload", destination: staged) {
+                guard let identity = StagedEntry.identity(named: "payload", in: work) else {
+                    throw Self.stagedEntryKept(at: staged.path)
+                }
+                StagedEntry.recordTree(named: "payload", in: work, into: stage.contents)
+                before = UndoReceipt.Stamp.read(staged, in: work, created: stage.contents)
+                Self.beforeClonePublication?(staged, output)
+                try Task.checkCancellation()
+                if let before, UndoReceipt.Stamp.read(staged, in: work, created: stage.contents) != before {
+                    throw Self.stagedEntryKept(at: staged.path)
+                }
+                try requireTransferDestination(folder, in: parent)
+                guard StagedEntry.identity(named: name, in: parent) == stage.created,
+                      StagedEntry.identity(at: workURL) == stage.created,
+                      StagedEntry.identity(named: "payload", in: work) == identity else {
+                    throw Self.stagedEntryKept(at: staged.path)
+                }
+                try Task.checkCancellation()
+                try OperationAuthority.current?.requireFileChanges()
+                guard renameatx_np(work, "payload", parent, output.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else {
+                    throw CorePOSIXError(code: errno, path: output.path)
+                }
+                created.identity = identity
+                // Only the root ctime changes on publication. The child
+                // identities and versions always come from the private tree.
+                if let before, before.tree != nil, fstatat(parent, output.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+                    let after = UndoReceipt.Stamp(info, tree: before.tree)
+                    if before.matchesAfterRename(after) {
+                        contents.record(contentsOf: stage.contents)
+                        published = after
+                    }
+                }
+                Self.afterClonePublication?(output)
+                result = true
+            } else {
+                result = false
+            }
+        } catch {
+            // A manifest alone cannot distinguish an in-place edit to a file
+            // or its resource fork. Never discard an unverifiable payload.
+            if !stage.contents.isEmpty {
+                guard let before, before.tree != nil,
+                      UndoReceipt.Stamp.read(staged, in: work, created: stage.contents) == before else {
+                    throw Self.stagedEntryKept(at: staged.path)
+                }
+            }
+            throw Self.discardingFolder(stage, after: error) ?? error
+        }
+        try removeEmptyWorkshop()
+        return result
     }
 
     /// Copies one entry relative to open parent descriptors and returns the manifest

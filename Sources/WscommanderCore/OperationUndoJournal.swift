@@ -56,7 +56,12 @@ public struct OperationUndoJournal {
               document.records.allSatisfy({ Self.valid($0.items) }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        history.publish(Array(document.records.suffix(self.capacity)))
+        // Old copy records could have adopted descendants after publication.
+        // Never replay even one side of such a transaction.
+        let trusted = document.records.filter { record in
+            !record.items.contains { $0.kind == .copy && $0.stamp.tree != nil && $0.ownedTree != true }
+        }
+        history.publish(Array(trusted.suffix(self.capacity)))
     }
 
     private static func valid(_ items: [UndoReceipt]) -> Bool {
@@ -171,6 +176,7 @@ struct UndoReceipt: Codable, Equatable, Sendable {
     let originalParent: Identity?
     let before: Stamp?
     var stamp: Stamp
+    var ownedTree: Bool?
     var folderChange: Change?
     // While other child names are still outstanding, keep only the proven
     // transitions. They never authorize a removal by themselves.
@@ -254,59 +260,6 @@ struct UndoReceipt: Codable, Equatable, Sendable {
         }
     }
 
-    /// A clone is created in one syscall. A listing taken afterwards cannot
-    /// establish which files that call made. Hash the source before cloning,
-    /// then fingerprint the same entries used to issue the output receipt.
-    final class CloneDigest {
-        private var hash = SHA256()
-        private var remaining: off_t = 64 * 1024 * 1024
-        private let buffer = UnsafeMutableRawPointer.allocate(byteCount: 128 * 1024, alignment: 16)
-        deinit { buffer.deallocate() }
-
-        static func source(_ url: URL, expected: stat) -> Data? {
-            let digest = CloneDigest()
-            guard let root = Stamp.read(url, collecting: digest), root.shallow == Stamp(expected) else { return nil }
-            return digest.finish()
-        }
-
-        func include(_ entry: stat, name: String, depth: Int, in directory: Int32) -> Bool {
-            let type = entry.st_mode & S_IFMT
-            guard !Task.isCancelled, type == S_IFREG || type == S_IFDIR || type == S_IFLNK else { return false }
-            // APFS changes a cloned directory's mtime as it populates it.
-            // Its actual times remain part of the persisted destination stamp.
-            let header = [Int64(depth), Int64(name.utf8.count), Int64(entry.st_mode),
-                          type == S_IFDIR ? 0 : entry.st_size,
-                          type == S_IFDIR ? 0 : Int64(entry.st_mtimespec.tv_sec),
-                          type == S_IFDIR ? 0 : Int64(entry.st_mtimespec.tv_nsec)]
-            header.withUnsafeBytes { hash.update(bufferPointer: $0) }
-            hash.update(data: Data(name.utf8))
-            if type == S_IFDIR { return true }
-            guard entry.st_size >= 0, entry.st_size <= remaining else { return false }
-            remaining -= entry.st_size
-            if type == S_IFLNK {
-                let length = readlinkat(directory, name, buffer.assumingMemoryBound(to: CChar.self), 128 * 1024)
-                guard length >= 0, length == entry.st_size else { return false }
-                hash.update(bufferPointer: .init(start: buffer, count: length))
-                return true
-            }
-            let file = openat(directory, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
-            guard file >= 0 else { return false }
-            defer { close(file) }
-            var info = stat()
-            guard fstat(file, &info) == 0, Stamp(info) == Stamp(entry) else { return false }
-            var offset: off_t = 0
-            while offset < entry.st_size {
-                let count = min(128 * 1024, Int(entry.st_size - offset))
-                guard !Task.isCancelled, pread(file, buffer, count, offset) == count else { return false }
-                hash.update(bufferPointer: .init(start: buffer, count: count))
-                offset += off_t(count)
-            }
-            return fstat(file, &info) == 0 && Stamp(info) == Stamp(entry)
-        }
-
-        func finish() -> Data { Data(hash.finalize()) }
-    }
-
     struct Stamp: Codable, Equatable, Sendable {
         let identity: Identity
         let mode: mode_t
@@ -343,12 +296,12 @@ struct UndoReceipt: Codable, Equatable, Sendable {
 
         static func read(_ url: URL, in directory: Int32 = AT_FDCWD,
                          created: StagedEntry.Manifest? = nil, versions: CopyVersions? = nil,
-                         proving proof: AncestorProof? = nil, collecting digest: CloneDigest? = nil) -> Self? {
+                         proving proof: AncestorProof? = nil) -> Self? {
             var info = stat()
             let name = directory == AT_FDCWD ? url.path : url.lastPathComponent
             guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
                   versions?.matches(info) != false else { return nil }
-            if info.st_mode & S_IFMT != S_IFDIR { return proof == nil && digest == nil ? Self(info) : nil }
+            if info.st_mode & S_IFMT != S_IFDIR { return proof == nil ? Self(info) : nil }
             // The persistent stamp hashes metadata. A directory mtime alone does not
             // detect a write to an existing descendant. Fail closed on large trees.
             var hash = SHA256()
@@ -370,7 +323,6 @@ struct UndoReceipt: Codable, Equatable, Sendable {
                     var entry = stat()
                     guard fstatat(folder, child, &entry, AT_SYMLINK_NOFOLLOW) == 0, entry.st_dev == info.st_dev,
                           created?.contains(StagedEntry.Identity(entry)) != false, versions?.matches(entry) != false,
-                          digest?.include(entry, name: child, depth: depth, in: folder) != false,
                           let bytes = try? encoder.encode(Self(entry)) else { return false }
                     hash.update(data: Data(child.utf8))
                     hash.update(data: bytes)
@@ -459,15 +411,18 @@ struct UndoReceipt: Codable, Equatable, Sendable {
 
     static func capture(_ kind: OperationUndoJournal.Kind, from original: URL, to current: URL,
                         expected: StagedEntry.Identity?, source: Source? = nil, created: StagedEntry.Manifest? = nil,
-                        versions: CopyVersions? = nil, cloneSource: Data? = nil) -> Self? {
-        let digest = cloneSource.map { _ in CloneDigest() }
+                        versions: CopyVersions? = nil, publishedClone: Stamp? = nil) -> Self? {
         guard let expected, original.path != current.path, let parent = Identity.parent(of: current),
-              let stamp = Stamp.read(current, created: created, versions: versions, collecting: digest),
-              digest?.finish() == cloneSource,
+              let stamp = Stamp.read(current, created: created, versions: versions),
+              publishedClone == nil || publishedClone == stamp,
               stamp.identity.device == expected.device, stamp.identity.inode == expected.inode,
               kind == .copy || source?.stamp.matchesAfterRename(stamp) == true else { return nil }
         var receipt = Self(kind: kind, original: original, current: current, parent: parent,
                            originalParent: source?.parent, before: source?.stamp, stamp: stamp)
+        if kind == .copy, stamp.tree != nil {
+            guard created != nil, versions != nil || publishedClone != nil else { return nil }
+            receipt.ownedTree = true
+        }
         if let source, source.parent == parent, let folder = Stamp.folder(current), folder.identity == parent {
             receipt.folderChange = Change(before: source.folder, after: folder)
         }

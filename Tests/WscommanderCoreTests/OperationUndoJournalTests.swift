@@ -392,6 +392,127 @@ final class OperationUndoJournalTests: XCTestCase {
         }
     }
 
+    func testNativeCloneNeverAdoptsPostPublicationForkFolderOrAttribute() async throws {
+        for kind in ["fork", "folder", "xattr"] {
+            let source = try folder("source-" + kind), dest = try folder("dest-" + kind)
+            let output = dest.appendingPathComponent("out", isDirectory: true)
+            let leaf = source.appendingPathComponent("leaf")
+            try payload.write(to: leaf)
+            try files.createDirectory(at: source.appendingPathComponent("sub"), withIntermediateDirectories: false)
+            let other = root.appendingPathComponent("other-" + kind)
+            let attribute = kind == "fork" ? "com.apple.ResourceFork" : "org.wscommander.test"
+            let target = output.appendingPathComponent(kind == "folder" ? "sub" : "leaf")
+            if kind != "xattr" {
+                try files.copyItem(at: kind == "folder" ? source.appendingPathComponent("sub") : leaf, to: other)
+                XCTAssertEqual(setxattr(other.path, attribute, "outside", 7, 0, 0), 0)
+                if kind == "fork" {
+                    var info = stat()
+                    XCTAssertEqual(lstat(leaf.path, &info), 0)
+                    var times = [info.st_atimespec, info.st_mtimespec]
+                    XCTAssertEqual(utimensat(AT_FDCWD, other.path, &times, 0), 0)
+                }
+            }
+            let external = StagedEntry.identity(at: other)
+            let report = await LocalFileOperations.$beforeClonePublication.withValue({ staged, final in
+                var info = stat()
+                XCTAssertEqual(lstat(staged.deletingLastPathComponent().path, &info), 0)
+                XCTAssertEqual(info.st_mode & 0o7777, 0o700)
+                XCTAssertEqual(info.st_uid, geteuid())
+                XCTAssertFalse(FileManager.default.fileExists(atPath: final.path))
+            }) {
+                await LocalFileOperations.$afterClonePublication.withValue({ _ in
+                    if kind == "xattr" {
+                        XCTAssertEqual(setxattr(target.path, attribute, "outside", 7, 0, 0), 0)
+                    } else {
+                        XCTAssertEqual(renamex_np(other.path, target.path, UInt32(RENAME_SWAP)), 0)
+                    }
+                }) { await run(.copyItem(source: source, destination: output)) }
+            }
+            XCTAssertEqual(report.items.first?.outcome, .completed)
+            XCTAssertNil(report.items.first?.undoReceipt)
+            try journal.record(report)
+            XCTAssertNil(journal.latest)
+            XCTAssertEqual(getxattr(target.path, attribute, nil, 0, 0, 0), 7)
+            if let external { XCTAssertEqual(StagedEntry.identity(at: target), external) }
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: dest.path), ["out"])
+        }
+    }
+
+    func testNativeCloneRecordsAResourceForkAndRefusesItsLaterEdit() async throws {
+        let source = try folder("tree"), dest = try folder("dest")
+        let leaf = source.appendingPathComponent("leaf"), output = dest.appendingPathComponent("tree/leaf")
+        try payload.write(to: leaf)
+        let attr = "com.apple.ResourceFork"
+        XCTAssertEqual(setxattr(leaf.path, attr, "original", 8, 0, 0), 0)
+        try journal.record(await run(.copy(sources: [source], destinationDirectory: dest)))
+        XCTAssertEqual(journal.latest?.kind, .copy)
+        XCTAssertEqual(getxattr(output.path, attr, nil, 0, 0, 0), 8)
+        XCTAssertEqual(setxattr(output.path, attr, "external", 8, 0, 0), 0)
+        try await undo(.copy, succeeds: false)
+        XCTAssertEqual(try Data(contentsOf: output), payload)
+        XCTAssertEqual(getxattr(output.path, attr, nil, 0, 0, 0), 8)
+    }
+
+    func testPrivateClonePublicationRequiresFreeNameAndLiveAuthority() async throws {
+        let source = try folder("tree")
+        try payload.write(to: source.appendingPathComponent("leaf"))
+        for revoke in [true, false] {
+            let dest = try folder(UUID().uuidString)
+            let output = dest.appendingPathComponent("new")
+            let marker = root.appendingPathComponent(UUID().uuidString)
+            let unrelated = Data("outside".utf8)
+            let authority = OperationAuthority(holds: { !FileManager.default.fileExists(atPath: marker.path) })
+            let report = await OperationAuthority.$current.withValue(authority) {
+                await LocalFileOperations.$beforeClonePublication.withValue({ _, _ in
+                    try? unrelated.write(to: revoke ? marker : output, options: .withoutOverwriting)
+                }) { await run(.copyItem(source: source, destination: output)) }
+            }
+            XCTAssertNotEqual(report.items.first?.outcome, .completed)
+            XCTAssertNil(report.items.first?.undoReceipt)
+            XCTAssertEqual(try Data(contentsOf: revoke ? marker : output), unrelated)
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: dest.path), revoke ? [] : ["new"])
+        }
+    }
+
+    func testFailedPublicationPreservesAnEditedStagedResourceFork() async throws {
+        let source = try folder("tree"), dest = try folder("dest")
+        try payload.write(to: source.appendingPathComponent("leaf"))
+        let output = dest.appendingPathComponent("out")
+        let collision = Data("occupied".utf8)
+        let attr = "com.apple.ResourceFork"
+        let report = await LocalFileOperations.$beforeClonePublication.withValue({ staged, final in
+            XCTAssertEqual(setxattr(staged.appendingPathComponent("leaf").path, attr, "outside", 7, 0, 0), 0)
+            try? collision.write(to: final, options: .withoutOverwriting)
+        }) { await run(.copyItem(source: source, destination: output)) }
+        XCTAssertNotEqual(report.items.first?.outcome, .completed)
+        XCTAssertNil(report.items.first?.undoReceipt)
+        XCTAssertEqual(try Data(contentsOf: output), collision)
+        let entries = try files.contentsOfDirectory(at: dest, includingPropertiesForKeys: nil)
+        let workshop = try XCTUnwrap(entries.first { $0.lastPathComponent.hasPrefix(StagedEntry.Workshop.namePrefix) })
+        let leaf = workshop.appendingPathComponent("payload/leaf")
+        XCTAssertEqual(try Data(contentsOf: leaf), payload)
+        XCTAssertEqual(getxattr(leaf.path, attr, nil, 0, 0, 0), 7)
+    }
+
+    func testLegacyDirectoryCopyWithoutOwnershipProofIsExcludedAfterReopen() async throws {
+        let source = try folder("tree"), dest = try folder("dest")
+        try payload.write(to: source.appendingPathComponent("leaf"))
+        try journal.record(await run(.rename(source: try file("a"), destination: root.appendingPathComponent("b"))))
+        let previous = try XCTUnwrap(journal.latest)
+        try journal.record(await run(.copy(sources: [source], destinationDirectory: dest)))
+        XCTAssertEqual(journal.latest?.kind, .copy)
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        var records = try XCTUnwrap(document["records"] as? [[String: Any]])
+        var items = try XCTUnwrap(records.last?["items"] as? [[String: Any]])
+        XCTAssertNotNil(items[0].removeValue(forKey: "ownedTree"))
+        records[records.count - 1]["items"] = items
+        document["records"] = records
+        try JSONSerialization.data(withJSONObject: document).write(to: fileURL, options: .atomic)
+        journal = try OperationUndoJournal(fileURL: fileURL)
+        XCTAssertEqual(journal.latest, previous)
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("tree/leaf")), payload)
+    }
+
     func testDirectoryCloneDoesNotAdoptAddedOrEditedChildren() async throws {
         let tree = try folder("source")
         try payload.write(to: tree.appendingPathComponent("a"))
