@@ -1825,7 +1825,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     /// Answers every waiting conflict with Cancel and closes the visible conflict sheet.
     private static func itemCount(for operation: FileOperation) -> Int {
         switch operation {
-        case .deduplicate(let plan): return plan.pairs.count
+        case .deduplicate(let plan, _): return plan.pairs.count
         case .copy(let sources, _), .move(let sources, _), .trash(let sources, _): return sources.count
         case .rename, .copyItem, .moveItem, .createDirectory: return 1
         }

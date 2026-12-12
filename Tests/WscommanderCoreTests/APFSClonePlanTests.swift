@@ -4,14 +4,34 @@ import XCTest
 @testable import WscommanderCore
 
 final class APFSClonePlanTests: XCTestCase {
-    private var root: URL!
+    private struct FixtureTrash: TrashCapabilityProviding {
+        let directory: URL
+        func trashDirectory(for itemURL: URL) throws -> URL { directory }
+    }
+
+    private var fixture: URL!
+    private var root: URL { fixture.appendingPathComponent("files", isDirectory: true) }
+    private var trash: FixtureTrash { FixtureTrash(directory: fixture.appendingPathComponent("Trash", isDirectory: true)) }
+
+    private func recoveredFile() throws -> URL {
+        let folders = try FileManager.default.contentsOfDirectory(at: trash.directory, includingPropertiesForKeys: nil)
+        XCTAssertEqual(folders.count, 1)
+        let folder = try XCTUnwrap(folders.first)
+        XCTAssertTrue(folder.lastPathComponent.hasPrefix("WS Commander "))
+        return folder.appendingPathComponent(second.lastPathComponent)
+    }
+
     private var first: URL { root.appendingPathComponent("a") }
     private var second: URL { root.appendingPathComponent("b") }
     private let bytes = Data(repeating: 0x32, count: 512 * 1024)
 
     override func setUpWithError() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        fixture = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        for directory in [fixture!, root, trash.directory] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
         try bytes.write(to: first)
         try bytes.write(to: second)
         var mount = statfs()
@@ -21,7 +41,7 @@ final class APFSClonePlanTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        if let root { try FileManager.default.removeItem(at: root) }
+        if let fixture { try FileManager.default.removeItem(at: fixture) }
     }
 
     private func plan() throws -> APFSClonePlan {
@@ -54,7 +74,7 @@ final class APFSClonePlanTests: XCTestCase {
         XCTAssertEqual(request.pairs.count, 1)
         XCTAssertEqual(request.estimatedBytes, UInt64(bytes.count))
         let queue = FileOperationQueue(operations: LocalFileOperations())
-        let id = await queue.enqueue(.deduplicate(request))
+        let id = await queue.enqueue(.deduplicate(request, trash: trash))
         await queue.waitUntilFinished(id)
         let snapshot = await queue.snapshot()
         let report = try XCTUnwrap(snapshot.operations.first?.report)
@@ -62,6 +82,10 @@ final class APFSClonePlanTests: XCTestCase {
         XCTAssertEqual(try info(first).st_ino, source.st_ino)
         let new = try info(second)
         XCTAssertNotEqual(new.st_ino, old.st_ino)
+        let recovery = try recoveredFile()
+        XCTAssertEqual(try info(recovery).st_ino, old.st_ino)
+        XCTAssertEqual(try info(recovery).st_dev, old.st_dev)
+        XCTAssertEqual(try Data(contentsOf: recovery), bytes)
         XCTAssertNotEqual(new.st_ino, source.st_ino)
         XCTAssertTrue(DuplicateVersion(new).sameMetadata(as: DuplicateVersion(old)))
         XCTAssertEqual(getxattr(second.path, "wsc.keeper", nil, 0, 0, 0), -1)
@@ -88,7 +112,7 @@ final class APFSClonePlanTests: XCTestCase {
         defer { acl_free(UnsafeMutableRawPointer(list)) }
         XCTAssertEqual(acl_set_file(second.path, ACL_TYPE_EXTENDED, list), 0)
         let pair = try XCTUnwrap(plan().pairs.first)
-        try APFSClonePlan.replace(pair)
+        try APFSClonePlan.replace(pair, trash: trash)
         let copied = try XCTUnwrap(acl_get_file(second.path, ACL_TYPE_EXTENDED))
         defer { acl_free(UnsafeMutableRawPointer(copied)) }
         let description = try XCTUnwrap(acl_to_text(copied, nil))
@@ -131,12 +155,12 @@ final class APFSClonePlanTests: XCTestCase {
         let stale = try XCTUnwrap(plan().pairs.first)
         try bytes.write(to: second, options: .atomic)
         let now = try info(second)
-        XCTAssertThrowsError(try APFSClonePlan.replace(stale))
+        XCTAssertThrowsError(try APFSClonePlan.replace(stale, trash: trash))
         let pair = try XCTUnwrap(plan().pairs.first)
         var changed = bytes
         changed[changed.endIndex - 1] = 0xff
         try changed.write(to: first)
-        XCTAssertThrowsError(try APFSClonePlan.replace(pair))
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash))
         XCTAssertEqual(try Data(contentsOf: first), changed)
         XCTAssertEqual(try Data(contentsOf: second), bytes)
         XCTAssertEqual(try info(second).st_ino, now.st_ino)
@@ -149,18 +173,18 @@ final class APFSClonePlanTests: XCTestCase {
         let request = try APFSClonePlan(groups: DuplicateFinder.find(in: [root]).groups, selected: [first, second, third])
         XCTAssertEqual(request.pairs.map(\.target.url), [first])
         XCTAssertEqual(request.pairs.map(\.keeper.url), [second])
-        try APFSClonePlan.replace(XCTUnwrap(request.pairs.first))
+        try APFSClonePlan.replace(XCTUnwrap(request.pairs.first), trash: trash)
         XCTAssertEqual(try storage(first).cloneID, try storage(third).cloneID)
     }
 
     func testLinkSubstitutionAfterScanAndTargetMetadataChangesAreRejected() throws {
         let request = try XCTUnwrap(plan().pairs.first)
         XCTAssertEqual(chmod(second.path, 0o400), 0)
-        XCTAssertThrowsError(try APFSClonePlan.replace(request))
+        XCTAssertThrowsError(try APFSClonePlan.replace(request, trash: trash))
         let afterChange = try XCTUnwrap(plan().pairs.first)
         try FileManager.default.removeItem(at: second)
         try FileManager.default.createSymbolicLink(at: second, withDestinationURL: first)
-        XCTAssertThrowsError(try APFSClonePlan.replace(afterChange))
+        XCTAssertThrowsError(try APFSClonePlan.replace(afterChange, trash: trash))
         XCTAssertEqual(try info(second).st_mode & S_IFMT, S_IFLNK)
         XCTAssertEqual(try Data(contentsOf: first), bytes)
         try assertNoStaging()
@@ -170,7 +194,7 @@ final class APFSClonePlanTests: XCTestCase {
         let pair = try XCTUnwrap(plan().pairs.first)
         let other = Data("another file".utf8)
         let before = try info(second)
-        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, staged in
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, staged in
             if step == .beforeSwap { try other.write(to: staged, options: .atomic) }
         })) { error in
             guard let retained = (error as? APFSClonePlan.Retained)?.url else { return XCTFail("Expected recovery path") }
@@ -184,9 +208,10 @@ final class APFSClonePlanTests: XCTestCase {
     private func mappedWrite(to url: URL, body: (UnsafeMutableRawPointer) throws -> Void) throws {
         let fd = open(url.path, O_RDWR | O_CLOEXEC)
         guard fd >= 0 else { throw CorePOSIXError(errno) }
-        defer { close(fd) }
         let page = mmap(nil, bytes.count, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
-        guard let page, page != MAP_FAILED else { throw CorePOSIXError(errno) }
+        let code = errno
+        close(fd) // Only the mapping survives the scan.
+        guard let page, page != MAP_FAILED else { throw CorePOSIXError(code) }
         defer { munmap(page, bytes.count) }
         try body(page)
     }
@@ -196,7 +221,7 @@ final class APFSClonePlanTests: XCTestCase {
             let pair = try XCTUnwrap(plan().pairs.first)
             let original = try info(second)
             var injected = false
-            XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+            XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, _ in
                 guard step == .beforeSwap else { return }
                 page.storeBytes(of: UInt8(0x71), as: UInt8.self)
                 injected = true
@@ -215,7 +240,7 @@ final class APFSClonePlanTests: XCTestCase {
             let pair = try XCTUnwrap(plan().pairs.first)
             let original = try info(second)
             var reads = 0
-            XCTAssertThrowsError(try APFSClonePlan.replace(pair, checkpoint: {
+            XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, checkpoint: {
                 reads += 1
                 // Two 256 KiB chunks and EOF have completed for the keeper.
                 if reads == 4 { page.storeBytes(of: UInt8(0x72), as: UInt8.self) }
@@ -232,7 +257,7 @@ final class APFSClonePlanTests: XCTestCase {
         try mappedWrite(to: second) { page in
             let pair = try XCTUnwrap(plan().pairs.first)
             let original = try info(second)
-            XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+            XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, _ in
                 if step == .afterSwap { page.storeBytes(of: UInt8(0x73), as: UInt8.self) }
             }))
             XCTAssertEqual(try info(second).st_ino, original.st_ino)
@@ -241,10 +266,75 @@ final class APFSClonePlanTests: XCTestCase {
         }
     }
 
+    func testMappedWriteBehindFinalReadAndAfterReturnKeepsTheOriginalInode() throws {
+        // Match the 64 MiB reproduction without keeping two large buffers.
+        for url in [first, second] {
+            let writer = try FileHandle(forWritingTo: url)
+            defer { try? writer.close() }
+            for _ in 0..<128 { try writer.write(contentsOf: bytes) }
+        }
+        func prefix(_ url: URL) throws -> Data {
+            let reader = try FileHandle(forReadingFrom: url)
+            defer { try? reader.close() }
+            return try XCTUnwrap(reader.read(upToCount: 2))
+        }
+        try mappedWrite(to: second) { page in
+            let original = try info(second)
+            var chunks = 0
+            let report = try plan().perform(trash: trash, finalReadCheckpoint: {
+                chunks += 1
+                // The first page has already been consumed by the last hash.
+                if chunks == 2 { page.storeBytes(of: UInt8(0x74), as: UInt8.self) }
+            }, progress: { _ in })
+            XCTAssertGreaterThanOrEqual(chunks, 2)
+            // Some hosts update ctime in time for safe rollback.
+            let restored = try info(second).st_ino == original.st_ino
+            let recovered = try restored ? second : recoveredFile()
+            XCTAssertEqual(report.items.first?.outcome == .completed, !restored)
+            XCTAssertEqual(try info(recovered).st_ino, original.st_ino)
+            XCTAssertEqual(try info(recovered).st_dev, original.st_dev)
+            XCTAssertEqual(try prefix(recovered).first, 0x74)
+            page.storeBytes(of: UInt8(0x75), toByteOffset: 1, as: UInt8.self)
+            XCTAssertEqual(try prefix(recovered), Data([0x74, 0x75]))
+            XCTAssertEqual(try prefix(first), bytes.prefix(2))
+            if !restored { XCTAssertEqual(try prefix(second), bytes.prefix(2)) }
+            try assertNoStaging()
+        }
+    }
+
+    func testUnavailableTrashFailsWithoutReplacingTheOriginal() throws {
+        let original = try info(second)
+        try FileManager.default.removeItem(at: trash.directory)
+        let report = try plan().perform(trash: trash, progress: { _ in })
+        guard case .failed = report.items.first?.outcome else { return XCTFail("Expected failure") }
+        XCTAssertEqual(try info(second).st_ino, original.st_ino)
+        XCTAssertEqual(try Data(contentsOf: second), bytes)
+        try assertNoStaging()
+    }
+
+    func testTrashReplacedAfterSwapRestoresOriginalAndKeepsPublishedClone() throws {
+        let pair = try XCTUnwrap(plan().pairs.first)
+        let original = try info(second)
+        var published: ino_t?
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, _ in
+            guard step == .afterSwap else { return }
+            published = try self.info(self.second).st_ino
+            try FileManager.default.removeItem(at: self.trash.directory)
+            try FileManager.default.createDirectory(at: self.trash.directory, withIntermediateDirectories: false)
+        })) { error in
+            guard let retained = (error as? APFSClonePlan.Retained)?.url else { return XCTFail("Expected recovery path") }
+            XCTAssertEqual(try? self.info(retained).st_ino, published)
+        }
+        XCTAssertNotNil(published)
+        XCTAssertEqual(try info(second).st_ino, original.st_ino)
+        XCTAssertEqual(try Data(contentsOf: second), bytes)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: trash.directory.path).isEmpty)
+    }
+
     func testPreSwapEditIsKept() throws {
         let pair = try XCTUnwrap(plan().pairs.first)
         let edit = Data("edited after verification".utf8)
-        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, _ in
             if step == .beforeSwap { try edit.write(to: self.second) }
         }))
         XCTAssertEqual(try Data(contentsOf: second), edit)
@@ -255,7 +345,7 @@ final class APFSClonePlanTests: XCTestCase {
         let pair = try XCTUnwrap(plan().pairs.first)
         let before = try info(second)
         var observedSwap = false
-        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, backup in
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, backup in
             if step == .afterSwap {
                 observedSwap = true
                 XCTAssertEqual(try self.info(backup).st_ino, before.st_ino)
@@ -274,7 +364,7 @@ final class APFSClonePlanTests: XCTestCase {
         let request = try plan()
         let before = try info(second)
         let queue = FileOperationQueue(operations: LocalFileOperations())
-        let id = await queue.enqueue(.deduplicate(request), id: UUID(), authority: OperationAuthority(holds: { true }))
+        let id = await queue.enqueue(.deduplicate(request, trash: trash), id: UUID(), authority: OperationAuthority(holds: { true }))
         await queue.waitUntilFinished(id)
         let snapshot = await queue.snapshot()
         guard case .failed = snapshot.operations.first?.state else { return XCTFail("Expected denied API operation") }
@@ -285,7 +375,7 @@ final class APFSClonePlanTests: XCTestCase {
     func testCancellationBeforeSwapCleansCloneAndKeepsOriginal() throws {
         let pair = try XCTUnwrap(plan().pairs.first)
         let before = try info(second)
-        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, _ in
             if step == .beforeSwap { throw CancellationError() }
         })) { XCTAssertTrue($0 is CancellationError) }
         XCTAssertEqual(try info(second).st_ino, before.st_ino)
@@ -295,7 +385,7 @@ final class APFSClonePlanTests: XCTestCase {
     func testRollbackKeepsInPlaceEditToPublishedClone() throws {
         let pair = try XCTUnwrap(plan().pairs.first)
         let edit = Data("editing the clone".utf8)
-        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, _ in
             if step == .afterSwap { try edit.write(to: self.second) }
         })) { error in
             guard let backup = (error as? APFSClonePlan.Retained)?.url else { return XCTFail("Expected recovery path") }
@@ -309,7 +399,7 @@ final class APFSClonePlanTests: XCTestCase {
         let pair = try XCTUnwrap(plan().pairs.first)
         let original = try info(second)
         let arrival = Data("new arrival".utf8)
-        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, trash: trash, inspect: { step, _ in
             if step == .afterSwap { try arrival.write(to: self.second, options: .atomic) }
         })) { error in
             guard let backup = (error as? APFSClonePlan.Retained)?.url else { return XCTFail("Expected recovery path, got \(error)") }

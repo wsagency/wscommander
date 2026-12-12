@@ -1028,8 +1028,8 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
         alert.messageText = cloneButton.title
         let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: plan.estimatedBytes), countStyle: .file)
         alert.informativeText = String.localizedStringWithFormat(
-            String(localized: "Files to replace: %1$lld · Estimated savings: %2$@"), Int64(plan.pairs.count), amount
-        ) + "\n\n" + String(localized: "Each original on the left stays in place. Its clone replaces the file on the right. Both paths remain editable independently. This cannot be undone.")
+            String(localized: "Files to replace: %1$lld · Estimated savings after emptying Trash: %2$@"), Int64(plan.pairs.count), amount
+        ) + "\n\n" + String(localized: "Close editors first. Each file on the left stays in place. Its clone replaces the file on the right. You can edit both independently. The replaced file moves to a WS Commander folder in Trash. If Trash is unavailable, the operation stops for that pair. Check for late edits there before emptying Trash.")
         let list = NSTextView()
         list.isEditable = false
         list.isRichText = false
@@ -1064,7 +1064,7 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
         let saved = completed.reduce(UInt64(0)) { $0 + $1.estimatedBytes }
         let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: saved), countStyle: .file)
         summary.stringValue = String.localizedStringWithFormat(
-            String(localized: "Cloned: %1$lld · Not completed: %2$lld · Estimated savings: %3$@"),
+            String(localized: "Cloned: %1$lld · Not completed: %2$lld · Estimated savings after emptying Trash: %3$@"),
             Int64(completed.count), Int64(plan.pairs.count - completed.count), amount
         )
         summary.toolTip = summary.stringValue

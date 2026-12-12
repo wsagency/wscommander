@@ -94,6 +94,12 @@ public struct APFSClonePlan: Sendable {
         guard first == second else { throw CorePOSIXError(EXDEV) }
     }
 
+    // Permit macOS's standard aliases, but no user-controlled symlink in the path.
+    private static func directoryPath(_ directory: String) -> String {
+        ["/tmp", "/var"].contains { CleanupFileSystem.isPath(directory, inside: $0) }
+            ? "/private" + directory : directory
+    }
+
     private final class Held {
         let file: DuplicateFile
         let version: DuplicateVersion
@@ -106,10 +112,7 @@ public struct APFSClonePlan: Sendable {
                   version.mode & S_IFMT == S_IFREG, version.owner == geteuid(),
                   version.mode & (S_ISUID | S_ISGID) == 0,
                   version.flags & ~UInt32(UF_HIDDEN | UF_NODUMP) == 0 else { throw CorePOSIXError(EPERM) }
-            let directory = file.url.deletingLastPathComponent().path
-            // Permit macOS's standard aliases, but no user-controlled symlink in the path.
-            let path = ["/tmp", "/var"].contains { CleanupFileSystem.isPath(directory, inside: $0) }
-                ? "/private" + directory : directory
+            let path = directoryPath(file.url.deletingLastPathComponent().path)
             let parent = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
             guard parent >= 0 else { throw CorePOSIXError(errno) }
             let fd = openat(parent, file.url.lastPathComponent, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
@@ -150,7 +153,8 @@ public struct APFSClonePlan: Sendable {
             }
             var folder = URL(fileURLWithPath: actual, isDirectory: true)
             while folder.path != "/" {
-                guard !["app", "appex", "bundle", "framework", "plugin", "kext", "xpc", "pkg"].contains(folder.pathExtension.lowercased()),
+                guard ![".trash", ".trashes"].contains(folder.lastPathComponent.lowercased()),
+                      !["app", "appex", "bundle", "framework", "plugin", "kext", "xpc", "pkg"].contains(folder.pathExtension.lowercased()),
                       try folder.resourceValues(forKeys: [.isPackageKey]).isPackage == false else { throw CorePOSIXError(EPERM) }
                 folder.deleteLastPathComponent()
             }
@@ -233,9 +237,37 @@ public struct APFSClonePlan: Sendable {
         return try Checksums.sha256(descriptor: fd, cancellable: cancellable, checkpoint: checkpoint)
     }
 
-    /// Each pair commits independently. The displaced inode stays in an owned,
-    /// private sibling folder until the swap and both names have been verified.
-    static func replace(_ pair: Pair, checkpoint: () -> Void = {},
+    /// The original must stay on the same volume, even if a writer has only
+    /// a shared mapping left. Never copy to another volume or fall back to delete.
+    private final class Trash {
+        let url: URL
+        let fd: Int32
+        let identity: StagedEntry.Identity
+
+        init(for target: Held, provider: any TrashCapabilityProviding) throws {
+            let url = try provider.trashDirectory(for: target.file.url)
+            guard url.isFileURL else { throw CorePOSIXError(ENOTSUP) }
+            let fd = open(directoryPath(url.path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else { throw CorePOSIXError(errno) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+                  info.st_dev == target.info.st_dev else {
+                close(fd)
+                throw CorePOSIXError(EPERM)
+            }
+            self.fd = fd
+            self.url = url
+            identity = .init(info)
+        }
+
+        deinit { close(fd) }
+        var isCurrent: Bool { StagedEntry.identity(at: url) == identity }
+    }
+
+    /// Each pair commits independently. The private sibling folder becomes
+    /// a visible recovery folder in the volume's Trash, with the original name.
+    static func replace(_ pair: Pair, trash provider: any TrashCapabilityProviding,
+                        checkpoint: () -> Void = {}, finalReadCheckpoint: () -> Void = {},
                         inspect: (Step, URL) throws -> Void = { _, _ in }) throws {
         try Task.checkCancellation()
         let keeper = try Held(pair.keeper), target = try Held(pair.target)
@@ -249,7 +281,11 @@ public struct APFSClonePlan: Sendable {
             try item.validateLocation()
             try item.validateName()
         }
-        let folder = ".wsc-clone-" + UUID().uuidString
+        let trash = try Trash(for: target, provider: provider)
+        let name = target.file.url.lastPathComponent
+        let token = UUID().uuidString
+        let folder = ".wsc-clone-" + token
+        let trashName = "WS Commander " + token
         let workURL = pair.target.url.deletingLastPathComponent().appendingPathComponent(folder, isDirectory: true)
         guard mkdirat(target.parent, folder, 0o700) == 0 else { throw CorePOSIXError(errno) }
         let work = openat(target.parent, folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -259,8 +295,20 @@ public struct APFSClonePlan: Sendable {
             var path = [CChar](repeating: 0, count: Int(PATH_MAX))
             return fcntl(work, F_GETPATH, &path) == 0 ? URL(fileURLWithPath: String(cString: path), isDirectory: true) : workURL
         }
-        var staged: URL { recoveryFolder.appendingPathComponent("copy") }
+        var staged: URL { recoveryFolder.appendingPathComponent(name) }
         let workID = StagedEntry.identity(of: work)
+        // Move the entire folder in one exclusive rename. An open writable
+        // mapping can still dirty an already verified page at any later time.
+        // Keeping the inode (including on rollback of a published clone) lets
+        // those writes reach a recoverable file even after all descriptors close.
+        func moveToTrash(_ expected: StagedEntry.Identity) throws {
+            guard trash.isCurrent, let workID,
+                  StagedEntry.identity(named: folder, in: target.parent) == workID,
+                  StagedEntry.identity(named: name, in: work) == expected else { throw CorePOSIXError(ESTALE) }
+            guard renameatx_np(target.parent, folder, trash.fd, trashName, UInt32(RENAME_EXCL)) == 0 else {
+                throw CorePOSIXError(errno)
+            }
+        }
         func removeFolder() -> Bool {
             workID != nil && StagedEntry.identity(named: folder, in: target.parent) == workID
                 && unlinkat(target.parent, folder, AT_REMOVEDIR) == 0
@@ -271,24 +319,23 @@ public struct APFSClonePlan: Sendable {
             guard fstat(work, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
                   try acl(work).isEmpty else { throw CorePOSIXError(EPERM) }
             try Task.checkCancellation()
-            guard fclonefileat(keeper.fd, work, "copy", 0) == 0 else { throw CorePOSIXError(errno) }
-            let clone = openat(work, "copy", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fclonefileat(keeper.fd, work, name, 0) == 0 else { throw CorePOSIXError(errno) }
+            let clone = openat(work, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard clone >= 0 else { throw Retained(url: staged) }
             defer { close(clone) }
             guard let created = StagedEntry.identity(of: clone), created != target.version.identity,
                   created != keeper.version.identity, try Storage(clone).cloneID == source.cloneID else {
                 throw Retained(url: staged)
             }
-            let name = target.file.url.lastPathComponent
             func swap() throws {
-                guard renameatx_np(work, "copy", target.parent, name, UInt32(RENAME_SWAP)) == 0 else {
+                guard renameatx_np(work, name, target.parent, name, UInt32(RENAME_SWAP)) == 0 else {
                     throw CorePOSIXError(errno)
                 }
             }
             var swapped = false
             var installed: DuplicateVersion?
             do {
-                guard try version("copy", in: work).links == 1 else { throw Retained(url: staged) }
+                guard try version(name, in: work).links == 1 else { throw Retained(url: staged) }
                 // The keeper may have changed through a mapped page while the
                 // target was being hashed. Verify the actual clone, then restore
                 // the target's timestamps after that read.
@@ -305,42 +352,46 @@ public struct APFSClonePlan: Sendable {
                 try Task.checkCancellation()
                 try keeper.validateName()
                 try target.validateName()
-                guard StagedEntry.identity(named: folder, in: target.parent) == workID,
+                guard trash.isCurrent, StagedEntry.identity(named: folder, in: target.parent) == workID,
                       try Storage(clone).cloneID == source.cloneID,
                       try Storage(target.fd).privateBytes > 0,
-                      try version("copy", in: work) == prepared else { throw CorePOSIXError(ESTALE) }
+                      try version(name, in: work) == prepared else { throw CorePOSIXError(ESTALE) }
                 try swap()
                 swapped = true
                 let published = try version(name, in: target.parent)
                 guard published.identity == created, published.sameMetadata(as: prepared),
                       try Storage(clone).cloneID == source.cloneID else { throw Retained(url: staged) }
                 installed = published
-                let displaced = try version("copy", in: work)
+                let displaced = try version(name, in: work)
                 try inspect(.afterSwap, staged)
                 guard displaced.identity == target.version.identity, displaced.sameMetadata(as: target.version) else {
                     throw CorePOSIXError(ESTALE)
                 }
-                // Do not pause with the original hidden. Re-read it *last*,
-                // immediately before the final name checks and unlink. This sees
-                // unsynced writes even through a mapping opened before the scan.
+                // Do not pause with the original hidden. Detect visible edits
+                // for rollback, but never treat a hash as exclusion of writers.
                 guard try digest(clone, cancellable: false) == approved else { throw Retained(url: staged) }
                 try target.validateLocation()
                 try keeper.validateName()
-                guard try digest(target.fd, cancellable: false) == approved,
-                      try version(name, in: target.parent) == published, try version("copy", in: work) == displaced
+                guard try digest(target.fd, cancellable: false, checkpoint: finalReadCheckpoint) == approved,
+                      try version(name, in: target.parent) == published, try version(name, in: work) == displaced
                 else { throw CorePOSIXError(ESTALE) }
-                guard unlinkat(work, "copy", 0) == 0 else { throw CorePOSIXError(errno) }
+                try moveToTrash(displaced.identity)
             } catch {
                 if swapped {
                     // Even an in-place edit to the published clone must survive.
                     // Keep the original with a recovery path if rollback would lose it.
                     guard let installed, (try? digest(clone, cancellable: false)) == approved,
                           (try? version(name, in: target.parent)) == installed,
-                          StagedEntry.identity(named: "copy", in: work) == target.version.identity,
+                          StagedEntry.identity(named: name, in: work) == target.version.identity,
                           (try? swap()) != nil else { throw Retained(url: staged) }
+                    // A second writer may have opened the clone during the swap.
+                    // Preserve that inode too, even if Trash has gone away.
+                    try? moveToTrash(created)
+                    throw Retained(url: staged)
                 }
-                guard !(error is Retained), StagedEntry.identity(named: "copy", in: work) == created,
-                      unlinkat(work, "copy", 0) == 0 else { throw Retained(url: staged) }
+                // Only an unpublished clone can be removed outright.
+                guard !(error is Retained), StagedEntry.identity(named: name, in: work) == created,
+                      unlinkat(work, name, 0) == 0 else { throw Retained(url: staged) }
                 throw error
             }
         } catch {
@@ -348,12 +399,17 @@ public struct APFSClonePlan: Sendable {
             guard removeFolder() else { throw Retained(url: recoveryFolder) }
             throw error
         }
-        guard removeFolder() else { throw Retained(url: recoveryFolder) }
+        guard trash.isCurrent, let workID,
+              StagedEntry.identity(named: trashName, in: trash.fd) == workID,
+              StagedEntry.identity(named: name, in: work) == target.version.identity else {
+            throw Retained(url: staged)
+        }
     }
 
     struct Retained: Error { let url: URL }
 
-    func perform(progress: (FileOperationProgress) -> Void) -> FileOperationReport {
+    func perform(trash: any TrashCapabilityProviding, finalReadCheckpoint: () -> Void = {},
+                 progress: (FileOperationProgress) -> Void) -> FileOperationReport {
         var items: [FileOperationItemResult] = []
         for (index, pair) in pairs.enumerated() {
             let path = pair.target.url.path
@@ -364,7 +420,7 @@ public struct APFSClonePlan: Sendable {
             do {
                 checkpoint()
                 guard OperationAuthority.current == nil else { throw CorePOSIXError(EPERM) }
-                try Self.replace(pair, checkpoint: checkpoint)
+                try Self.replace(pair, trash: trash, checkpoint: checkpoint, finalReadCheckpoint: finalReadCheckpoint)
                 outcome = .completed
             } catch is CancellationError {
                 outcome = .cancelled

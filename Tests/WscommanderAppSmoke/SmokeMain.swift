@@ -325,8 +325,12 @@ enum WscommanderAppSmoke {
                     """#.utf8).write(to: helper)
                 appDelegate.directCopyHelper = helper
             }
+            let fixtureTrash = home.appendingPathComponent("FixtureTrash", isDirectory: true)
+            try FileManager.default.createDirectory(at: fixtureTrash, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
             appDelegate.trashCapabilityProvider = SmokeTrashCapabilityProvider(
-                noTrashRoot: targetLocation.appendingPathComponent("delete-no-trash", isDirectory: true)
+                noTrashRoot: targetLocation.appendingPathComponent("delete-no-trash", isDirectory: true),
+                fixtureTrash: fixtureTrash
             )
             appDelegate.networkNearbyBrowserFactory = { FakeNearbyServiceBrowser() }
             appDelegate.applicationLauncher = RecordingApplicationLauncher()
@@ -5306,16 +5310,13 @@ private final class AppKitSmoke {
             didVerifyUtilityComparison = true
         }
         if utilityDialogScenarioStarted {
-            if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
-                finishSmokePhase()
-                succeeded = true
-                if requestedPhase == .utilityDialogs {
-                    print("SMOKE PHASE PASS: utility-dialogs (including expanded duplicate outline selection)")
-                } else {
-                    print("SMOKE PASS: external open/reveal routing and bundle declarations (callback-level; Finder Services menu and Dock drops unobserved); hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO browsing/extraction; F5 add/F8 delete within ZIP; nested-archive navigation; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
-                }
-                fflush(stdout)
-                timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
+            guard advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) else { return }
+            if requestedPhase == .utilityDialogs {
+                finishUtilitySmoke(timer: timer)
+            } else {
+                // Both panes are back at the conflict fixtures. Resume the
+                // cancellation scenario for its final, irreversible quit check.
+                utilityDialogScenarioStarted = false
             }
             return
         }
@@ -7073,14 +7074,17 @@ private final class AppKitSmoke {
                   !appDelegate.operationPresenter.hasPendingOperations,
                   window.attachedSheet == nil else { return }
             didVerifyCancelledTransfer = true
+            // applicationShouldTerminate permanently closes the queue. Exercise
+            // all utility actions, including the paused clone, before asking to quit.
+            beginUtilityDialogScenario(leftPane: leftPane, rightPane: rightPane, timer: timer)
             return
         }
         let terminationSource = targetPath.appendingPathComponent("termination-conflict.txt")
-        guard let localLeft = leftPane.navigation.location.localStandardizedURL else {
-            fail("Expected the smoke pane to hold a local location.", timer: timer)
+        guard leftPane.navigation.location.localStandardizedURL == leftPath.standardizedFileURL else {
+            fail("The termination conflict destination pane did not return to its fixture.", timer: timer)
             return
         }
-        let terminationDestination = localLeft.appendingPathComponent("termination-conflict.txt")
+        let terminationDestination = leftPath.appendingPathComponent("termination-conflict.txt")
         if !didCreateTerminationConflict {
             guard window.attachedSheet == nil else { return }
             do {
@@ -7132,10 +7136,13 @@ private final class AppKitSmoke {
             } catch {
                 fail("Change Attributes utility smoke could not read its result: \(error.localizedDescription)", timer: timer); return
             }
-            if !utilityDialogScenarioStarted {
-                beginUtilityDialogScenario(leftPane: leftPane, rightPane: rightPane, timer: timer)
+            if rightPane.navigation.location.localStandardizedURL != rightPath.standardizedFileURL {
+                rightPane.goToLocation(.local(rightPath))
                 return
             }
+            guard !leftPane.isListingInProgress, !rightPane.isListingInProgress else { return }
+            finishUtilitySmoke(timer: timer)
+            return
         }
         guard let sheet = window.attachedSheet,
               containsLabel("An item already exists", in: sheet.contentView) else {
@@ -9435,7 +9442,12 @@ private final class AppKitSmoke {
                         clone.performClick(nil)
                         return false
                     }
-                    guard result.stringValue.contains("Cloned: 1"), lstat(target.path, &info) == 0, info.st_ino != original,
+                    guard result.stringValue.contains("Cloned: 1"), result.stringValue.contains("after emptying Trash"),
+                          let trash = (appDelegate.trashCapabilityProvider as? SmokeTrashCapabilityProvider)?.fixtureTrash,
+                          let folders = try? FileManager.default.contentsOfDirectory(at: trash, includingPropertiesForKeys: nil),
+                          folders.count == 1, let folder = folders.first, folder.lastPathComponent.hasPrefix("WS Commander "),
+                          lstat(folder.appendingPathComponent(target.lastPathComponent).path, &info) == 0, info.st_ino == original,
+                          lstat(target.path, &info) == 0, info.st_ino != original,
                           (try? Data(contentsOf: target)) == Data("Menu-driven utility smoke fixture\n".utf8) else {
                         fail("APFS clone action did not replace the intended file: \(result.stringValue)", timer: timer)
                         return false
@@ -9555,10 +9567,11 @@ private final class AppKitSmoke {
 
         default:
             guard utilityDialogScenarioStage >= 18 else { return false }
+            let restoreRight = requestedPhase == .utilityDialogs ? rightPath : targetPath
             if leftPane.navigation.location.localStandardizedURL != leftPath.standardizedFileURL ||
-               rightPane.navigation.location.localStandardizedURL != rightPath.standardizedFileURL {
+               rightPane.navigation.location.localStandardizedURL != restoreRight.standardizedFileURL {
                 leftPane.goToLocation(.local(leftPath))
-                rightPane.goToLocation(.local(rightPath))
+                rightPane.goToLocation(.local(restoreRight))
                 return false
             }
             guard !leftPane.isListingInProgress, !rightPane.isListingInProgress else { return false }
@@ -9568,6 +9581,20 @@ private final class AppKitSmoke {
             return true
         }
     }
+    private func finishUtilitySmoke(timer: Timer) {
+        finishSmokePhase()
+        succeeded = true
+        if requestedPhase == .utilityDialogs {
+            print("SMOKE PHASE PASS: utility-dialogs (including expanded duplicate outline selection)")
+        } else {
+            print("SMOKE PASS: external open/reveal routing and bundle declarations (callback-level; Finder Services menu and Dock drops unobserved); hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO browsing/extraction; F5 add/F8 delete within ZIP; nested-archive navigation; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
+        }
+        fflush(stdout)
+        timer.invalidate()
+        utilityModalAutomationTimer?.invalidate()
+        stopApplication()
+    }
+
     private func fail(_ message: String, timer: Timer) {
         finishSmokePhase()
         succeeded = false
@@ -15462,6 +15489,7 @@ private func isInertSmokeMarkdown(_ view: NSTextView?) -> Bool {
 }
 private struct SmokeTrashCapabilityProvider: TrashCapabilityProviding {
     let noTrashRoot: URL
+    let fixtureTrash: URL
 
     func trashDirectory(for itemURL: URL) throws -> URL {
         let root = noTrashRoot.standardizedFileURL.path
@@ -15469,6 +15497,6 @@ private struct SmokeTrashCapabilityProvider: TrashCapabilityProviding {
         if path == root || path.hasPrefix(root + "/") {
             throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
         }
-        return try SystemTrashCapabilityProvider().trashDirectory(for: itemURL)
+        return fixtureTrash
     }
 }

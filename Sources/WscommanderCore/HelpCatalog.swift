@@ -394,14 +394,14 @@ public enum HelpCatalog {
                 HelpSection(
                     heading: "Share storage between duplicate files",
                     anchor: "share-storage-between-duplicate-files",
-                    body: "On a local APFS volume, choose Commands > Find Duplicate Files…. Select a group or at least two files in a group. Click Deduplicate via APFS Clone and review each pair and the estimated savings before you confirm.",
+                    body: "Close editors first. On a local APFS volume, choose Commands > Find Duplicate Files…. Select a group or at least two files in a group. Click Deduplicate via APFS Clone and review each pair before you confirm.",
                     bullets: [
-                        "Keep the file on the left as the original. WS Commander replaces the file on the right with a clone after checking both SHA-256 hashes. You can edit either file independently.",
-                        "Check the result in Duplicate Files. Only completed replacements count toward estimated savings. Snapshots and shared blocks can affect the space you recover.",
-                        "Run the search again if files change. WS Commander skips protected files, hard links and copies that already share all their data."
+                        "Keep the file on the left as the original. WS Commander checks both SHA-256 hashes and replaces the file on the right with a clone. You can edit either file independently.",
+                        "Check Duplicate Files for completed replacements. WS Commander skips protected files, hard links and copies that already share all their data. If the volume has no accessible Trash, the pair fails without permanent deletion. Check the operation report for any recovery path.",
+                        "To recover a replaced file, open Trash in Finder. Drag the corresponding WS Commander folder with its unique suffix to a safe location. The file inside keeps its original name. Compare it with the clone before restoring it."
                     ],
                     callouts: [
-                        HelpCallout(kind: .warning, text: "Replacing a file changes its file identity. Close editors first. You cannot undo completed replacements by cancelling the operation.")
+                        HelpCallout(kind: .warning, text: "An editor that still has the old file open can save changes to the file in Trash. Check for late edits before you empty Trash. The estimate counts completed replacements only. Space becomes available after you empty Trash and may be lower because of snapshots or shared blocks.")
                     ]
                 )
             ]

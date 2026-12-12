@@ -246,7 +246,7 @@ enum AdmittedOperation: Sendable {
                 return Scope([.local(source), .local(target), .local(target.deletingLastPathComponent())])
             case .createDirectory(let directory):
                 return Scope([.local(directory)])
-            case .deduplicate(let plan):
+            case .deduplicate(let plan, _):
                 return Scope(plan.pairs.flatMap { [.local($0.keeper.url), .local($0.target.url.deletingLastPathComponent())] })
             case .trash(let sources, _):
                 return Scope(sources.map(PaneLocation.local))
