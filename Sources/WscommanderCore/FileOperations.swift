@@ -1545,8 +1545,9 @@ public struct LocalFileOperations: FileOperations {
     /// Removes the folder an operation created and worked in, with what it recorded there,
     /// while its name still holds that folder. Returns what to report: `error`, with what
     /// stayed; nil when there is nothing to report.
-    static func discardingFolder(_ staging: StagedEntry.Folder, after error: Error?) -> Error? {
-        guard let leftover = staging.remove() else { return error }
+    static func discardingFolder(_ staging: StagedEntry.Folder, after error: Error?,
+                                 validating validate: StagedEntry.RemovalCheck? = nil) -> Error? {
+        guard let leftover = staging.remove(validating: validate) else { return error }
         return OperationFailure.stagedFileKept(error.flatMap { $0 is CancellationError ? nil : $0.localizedDescription }, leftover)
     }
 
@@ -2089,6 +2090,7 @@ public struct LocalFileOperations: FileOperations {
             return nil
         }
         var before: UndoReceipt.Stamp?
+        var verifiedClone: UndoReceipt.CloneProof?
         var cloned = false
         let result: Bool?
         do {
@@ -2115,6 +2117,7 @@ public struct LocalFileOperations: FileOperations {
                     if let stamp = UndoReceipt.Stamp.read(staged, in: work, collecting: copy),
                        stamp.tree != nil, sourceStamp?.tree != nil, copy.finish() == original.finish() {
                         before = stamp
+                        verifiedClone = copy
                     }
                 }
                 Self.beforeClonePublication?(staged, output)
@@ -2152,10 +2155,11 @@ public struct LocalFileOperations: FileOperations {
             // A manifest alone cannot distinguish an in-place edit to a file
             // or its resource fork. Never discard an unverifiable payload.
             if cloned {
-                guard let before, before.tree != nil,
+                guard let before, before.tree != nil, let verifiedClone,
                       UndoReceipt.Stamp.read(staged, in: work, created: stage.contents) == before else {
                     throw Self.stagedEntryKept(at: staged.path)
                 }
+                throw Self.discardingFolder(stage, after: error, validating: verifiedClone.canRemove) ?? error
             }
             throw Self.discardingFolder(stage, after: error) ?? error
         }

@@ -320,8 +320,9 @@ enum StagedEntry {
 
         /// Removes the folder with what was recorded in it. Nil when nothing has its name any
         /// more; otherwise the sentences to report: what was kept, and where.
-        func remove(before check: ((_ folder: Int32, _ path: String) throws -> Void)? = nil) -> String? {
-            StagedEntry.remove(url, created: created, contents: contents, before: check)
+        func remove(validating validate: RemovalCheck? = nil,
+                    before check: ((_ folder: Int32, _ path: String) throws -> Void)? = nil) -> String? {
+            StagedEntry.remove(url, created: created, contents: contents, validating: validate, before: check)
         }
     }
 
@@ -507,6 +508,10 @@ enum StagedEntry {
         }
     }
 
+    /// An additional version check for a recorded child. Called before entering
+    /// a directory, then again with `emptied` set just before removing it.
+    typealias RemovalCheck = (_ parent: Int32, _ name: String, _ entry: stat, _ emptied: Bool) -> Bool
+
     /// Takes away the staged entry at `url`, a file or a folder, while the name still holds
     /// the entry that was created (`created`). Of a folder, only what `contents` records is
     /// removed, through descriptors: an entry that is not recorded, or is on another device (a
@@ -518,6 +523,7 @@ enum StagedEntry {
     /// not the operation's (or nothing was recorded about it) and was kept; or what in the
     /// folder was kept, and that the folder remains; or that it could not be removed.
     static func remove(_ url: URL, created: Identity?, contents: Manifest? = nil,
+                       validating validate: RemovalCheck? = nil,
                        before check: ((_ folder: Int32, _ path: String) throws -> Void)? = nil) -> String? {
         let name = url.lastPathComponent
         let parent = openFolder(url.deletingLastPathComponent(), followingLinks: true)
@@ -539,11 +545,13 @@ enum StagedEntry {
             guard identity(of: folder) == created else { return kept(at: url.path) }
             var unknown: [String] = []
             let place = location(of: folder)
-            guard empty(folder, at: url.path, device: info.st_dev, contents: contents, before: check, unknown: &unknown) else {
-                // What stayed that is not the operation's is named, up to a few; the folder
-                // holds the rest. A folder that was moved meanwhile is named where it is now.
+            guard empty(folder, at: url.path, device: info.st_dev, contents: contents,
+                        validating: validate, before: check, unknown: &unknown) else {
+                // A verified clone has a bounded snapshot. Name all of its changed
+                // entries, and the folder itself if it moved or more entries arrived.
                 let now = location(of: folder)
-                return (unknown.prefix(3).map(kept(at:)) + [remains(at: now == place ? url.path : now ?? url.path, isFolder: true)]).joined(separator: " ")
+                let reported = unknown.prefix(validate == nil ? 3 : 4097)
+                return (reported.map(kept(at:)) + [remains(at: now == place ? url.path : now ?? url.path, isFolder: true)]).joined(separator: " ")
             }
             // The name must still be the folder that was emptied.
             guard identity(named: name, in: parent) == created else { return kept(at: url.path) }
@@ -620,6 +628,7 @@ enum StagedEntry {
     /// (it is the operation's by its place, too: a folder that was moved away is somebody's),
     /// and `check` must not throw. False when something stayed.
     private static func empty(_ folder: Int32, at path: String, device: dev_t, contents: Manifest?,
+                              validating validate: RemovalCheck?,
                               before check: ((_ folder: Int32, _ path: String) throws -> Void)?, unknown: inout [String]) -> Bool {
         guard let names = names(in: folder), let place = location(of: folder) else { return false }
         var emptied = true
@@ -630,10 +639,14 @@ enum StagedEntry {
             guard location(of: folder) == place else { return false }
             var info = stat()
             guard name.withCString({ fstatat(folder, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0 else {
-                if errno != ENOENT { emptied = false }
+                if errno != ENOENT {
+                    if validate != nil { unknown.append(path + "/" + name) }
+                    emptied = false
+                }
                 continue
             }
-            guard info.st_dev == device, contents?.contains(Identity(info)) == true else {
+            guard info.st_dev == device, contents?.contains(Identity(info)) == true,
+                  validate?(folder, name, info, false) != false else {
                 unknown.append(path + "/" + name)
                 emptied = false
                 continue
@@ -642,20 +655,32 @@ enum StagedEntry {
             if info.st_mode & S_IFMT == S_IFDIR {
                 let child = name.withCString { openat(folder, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
                 guard child >= 0 else {
+                    if validate != nil { unknown.append(path + "/" + name) }
                     emptied = false
                     continue
                 }
+                let previous = unknown.count
                 let childEmptied = Identity(info) == identity(of: child)
-                    && empty(child, at: path + "/" + name, device: device, contents: contents, before: check, unknown: &unknown)
+                    && empty(child, at: path + "/" + name, device: device, contents: contents,
+                             validating: validate, before: check, unknown: &unknown)
                 _ = close(child)
                 // The name must still be the folder that was emptied.
                 guard childEmptied, identity(named: name, in: folder) == Identity(info) else {
+                    if validate != nil, unknown.count == previous { unknown.append(path + "/" + name) }
+                    emptied = false
+                    continue
+                }
+                guard validate?(folder, name, info, true) != false else {
+                    unknown.append(path + "/" + name)
                     emptied = false
                     continue
                 }
                 flags = AT_REMOVEDIR
             }
-            if name.withCString({ unlinkat(folder, $0, flags) }) != 0, errno != ENOENT { emptied = false }
+            if name.withCString({ unlinkat(folder, $0, flags) }) != 0, errno != ENOENT {
+                if validate != nil { unknown.append(path + "/" + name) }
+                emptied = false
+            }
         }
         return emptied
     }

@@ -119,6 +119,8 @@ For a new local directory clone, the native engine creates a private sibling fol
 
 The engine publishes with an exclusive rename. Only a verified private snapshot matching the published tree can authorize undo. Direct directory clones without private staging, including custom providers, get no undo entry. Version 2 of the journal skips version 1 transactions containing folder copies. If publication fails or the user cancels, cleanup requires a verified clone that still matches its snapshot. The report names any retained payload, preserves cancellation status and lists the unprocessed items. If checksum verification rejects a visible directory clone, the engine leaves it in place because newly added entries may belong to another writer.
 
+During cleanup the engine also checks each file, link and initially empty folder against its verified version immediately before removal. Removing children changes their parent’s size and timestamps, so after emptying a folder the engine rechecks its identity, permissions, flags, ACL and extended attributes. Changed entries stay in place with their paths in the report. The last descriptor-relative check and `unlinkat` are separate system calls. A change between those two calls can still be lost.
+
 After publication, the saved metadata snapshot uses inode change times to detect extended attribute and resource fork edits. Filesystem checks and renames are separate calls. An edit made after the last post-rename scan has visited a child can remain at the recovery location, including Trash, even when Undo reports success.
 
 ## FSEvents reconciliation

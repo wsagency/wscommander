@@ -528,6 +528,102 @@ final class OperationUndoJournalTests: XCTestCase {
         XCTAssertFalse(files.fileExists(atPath: dest.appendingPathComponent("src").path))
     }
 
+    func testCancelledCloneRechecksEachVersionDuringCleanup() async throws {
+        let source = try folder("source"), first = try file("first"), last = try file("last")
+        let nested = try folder("source/nested")
+        for name in ["leaf", "other"] { try payload.write(to: nested.appendingPathComponent(name)) }
+        let sources: [PaneEntryReference] = [.local(first), .local(source), .local(last)]
+        for change in ["attribute", "fork", "data", "directory", "none"] {
+            let dest = try folder(UUID().uuidString)
+            let key = change == "fork" ? "com.apple.ResourceFork" : "org.wscommander.cleanup"
+            let target = change == "directory" ? "nested" : "leaf"
+            let report = await Task {
+                await LocalFileOperations.$beforeClonePublication.withValue({ _, _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }) {
+                    await UndoReceipt.CloneProof.$beforeRemoval.withValue({ parent, name in
+                        guard change != "none", name == target else { return }
+                        let fd = openat(parent, name, O_NOFOLLOW | (change == "data" ? O_WRONLY : O_RDONLY))
+                        guard fd >= 0 else { return XCTFail("Missing staged entry") }
+                        defer { close(fd) }
+                        if change == "data" {
+                            var info = stat()
+                            XCTAssertEqual(fstat(fd, &info), 0)
+                            XCTAssertEqual(pwrite(fd, "edited", 6, 0), 6)
+                            var times = [info.st_atimespec, info.st_mtimespec]
+                            XCTAssertEqual(futimens(fd, &times), 0)
+                        } else {
+                            XCTAssertEqual(fsetxattr(fd, key, "edited", 6, 0, 0), 0)
+                        }
+                    }) { await self.pane.perform(.copy(sources, to: .local(dest))) }
+                }
+            }.value
+            XCTAssertTrue(report.wasCancelled)
+            XCTAssertEqual(report.items.map(\.source), sources)
+            XCTAssertEqual(report.items.first?.outcome, .completed)
+            XCTAssertEqual(report.items.last?.outcome, .cancelled)
+            XCTAssertTrue(report.items.dropFirst().allSatisfy { $0.undoReceipt == nil })
+            try journal.record(report)
+            XCTAssertEqual(journal.latest?.count, 1)
+            XCTAssertEqual(journal.latest?.name, "first")
+            let entries = try files.contentsOfDirectory(at: dest, includingPropertiesForKeys: nil)
+            if change == "none" {
+                XCTAssertEqual(report.items[1].outcome, .cancelled)
+                XCTAssertEqual(entries.map(\.lastPathComponent), ["first"])
+                continue
+            }
+            let work = try XCTUnwrap(entries.first { $0.lastPathComponent.hasPrefix(StagedEntry.Workshop.namePrefix) })
+            let folder = dest.appendingPathComponent(work.lastPathComponent).appendingPathComponent("payload/nested")
+            let retained = change == "directory" ? folder : folder.appendingPathComponent("leaf")
+            guard case .failed(let reason) = report.items[1].outcome else { return XCTFail("Missing cleanup failure") }
+            XCTAssertTrue(reason.contains(retained.path))
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: folder.path), change == "directory" ? [] : ["leaf"])
+            if change == "data" {
+                XCTAssertEqual(try Data(contentsOf: retained), Data("edited".utf8))
+            } else {
+                var bytes = [UInt8](repeating: 0, count: 6)
+                XCTAssertEqual(getxattr(retained.path, key, &bytes, 6, 0, 0), 6)
+                XCTAssertEqual(bytes, Array("edited".utf8))
+            }
+            XCTAssertEqual(try Data(contentsOf: nested.appendingPathComponent("leaf")), payload)
+        }
+    }
+
+    func testCancelledCloneReportsAllChangedLeavesIncludingEmptyDirectory() async throws {
+        let source = try folder("source"), dest = try folder("dest")
+        let leaves = ["one", "two", "three", "four"]
+        for name in leaves { try payload.write(to: source.appendingPathComponent(name)) }
+        _ = try folder("source/empty")
+        let key = "org.wscommander.cleanup"
+        let report = await Task {
+            await LocalFileOperations.$beforeClonePublication.withValue({ _, _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }) {
+                await UndoReceipt.CloneProof.$beforeRemoval.withValue({ parent, name in
+                    if name == "empty" {
+                        var times = [timespec(tv_sec: 1, tv_nsec: 0), timespec(tv_sec: 2, tv_nsec: 0)]
+                        XCTAssertEqual(utimensat(parent, name, &times, AT_SYMLINK_NOFOLLOW), 0)
+                    } else if leaves.contains(name) {
+                        let fd = openat(parent, name, O_NOFOLLOW | O_RDONLY)
+                        defer { close(fd) }
+                        XCTAssertEqual(fsetxattr(fd, key, "edited", 6, 0, 0), 0)
+                    }
+                }) { await self.run(.copy(sources: [source], destinationDirectory: dest)) }
+            }
+        }.value
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertNil(report.items.first?.undoReceipt)
+        guard case .failed(let reason) = report.items.first?.outcome else { return XCTFail("Missing recovery paths") }
+        let work = try XCTUnwrap(try files.contentsOfDirectory(atPath: dest.path).first)
+        let tree = dest.appendingPathComponent(work).appendingPathComponent("payload")
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: tree.path).sorted(), (leaves + ["empty"]).sorted())
+        for name in leaves + ["empty"] {
+            let retained = tree.appendingPathComponent(name)
+            XCTAssertTrue(reason.contains(retained.path))
+            if name != "empty" { XCTAssertEqual(getxattr(retained.path, key, nil, 0, 0, 0), 6) }
+        }
+    }
+
     func testEarlyStagedChangesCannotAuthorizeCleanupOrUndo() async throws {
         let source = try folder("source"), tail = try file("tail")
         let original = source.appendingPathComponent("leaf")

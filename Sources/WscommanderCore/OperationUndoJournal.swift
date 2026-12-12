@@ -266,7 +266,14 @@ struct UndoReceipt: Codable, Equatable, Sendable {
         private let manifest: StagedEntry.Manifest?
         private let interval: ClosedRange<UInt64>?
         private var hash = SHA256()
-        private var remaining = 8 * 1024 * 1024
+        private static let attributeLimit = 8 * 1024 * 1024
+        private var remaining = attributeLimit
+        private var cleanupRemaining = attributeLimit
+        // Only the staged side holds these transient versions, bounded by the
+        // same entry limit as the snapshot. They are never persisted.
+        private var versions: [StagedEntry.Identity: Stamp] = [:]
+        private var directoryAttributes: [StagedEntry.Identity: Data] = [:]
+        private var hadChildren: Set<StagedEntry.Identity> = []
 
         init(manifest: StagedEntry.Manifest? = nil, interval: ClosedRange<UInt64>? = nil) {
             self.manifest = manifest
@@ -275,7 +282,11 @@ struct UndoReceipt: Codable, Equatable, Sendable {
 
         func finish() -> Data { Data(hash.finalize()) }
 
-        private func add(_ bytes: Data) {
+        func recordChildren(of folder: stat) {
+            if manifest != nil { hadChildren.insert(StagedEntry.Identity(folder)) }
+        }
+
+        private static func add(_ bytes: Data, to hash: inout SHA256) {
             withUnsafeBytes(of: bytes.count) { hash.update(bufferPointer: $0) }
             hash.update(data: bytes)
         }
@@ -302,7 +313,7 @@ struct UndoReceipt: Codable, Equatable, Sendable {
                           type == S_IFDIR ? 0 : entry.st_size, type == S_IFDIR ? 0 : Int64(entry.st_mtimespec.tv_sec),
                           type == S_IFDIR ? 0 : Int64(entry.st_mtimespec.tv_nsec)]
             header.withUnsafeBytes { hash.update(bufferPointer: $0) }
-            add(depth == 0 ? Data() : Data(name.utf8))
+            Self.add(depth == 0 ? Data() : Data(name.utf8), to: &hash)
             if type == S_IFREG, entry.st_size > 0 {
                 // APFS reports the same data-stream ID for pure clones. No
                 // second read of large files, and no content-only fallback.
@@ -319,31 +330,66 @@ struct UndoReceipt: Codable, Equatable, Sendable {
                 guard readlinkat(parent, name, &link, link.count) == entry.st_size else { return false }
                 link.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0.prefix(Int(entry.st_size)))) }
             }
-            guard attributes(fd), fstat(fd, &actual) == 0, Stamp(actual) == Stamp(entry) else { return false }
-            manifest?.record(StagedEntry.Identity(entry))
+            guard let attributes = Self.attributes(fd, entry, remaining: &remaining),
+                  fstat(fd, &actual) == 0, Stamp(actual) == Stamp(entry) else { return false }
+            hash.update(data: attributes)
+            if let manifest {
+                let id = StagedEntry.Identity(entry)
+                manifest.record(id)
+                versions[id] = Stamp(entry)
+                if type == S_IFDIR { directoryAttributes[id] = attributes }
+            }
             return true
+        }
+
+        @TaskLocal static var beforeRemoval: (@Sendable (Int32, String) -> Void)?
+
+        /// A prior whole-tree validation can already be stale while earlier
+        /// siblings are being removed. Never advance a leaf's recorded ctime.
+        func canRemove(_ parent: Int32, _ name: String, _ entry: stat, _ emptied: Bool) -> Bool {
+            let id = StagedEntry.Identity(entry)
+            guard let expected = versions[id], Stamp(entry) == expected else { return false }
+            if !emptied && entry.st_mode & S_IFMT == S_IFDIR { return true }
+            Self.beforeRemoval?(parent, name)
+            var current = stat()
+            if !emptied || !hadChildren.contains(id) {
+                return fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0 && Stamp(current) == expected
+            }
+            // Removing children changes the directory's size, mtime and ctime.
+            // Its identity, permissions, flags, ACL and attributes must survive.
+            let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            var folder = stat()
+            guard fstat(fd, &folder) == 0, Identity(folder) == expected.identity, folder.st_mode == expected.mode,
+                  (try? LocalFileOperations.hasNoExtendedACL(fd, path: name)) == true,
+                  let attributes = Self.attributes(fd, folder, remaining: &cleanupRemaining),
+                  attributes == directoryAttributes[id] else { return false }
+            return fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0 && Stamp(current) == Stamp(folder)
         }
 
         // Include every name and value, including com.apple.ResourceFork.
         // An unreadable, changing or oversized attribute invalidates the proof.
-        private func attributes(_ fd: Int32) -> Bool {
+        private static func attributes(_ fd: Int32, _ entry: stat, remaining: inout Int) -> Data? {
+            var hash = SHA256()
+            [entry.st_uid, entry.st_gid, entry.st_flags].withUnsafeBytes { hash.update(bufferPointer: $0) }
             let count = flistxattr(fd, nil, 0, 0)
-            guard count >= 0, count <= remaining, count <= 65536 else { return false }
+            guard count >= 0, count <= remaining, count <= 65536 else { return nil }
             remaining -= count
             var names = [UInt8](repeating: 0, count: count)
-            guard flistxattr(fd, &names, count, 0) == count, count == 0 || names.last == 0 else { return false }
+            guard flistxattr(fd, &names, count, 0) == count, count == 0 || names.last == 0 else { return nil }
             withUnsafeBytes(of: count) { hash.update(bufferPointer: $0) }
             for bytes in names.split(separator: 0).sorted(by: { $0.lexicographicallyPrecedes($1) }) {
-                guard let name = String(bytes: bytes, encoding: .utf8) else { return false }
+                guard let name = String(bytes: bytes, encoding: .utf8) else { return nil }
                 let size = fgetxattr(fd, name, nil, 0, 0, 0)
-                guard size >= 0, size <= remaining else { return false }
+                guard size >= 0, size <= remaining else { return nil }
                 remaining -= size
                 var value = Data(count: size)
-                guard value.withUnsafeMutableBytes({ fgetxattr(fd, name, $0.baseAddress, size, 0, 0) }) == size else { return false }
-                add(Data(bytes))
-                add(value)
+                guard value.withUnsafeMutableBytes({ fgetxattr(fd, name, $0.baseAddress, size, 0, 0) }) == size else { return nil }
+                add(Data(bytes), to: &hash)
+                add(value, to: &hash)
             }
-            return true
+            return Data(hash.finalize())
         }
     }
 
@@ -406,6 +452,7 @@ struct UndoReceipt: Codable, Equatable, Sendable {
                 defer { close(folder) }
                 guard StagedEntry.identity(of: folder) == StagedEntry.Identity(expected),
                       let names = StagedEntry.names(in: folder, limit: remaining) else { return false }
+                if !names.isEmpty { clone?.recordChildren(of: expected) }
                 remaining -= names.count
                 for child in names.sorted() {
                     var entry = stat()
