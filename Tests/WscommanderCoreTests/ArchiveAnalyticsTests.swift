@@ -101,6 +101,52 @@ final class ArchiveAnalyticsTests: XCTestCase {
         }
     }
 
+    func testSkippedLinkKeepsArchiveSourceAndCountsOnlyPublishedFiles() async throws {
+        for tar in [false, true] {
+            for move in [false, true] {
+                for withPayload in [false, true] {
+                    let fixture = try AutomationFixture(self)
+                    let folder = fixture.left.appendingPathComponent("folder")
+                    let link = folder.appendingPathComponent("alias")
+                    let file = folder.appendingPathComponent("regular")
+                    let fm = FileManager.default
+                    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+                    try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "../a.txt")
+                    if withPayload { try Data("six123".utf8).write(to: file) }
+                    let archive = fixture.root.appendingPathComponent(tar ? "case.tar" : "case.zip")
+                    if tar {
+                        _ = try TarArchiveWriter.create(from: [fixture.file], at: archive, options: .init(format: .tar))
+                    } else {
+                        _ = try ZipArchiveWriter.create(from: [fixture.file], at: archive)
+                    }
+                    let destination = PaneLocation.archive(archiveURL: archive, innerPath: "")
+                    let operation = move ? PaneOperation.move([.local(folder)], to: destination)
+                                         : PaneOperation.copy([.local(folder)], to: destination)
+                    let store = AnalyticsStore(url: fixture.root.appendingPathComponent("analytics.json"))
+                    let queue = PaneOperationQueue(executor: .init(remote: .init(profiles: [])), analytics: store)
+                    let id = await queue.enqueue(operation, id: UUID(), mayStart: { true })
+                    await queue.waitUntilFinished(id)
+                    let snapshot = await queue.snapshot()
+                    let job = try XCTUnwrap(snapshot.operations.first)
+                    let report = store.report(.all)
+                    let expected = withPayload ? 6 : 0
+                    let paths = try tar ? TarArchive(url: archive).entries.map(\.path) : ZipArchive(url: archive).entries.map(\.path)
+                    XCTAssertEqual(paths.contains("folder/regular"), withPayload)
+                    XCTAssertFalse(paths.contains("folder/alias"))
+                    XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), "../a.txt")
+                    if withPayload { XCTAssertEqual(try Data(contentsOf: file), Data("six123".utf8)) }
+                    XCTAssertEqual(job.report?.items.first?.outcome, .skipped)
+                    XCTAssertEqual(job.progress.completedBytes, Int64(expected))
+                    XCTAssertEqual(report.operations["copy"]?.bytes ?? 0, Int64(expected))
+                    XCTAssertEqual(report.operations["copy"]?.items ?? 0, withPayload ? 1 : 0)
+                    XCTAssertNil(report.operations["move"])
+                    XCTAssertEqual(report[.agentCopyBytes], expected)
+                    XCTAssertEqual(report[.agentMoveBytes], 0)
+                }
+            }
+        }
+    }
+
     func testWholeZIPDeliveryCountsEachRootOnceWithAndWithoutClones() async throws {
         for clone in [false, true] {
             let fixture = try AutomationFixture(self)

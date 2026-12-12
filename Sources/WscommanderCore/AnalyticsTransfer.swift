@@ -92,6 +92,12 @@ final class TransferMeasurement: @unchecked Sendable {
     func start() { started = ProcessInfo.processInfo.systemUptime }
     func count(_ key: AnalyticsCounter) { lock.withLock { value.counts[key, default: 0] += 1 } }
     func credit(_ size: Int64) { lock.withLock { value.bytes = FileOperationProgress.addingBytes(value.bytes, size) } }
+    /// The report still marks the selection as skipped. Progress supplies its published
+    /// bytes, so add one item here and classify a retained move source as a copy.
+    func partialCopy(bytes: Int64, move: Bool) {
+        lock.withLock { value.items += 1 }
+        if move { retainedSource(bytes: bytes) }
+    }
     func retainedSource(bytes: Int64) {
         lock.withLock {
             value.retainedItems += 1

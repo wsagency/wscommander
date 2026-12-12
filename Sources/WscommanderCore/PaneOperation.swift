@@ -710,7 +710,13 @@ public struct PaneFileOperations: Sendable {
                     if checks != nil, case .archive(let url, _) = destination, let rewrite = target.archiveRewrite {
                         archiveVersions[url] = rewrite.committedVersion
                     }
+                    // A skipped symlink keeps the folder in place. The archive writer can
+                    // still confirm how much regular-file content it published alongside it.
+                    let published = target.skipped ? (target.archiveRewrite?.additionBytes ?? 0) : target.publishedBytes
                     if target.skipped {
+                        if let published, published > 0 {
+                            TransferMeasurement.current?.partialCopy(bytes: published, move: operation.kind == .move)
+                        }
                         itemProgress?.discard()
                         results.append(.init(source: source, destination: nil, outcome: .skipped))
                     } else if case .move = operation.kind, let kept = target.sourceKept {
@@ -741,7 +747,7 @@ public struct PaneFileOperations: Sendable {
                     if let byteProgress { byteProgress.completeItem() }
                     else {
                         progress(reporter.completed(index: index + 1, path: label(source),
-                                                    publishedBytes: target.skipped ? 0 : target.publishedBytes))
+                                                    publishedBytes: published))
                     }
                 }
             }
