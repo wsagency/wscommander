@@ -731,40 +731,47 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     private func recomputeSelectedStatistics(for indexes: IndexSet) {
         trackedSelectedRows = indexes
-        let selectedRegularCount = indexes.count - (visibleEntries.first?.name == ".." && indexes.contains(0) ? 1 : 0)
-        if selectedRegularCount == visibleStatistics.entryCount {
+        if indexes.count == visibleStatistics.entryCount {
             selectedStatistics = visibleStatistics
             return
         }
         selectedStatistics = PaneEntryStatistics()
-        for row in indexes where visibleEntries.indices.contains(row) {
+        for row in indexes {
             let entry = visibleEntries[row]
-            if entry.name != ".." { selectedStatistics.add(entry, recursiveSize: recursiveSizes[entry.id] ?? 0) }
+            selectedStatistics.add(entry, recursiveSize: displayedRecursiveSizes[entry.id] ?? 0)
         }
     }
-    private func updateSelectedStatistics(for indexes: IndexSet) {
-        let selectedRegularCount = indexes.count - (visibleEntries.first?.name == ".." && indexes.contains(0) ? 1 : 0)
-        if selectedRegularCount == visibleStatistics.entryCount {
-            selectedIDs = Set(visibleEntries.lazy.filter { $0.name != ".." }.map(\.id))
-            selectedStatistics = visibleStatistics
-            trackedSelectedRows = indexes
+
+    /// Apply a row change against the current listing. Listing changes themselves rebuild
+    /// trackedSelectedRows from stable IDs in syncPresentationSelectionAndCursor.
+    private func updateMarkedRows(_ indexes: IndexSet) {
+        var rows = indexes
+        if visibleEntries.first?.name == ".." { rows.remove(0) }
+        let removed = trackedSelectedRows.subtracting(rows)
+        let added = rows.subtracting(trackedSelectedRows)
+        // Replacing a large selection with a small one is cheaper from scratch. A saturated
+        // byte total also cannot be decremented reliably, so sum the remaining entries again.
+        if removed.count + added.count > rows.count / 2 || selectedIDs.count != trackedSelectedRows.count ||
+            (!removed.isEmpty && selectedStatistics.totalSize == .max) {
+            selectedIDs = Set(rows.map { visibleEntries[$0].id })
+            recomputeSelectedStatistics(for: rows)
             return
         }
-        let removed = trackedSelectedRows.subtracting(indexes)
-        let added = indexes.subtracting(trackedSelectedRows)
-        for row in removed where visibleEntries.indices.contains(row) {
+        // Both adapters share the last set. Mutate a local copy once for the whole delta,
+        // avoiding a copy through the computed selectedIDs setter for every changed row.
+        var ids = selectedIDs
+        for row in removed {
             let entry = visibleEntries[row]
-            guard entry.name != ".." else { continue }
-            selectedIDs.remove(entry.id)
-            selectedStatistics.remove(entry, recursiveSize: recursiveSizes[entry.id] ?? 0)
+            ids.remove(entry.id)
+            selectedStatistics.remove(entry, recursiveSize: displayedRecursiveSizes[entry.id] ?? 0)
         }
-        for row in added where visibleEntries.indices.contains(row) {
+        for row in added {
             let entry = visibleEntries[row]
-            guard entry.name != ".." else { continue }
-            selectedIDs.insert(entry.id)
-            selectedStatistics.add(entry, recursiveSize: recursiveSizes[entry.id] ?? 0)
+            ids.insert(entry.id)
+            selectedStatistics.add(entry, recursiveSize: displayedRecursiveSizes[entry.id] ?? 0)
         }
-        trackedSelectedRows = indexes
+        selectedIDs = ids
+        trackedSelectedRows = rows
     }
     func setViewMode(_ mode: PaneViewMode) {
         let wasBranchView = branchViewAdapter.isActive
@@ -869,7 +876,16 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let cursorRow = selectionModel.cursorID.flatMap { id in
             visibleEntries.firstIndex(where: { $0.id == id })
         }
-        let visualIndexes = !markedIndexes.isEmpty ? markedIndexes : (cursorRow.map { IndexSet(integer: $0) } ?? IndexSet())
+        recomputeSelectedStatistics(for: markedIndexes)
+        presentSelection(cursorRow: cursorRow, scrollTo: scrollRow)
+        if notifyCursorChanged {
+            cursorChanged(origin: origin)
+        }
+    }
+
+    private func presentSelection(cursorRow: Int?, scrollTo scrollRow: Int?) {
+        let visualIndexes = trackedSelectedRows.isEmpty
+            ? (cursorRow.map { IndexSet(integer: $0) } ?? IndexSet()) : trackedSelectedRows
         isUpdatingCollectionSelection = true
         if usesCollectionPresentation {
             collectionPresentation.applySelection(visualIndexes)
@@ -885,13 +901,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             }
         }
         isUpdatingCollectionSelection = false
+        refreshSelectionAppearance()
+    }
+
+    private func refreshSelectionAppearance() {
         fullPresentation.updateSelectionState(markedIDs: selectedIDs, cursorID: selectionModel.cursorID)
         collectionPresentation.updateSelectionState(markedIDs: selectedIDs, cursorID: selectionModel.cursorID)
-        recomputeSelectedStatistics(for: markedIndexes)
         updateStatus()
-        if notifyCursorChanged {
-            cursorChanged(origin: origin)
-        }
     }
 
     private func applySelectionFromIDs(neighborFallback: (previousEntries: [PaneEntry], previousCursorIndex: Int)? = nil) {
@@ -928,16 +944,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func setSelectedRows(_ indexes: IndexSet, extending: Bool = false, origin: PaneViewChangeOrigin? = nil) {
         resetShiftSession()
-        var desired = extending ? currentSelectedIndexes : IndexSet()
-        if extending { desired.formUnion(indexes) } else { desired = indexes }
-        selectedIDs = Set(desired.compactMap { row in
-            guard visibleEntries.indices.contains(row), visibleEntries[row].name != ".." else { return nil }
-            return visibleEntries[row].id
-        })
-        if let lastRow = indexes.last, visibleEntries.indices.contains(lastRow) {
-            selectionModel.moveCursor(to: visibleEntries[lastRow].id, in: visibleEntries)
-        }
-        syncPresentationSelectionAndCursor(scrollTo: indexes.last, origin: origin, notifyCursorChanged: true)
+        let valid = indexes.intersection(IndexSet(integersIn: visibleEntries.indices))
+        let rows = extending ? currentSelectedIndexes.union(valid) : valid
+        let cursorRow = valid.last ?? selectionModel.cursorID.flatMap { id in
+            visibleEntries.firstIndex { $0.id == id }
+        } ?? visibleEntries.indices.first
+        selectionModel.setCursor(cursorRow.map { visibleEntries[$0].id })
+        updateMarkedRows(rows)
+        presentSelection(cursorRow: cursorRow, scrollTo: valid.last)
+        cursorChanged(origin: origin)
     }
 
     private func setCursorRow(_ row: Int, clearMarks: Bool = false, origin: PaneViewChangeOrigin? = nil) {
@@ -1078,15 +1093,16 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
     }
 
-    private func toggleMark(at row: Int) -> Bool {
+    private func toggleMark(at row: Int, advance: Bool = false) -> Bool {
         guard visibleEntries.indices.contains(row) else { return false }
         resetShiftSession()
-        let entry = visibleEntries[row]
-        if entry.name != ".." {
-            selectionModel.toggle(entry.id)
-        }
-        selectionModel.moveCursor(to: entry.id, in: visibleEntries)
-        syncPresentationSelectionAndCursor(scrollTo: row, notifyCursorChanged: true)
+        var rows = selectedIDs.count == trackedSelectedRows.count ? trackedSelectedRows : currentSelectedIndexes
+        if rows.contains(row) { rows.remove(row) } else { rows.insert(row) }
+        let cursorRow = advance ? min(row + 1, visibleEntries.count - 1) : row
+        selectionModel.setCursor(visibleEntries[cursorRow].id)
+        updateMarkedRows(rows)
+        presentSelection(cursorRow: cursorRow, scrollTo: cursorRow)
+        cursorChanged()
         announceMarkedSelection()
         return true
     }
@@ -1405,17 +1421,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
     }
     func toggleCurrentMarkAndAdvance() {
-        resetShiftSession()
-        let row = currentCursorIndex >= 0 ? currentCursorIndex : 0
-        guard visibleEntries.indices.contains(row) else { return }
-        let current = visibleEntries[row]
-        if current.name != ".." {
-            selectionModel.toggle(current.id)
-        }
-        let nextRow = row + 1 < visibleEntries.count ? row + 1 : row
-        selectionModel.moveCursor(to: visibleEntries[nextRow].id, in: visibleEntries)
-        syncPresentationSelectionAndCursor(scrollTo: nextRow, notifyCursorChanged: true)
-        announceMarkedSelection()
+        _ = toggleMark(at: max(0, currentCursorIndex), advance: true)
     }
     private func announceMarkedSelection() {
         let count = Int64(selectedStatistics.entryCount)
@@ -1489,47 +1495,33 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func tableSelectionDidChange(_ indexes: IndexSet) {
-        guard !isUpdatingVisibleRows, !isUpdatingCollectionSelection else { return }
-        if indexes.count <= 1 {
-            resetShiftSession()
-            selectionModel.clearMarks()
-            let cursorIndex = indexes.last ?? -1
-            selectionModel.setCursor(visibleEntries.indices.contains(cursorIndex) ? visibleEntries[cursorIndex].id : nil)
-            syncPresentationSelectionAndCursor(scrollTo: nil)
-        } else {
-            let marked = Set(indexes.compactMap { row in
-                visibleEntries.indices.contains(row) && visibleEntries[row].name != ".." ? visibleEntries[row].id : nil
-            })
-            selectionModel.replaceSelection(with: marked)
-            if let last = indexes.last, visibleEntries.indices.contains(last) {
-                selectionModel.moveCursor(to: visibleEntries[last].id, in: visibleEntries)
-            }
-            syncPresentationSelectionAndCursor(scrollTo: nil)
-        }
-        cursorChanged()
-        if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() }
+        guard !usesCollectionPresentation else { return }
+        presentationSelectionDidChange(indexes, marking: indexes.count > 1)
     }
+
     private func collectionSelectionDidChange(_ indexes: IndexSet) {
-        guard usesCollectionPresentation, !isUpdatingCollectionSelection else { return }
-        if indexes.isEmpty {
-            resetShiftSession()
-            selectionModel.clearMarks()
-            syncPresentationSelectionAndCursor(scrollTo: nil)
-        } else if indexes.count == 1 && NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
-            resetShiftSession()
-            selectionModel.clearMarks()
-            let cursorIndex = indexes.min() ?? -1
-            selectionModel.setCursor(visibleEntries.indices.contains(cursorIndex) ? visibleEntries[cursorIndex].id : nil)
-            syncPresentationSelectionAndCursor(scrollTo: nil)
+        guard usesCollectionPresentation else { return }
+        let extending = !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty
+        presentationSelectionDidChange(indexes, marking: indexes.count > 1 || (indexes.count == 1 && extending))
+    }
+
+    private func presentationSelectionDidChange(_ indexes: IndexSet, marking: Bool) {
+        guard !isUpdatingVisibleRows, !isUpdatingCollectionSelection else { return }
+        if !marking { resetShiftSession() }
+        let rows = indexes.intersection(IndexSet(integersIn: visibleEntries.indices))
+        if let last = rows.last {
+            selectionModel.setCursor(visibleEntries[last].id)
+            // AppKit already owns the visual selection. The parent may be highlighted
+            // alongside real entries, and a plain single click moves only the cursor.
+            updateMarkedRows(marking ? rows : [])
+            refreshSelectionAppearance()
         } else {
-            let marked = Set(indexes.compactMap { row in
-                visibleEntries.indices.contains(row) && visibleEntries[row].name != ".." ? visibleEntries[row].id : nil
-            })
-            selectionModel.replaceSelection(with: marked)
-            if let last = indexes.max(), visibleEntries.indices.contains(last) {
-                selectionModel.moveCursor(to: visibleEntries[last].id, in: visibleEntries)
-            }
-            syncPresentationSelectionAndCursor(scrollTo: nil)
+            // An empty table returns to the first row. A collection keeps its cursor.
+            let previousRow = usesCollectionPresentation ? currentCursorIndex : -1
+            let cursorRow = visibleEntries.indices.contains(previousRow) ? previousRow : visibleEntries.indices.first
+            selectionModel.setCursor(cursorRow.map { visibleEntries[$0].id })
+            updateMarkedRows([])
+            presentSelection(cursorRow: cursorRow, scrollTo: nil)
         }
         cursorChanged()
         if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() }

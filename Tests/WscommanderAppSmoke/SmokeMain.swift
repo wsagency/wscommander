@@ -13166,6 +13166,75 @@ private func runBackgroundListingStatusSmoke(home: URL) throws {
         !pane.isListingInProgress && pane.currentStatusText.contains("1 of 4 files")
     }
     print("SMOKE ASSERT PASS: background listings preserve selection counts and permission errors until the next result")
+    try verifyPaneSelectionChanges(pane)
+}
+
+@MainActor
+private func verifyPaneSelectionChanges(_ pane: PaneViewController) throws {
+    guard let table = pane.focusView as? CommanderTableView, table.numberOfRows == 5, pane.displayedEntries.count == 4 else {
+        throw smokeError("Expected the parent and four files after the background refresh.")
+    }
+    let entries = pane.displayedEntries
+    let allRows = IndexSet(integersIn: 0..<table.numberOfRows)
+    ViewChangeTurn.automation {
+        table.selectRowIndexes(allRows, byExtendingSelection: false)
+    }
+    guard table.selectedRowIndexes == allRows, pane.markedEntries == entries,
+          pane.cursorEntry == entries.last, pane.previewProvenance.isPausedByAutomation,
+          pane.currentStatusText.contains("4 of 4 files"), pane.currentStatusText.contains("0 of 0 folders") else {
+        throw smokeError("Select All confused the parent with a mark or lost the cursor or origin: \(pane.currentStatusText)")
+    }
+    table.deselectRow(2)
+    let remaining = [entries[0], entries[2], entries[3]]
+    let size = PaneEntryStatistics(entries: remaining).totalSize
+    let sizeText = PaneStatusModel.formatSize(size, format: PanelSettings().sizeFormat)
+    guard pane.markedEntries == remaining, pane.cursorEntry == entries.last,
+          pane.previewProvenance.isPausedByAutomation, pane.currentStatusText.contains("3 of 4 files"),
+          pane.currentStatusText.contains("Selected \(sizeText) of") else {
+        throw smokeError("Removing one mark lost IDs, size, cursor or preview provenance: \(pane.currentStatusText)")
+    }
+    ViewChangeTurn.user {
+        table.selectRowIndexes(IndexSet(integer: 2), byExtendingSelection: true)
+    }
+    guard pane.markedEntries == entries, !pane.previewProvenance.isPausedByAutomation,
+          pane.currentStatusText.contains("4 of 4 files") else {
+        throw smokeError("Restoring a mark did not restore the selection and resume preview.")
+    }
+    table.selectRowIndexes(IndexSet([0, 2]), byExtendingSelection: false)
+    guard pane.markedEntries == [entries[1]], pane.currentStatusText.contains("1 of 4 files") else {
+        throw smokeError("A parent and file selection must mark just the file.")
+    }
+    table.deselectRow(0)
+    guard pane.markedEntries.isEmpty, pane.selectedEntries == [entries[1]], pane.cursorEntry == entries[1],
+          pane.currentStatusText.contains("0 of 4 files") else {
+        throw smokeError("A lone visual selection must act as an unmarked cursor.")
+    }
+    table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+    guard pane.cursorEntry?.name == "..", pane.markedEntries.isEmpty, pane.selectedEntries.isEmpty else {
+        throw smokeError("The parent row became a file operation target.")
+    }
+    pane.toggleCurrentMarkAndAdvance()
+    guard pane.cursorEntry == entries.first, pane.markedEntries.isEmpty else {
+        throw smokeError("Insert on the parent row must only advance the cursor.")
+    }
+    pane.selectAllVisibleEntries()
+    pane.toggleCurrentMarkAndAdvance()
+    guard pane.cursorEntry == entries.last, pane.markedEntries == Array(entries.dropLast()),
+          pane.currentStatusText.contains("3 of 4 files") else {
+        throw smokeError("Toggling the last mark moved the cursor or lost the remaining marks.")
+    }
+    pane.setViewMode(.brief)
+    guard let collection = pane.focusView as? NSCollectionView else {
+        throw smokeError("The Brief pane did not install its collection.")
+    }
+    let paths = Set([0, 1, 3].map { IndexPath(item: $0, section: 0) })
+    collection.selectionIndexPaths = paths
+    collection.delegate?.collectionView?(collection, didSelectItemsAt: paths)
+    guard pane.markedEntries == [entries[0], entries[2]], pane.cursorEntry == entries[2],
+          pane.currentStatusText.contains("2 of 4 files") else {
+        throw smokeError("The Brief selection did not preserve file identities and exclude the parent.")
+    }
+    print("SMOKE ASSERT PASS: pane row changes preserve marks, sizes, cursor fallback and preview origin")
 }
 
 /// Persists a workspace whose left tab points at a directory that is deleted before restore; the
