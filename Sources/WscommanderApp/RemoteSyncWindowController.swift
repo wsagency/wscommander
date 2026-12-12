@@ -223,7 +223,8 @@ final class RemoteSyncWindowController: NSWindowController, NSWindowDelegate, NS
     @objc private func copySelection() {
         guard !running, let preview, (try? settings()) == preview.profile else { changed(); return }
         let failure = String(localized: "The sync could not verify the selection. Check both folders and preview again.")
-        guard let operation = try? preview.operation(selecting: checked, validationFailure: failure) else {
+        let warning = String(localized: "The server accepted the upload. Check the destination and any previous copy before retrying.")
+        guard let operation = try? preview.operation(selecting: checked, validationFailure: failure, publicationWarning: warning) else {
             message(String(localized: "Select the new parent folders as well."))
             return
         }
@@ -239,7 +240,12 @@ final class RemoteSyncWindowController: NSWindowController, NSWindowDelegate, NS
         message(String(localized: "Queued. Use Operations to pause or cancel."))
         submit(operation) { [weak self] report in
             guard let self else { return }
-            let copied = report.items.filter { $0.outcome == .completed }.count
+            let copied = report.items.filter { item in
+                switch item.outcome {
+                case .completed, .copied: return true
+                default: return false
+                }
+            }.count
             let count = checked.count
             let other = preview.rows.filter { $0.action != .identical }.count - copied
             running = false
@@ -251,10 +257,12 @@ final class RemoteSyncWindowController: NSWindowController, NSWindowDelegate, NS
             apply.isEnabled = false
             let totals = String.localizedStringWithFormat(String(localized: "Copied %lld of %lld selected · Unchanged or skipped %lld · Filtered %lld"),
                                                           copied, count, other, preview.filtered)
-            if report.wasCancelled || copied != count {
+            if !report.succeeded || copied != count {
                 let failure = report.items.lazy.compactMap { item -> String? in
-                    if case .failed(let reason) = item.outcome { return reason }
-                    return nil
+                    switch item.outcome {
+                    case .failed(let reason), .copied(let reason): return reason
+                    default: return nil
+                    }
                 }.first
                 message([failure, String(localized: "Stopped. Check Operations and preview again."), totals]
                     .compactMap { $0 }.joined(separator: " "))

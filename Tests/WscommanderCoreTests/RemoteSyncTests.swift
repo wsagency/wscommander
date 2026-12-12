@@ -197,6 +197,41 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertEqual(snapshot.operations.first?.progress.completedBytes, 0)
     }
 
+    func testPublishedReplacementKeepsProgressAndRecoveryNoteWhenVerificationStops() async throws {
+        for cancel in [true, false] {
+            let file = local.appendingPathComponent("file")
+            try Data("new".utf8).write(to: file)
+            let wire = SyncWire()
+            let remote = try await provider(wire)
+            var settings = profile
+            settings.direction = .upload
+            let plan = try await remote.previewSync(settings, store: store)
+            let backup = "/" + (try XCTUnwrap(plan.rows.first?.previousName))
+            let queue = PaneOperationQueue(executor: PaneFileOperations(remote: remote))
+            let op = try plan.operation(selecting: ["file"], validationFailure: "Review again")
+            await wire.onVerification {
+                if cancel { _ = await queue.cancel(op.id) }
+                else { try? Data("zzz".utf8).write(to: file) }
+            }
+            let id = await queue.enqueue(op)
+            await queue.waitUntilFinished(id)
+            let snapshot = await queue.snapshot()
+            let job = try XCTUnwrap(snapshot.operations.first)
+            let report = try XCTUnwrap(job.report)
+            XCTAssertEqual(report.wasCancelled, cancel)
+            XCTAssertFalse(report.succeeded)
+            XCTAssertEqual(job.progress.completedItems, 1)
+            XCTAssertEqual(job.progress.completedBytes, 3)
+            let files = await wire.files
+            XCTAssertEqual(files["/file"], Data("new".utf8))
+            XCTAssertEqual(files[backup], Data("old".utf8))
+            XCTAssertEqual(try Data(contentsOf: file), Data((cancel ? "new" : "zzz").utf8))
+            guard case .copied(let notice) = report.items.first?.outcome else { return XCTFail("Missing publication note") }
+            XCTAssertTrue(notice.contains(backup))
+            XCTAssertTrue(notice.contains("/file"))
+        }
+    }
+
     private func provider(_ wire: SyncWire) async throws -> RemotePaneLocationProvider {
         let connection = RemoteConnectionProfile(id: "saved", host: "fixture.invalid", username: "fixture", protocolKind: .sftp)
         let client = SFTPClient(profile: connection, transport: wire)
@@ -389,12 +424,14 @@ private actor SyncWire: SFTPByteTransport {
     private var packets: [SFTPPacket] = []
     private var listed = false
     private var afterRename: (@Sendable () async -> Void)?
+    private var verification: (@Sendable () async -> Void)?
 
     init(editOnLookup: URL? = nil) {
         self.editOnLookup = editOnLookup
         files = editOnLookup == nil ? ["/file": Data("old".utf8)] : [:]
     }
 
+    func onVerification(_ action: @escaping @Sendable () async -> Void) { verification = action }
     func onRename(_ action: @escaping @Sendable () async -> Void) { afterRename = action }
     func start() async throws {}
     func close() async { packets.removeAll() }
@@ -448,7 +485,12 @@ private actor SyncWire: SFTPByteTransport {
             send(102, field(path))
         case 4: status(0)
         case 5:
-            if let data = files[string()] { send(103, uint(data.count) + data) } else { status(2) }
+            let path = string()
+            if path == "/file", files[path] == Data("new".utf8), let verification {
+                self.verification = nil
+                await verification()
+            }
+            if let data = files[path] { send(103, uint(data.count) + data) } else { status(2) }
         case 6: // WRITE a single chunk
             let path = string()
             offset += 8

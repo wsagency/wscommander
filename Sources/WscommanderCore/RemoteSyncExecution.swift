@@ -40,6 +40,7 @@ struct RemoteSyncSelection: Sendable {
     let plan: RemoteSyncPreview
     let items: [RemoteSyncRow]
     let validationFailure: String
+    let publicationWarning: String
     private var profile: RemoteSyncProfile { plan.profile }
     private var uploading: Bool { profile.direction == .upload }
 
@@ -60,6 +61,7 @@ struct RemoteSyncSelection: Sendable {
         var results: [PaneOperationItemResult] = []
         var folders = plan.folders
         var bytes: Int64 = 0
+        var publishedUpload = false
         do {
             guard OperationAuthority.current == nil else { throw RemoteSyncError.invalidProfile }
             try profile.validate()
@@ -88,7 +90,8 @@ struct RemoteSyncSelection: Sendable {
                         folders[row.path] = stamp.identity
                     }
                 } else if uploading {
-                    try await upload(row, local: local, remote: remote, fs: fs, update: update)
+                    try await upload(row, local: local, remote: remote, fs: fs, update: update, published: &publishedUpload)
+                    publishedUpload = false
                 } else {
                     try await download(row, folders: folders, fs: fs, update: update)
                 }
@@ -103,6 +106,24 @@ struct RemoteSyncSelection: Sendable {
             for (index, row) in items.dropFirst(results.count).enumerated() {
                 let pair = references(row)
                 let outcome: PaneOperationOutcome
+                // A successful rename is a committed copy even if the final comparison
+                // or scratch cleanup stops. Preserve the paths and stop the remaining batch.
+                if publishedUpload && index == 0 {
+                    let remote = profile.remote(row.path)
+                    var lines = [publicationWarning, remote]
+                    if let previous = row.previousName {
+                        lines.append(StagingName.sibling(ofRemotePath: remote, named: previous))
+                    }
+                    if !(error is CancellationError || error is RemoteSyncError || error is SyncFailure) {
+                        lines.append(error.localizedDescription)
+                    }
+                    results.append(.init(source: pair.source, destination: pair.destination,
+                                         outcome: .copied(lines.joined(separator: "\n"))))
+                    bytes += min(.max - bytes, row.localBytes ?? 0)
+                    progress(.init(completedItems: results.count, totalItems: items.count, currentPath: row.path,
+                                   bytesCopied: bytes, completedBytes: bytes))
+                    continue
+                }
                 // A cancelled transfer may also have left a recovery file. Keep its
                 // exact name in the first failure, alongside the report's cancellation.
                 if error is CancellationError || (cancelled && index > 0) { outcome = .cancelled }
@@ -120,7 +141,7 @@ struct RemoteSyncSelection: Sendable {
     }
 
     private func upload(_ row: RemoteSyncRow, local: URL, remote: String, fs: any RemoteSyncListing,
-                        update: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws {
+                        update: @escaping @Sendable (RemoteTransferProgress) -> Void, published: inout Bool) async throws {
         guard let source = row.local, let fingerprint = row.sourceFingerprint else { throw RemoteSyncError.changed }
         try await withSyncScratch { workshop in
             let snapshot = workshop.output
@@ -144,6 +165,7 @@ struct RemoteSyncSelection: Sendable {
                     }
                 }
             }
+            published = true
             guard try await fs.content(of: remote, equals: snapshot) else { throw RemoteSyncError.changed }
             try review.validate()
         }

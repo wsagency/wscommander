@@ -166,7 +166,8 @@ public struct RemoteSyncPreview: Sendable {
     let store: SyncProfileStore
     let folders: [String: SyncIdentity]
 
-    public func operation(selecting paths: Set<String>, validationFailure: String) throws -> PaneOperation {
+    public func operation(selecting paths: Set<String>, validationFailure: String,
+                          publicationWarning: String = "The server accepted the upload. Check the destination and any previous copy before retrying.") throws -> PaneOperation {
         let selected = rows.filter { paths.contains($0.path) && $0.selectable }
         guard !paths.isEmpty, selected.count == paths.count else { throw RemoteSyncError.invalidProfile }
         let omitted = Set(rows.filter { $0.action == .createFolder && !paths.contains($0.path) }.map(\.path))
@@ -174,7 +175,8 @@ public struct RemoteSyncPreview: Sendable {
             let parent = (row.path as NSString).deletingLastPathComponent
             if omitted.contains(parent) { throw SyncFailure.missingParent(row.path) }
         }
-        let selection = RemoteSyncSelection(plan: self, items: selected, validationFailure: validationFailure)
+        let selection = RemoteSyncSelection(plan: self, items: selected, validationFailure: validationFailure,
+                                            publicationWarning: publicationWarning)
         var operation = PaneOperation.copy(selected.map { selection.references($0).source }, to: selection.roots[1])
         operation.remoteSync = selection
         return operation
