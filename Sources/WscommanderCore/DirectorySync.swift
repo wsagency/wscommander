@@ -96,6 +96,10 @@ public struct SyncAction: Sendable, Equatable {
     /// Whether execution should perform this action.
     public var enabled: Bool
 
+    // Kept with the action so filtering or reordering a reviewed plan preserves its checks.
+    fileprivate var sourcePath: SyncActionPath?
+    fileprivate var destinationPath: SyncActionPath?
+
     public init(
         relativePath: String,
         kind: SyncActionKind,
@@ -291,36 +295,35 @@ public struct DirectorySync: Sendable {
         var actions: [SyncAction] = []
         actions.reserveCapacity(comparisons.count)
 
+        guard let left = try? SyncActionPath.Root(leftRoot), let right = try? SyncActionPath.Root(rightRoot) else {
+            return SyncPlan(comparisons: comparisons, actions: [])
+        }
         for comparison in comparisons {
-            guard let kind = actionKind(for: comparison, direction: direction) else {
-                continue
-            }
-            guard let source = sourceURL(for: kind, comparison: comparison) else {
-                continue
-            }
-            let destinationRoot = destinationRoot(for: kind, leftRoot: leftRoot, rightRoot: rightRoot)
-            let destination = destinationRoot.appendingPathComponent(
-                comparison.relativePath,
-                isDirectory: comparison.isDirectory
-            )
+            let path = comparison.relativePath
+            guard Self.validPath(path), !path.split(separator: "/").contains(where: { Self.isReserved(String($0)) }),
+                  let kind = actionKind(for: comparison, direction: direction),
+                  let source = sourceURL(for: kind, comparison: comparison) else { continue }
+            let toRight = kind == .copyLeftToRight || kind == .createDirectoryLeftToRight
+            let from = toRight ? left : right, to = toRight ? right : left
+            guard let sourcePath = try? SyncActionPath(root: from, path: path),
+                  let original = sourcePath.entry, original.identity.directory == comparison.isDirectory,
+                  source.path == from.resolved.appendingPathComponent(path, isDirectory: comparison.isDirectory).path,
+                  let destinationPath = try? SyncActionPath(root: to, path: path) else { continue }
             let overwrites = destinationExistsAtComparison(for: kind, comparison: comparison)
-            let enabled = comparison.selected && comparison.difference != .typeMismatch
-            actions.append(
-                SyncAction(
-                    relativePath: comparison.relativePath,
-                    kind: kind,
-                    source: source,
-                    destination: destination,
-                    overwritesExisting: overwrites,
-                    enabled: enabled
-                )
-            )
+            var action = SyncAction(relativePath: path, kind: kind, source: source,
+                                    destination: to.resolved.appendingPathComponent(path, isDirectory: comparison.isDirectory),
+                                    overwritesExisting: overwrites,
+                                    enabled: comparison.selected && comparison.difference != .typeMismatch)
+            action.sourcePath = sourcePath
+            action.destinationPath = destinationPath
+            actions.append(action)
         }
 
         return SyncPlan(comparisons: comparisons, actions: actions)
     }
 
-    /// Executes enabled actions, replacing only destinations known to exist when the plan was made.
+    /// Executes enabled actions with the path identities recorded by plan(). Unbound actions
+    /// and changed paths are skipped. Only reviewed, unchanged files can be replaced.
     public func execute(
         _ plan: SyncPlan,
         using operations: any FileOperations = LocalFileOperations(),
@@ -329,41 +332,57 @@ public struct DirectorySync: Sendable {
         var outcomes: [SyncItemOutcome] = []
         var wasCancelled = false
 
+        var created: [String: SyncIdentity] = [:]
+        let local = LocalFileOperations()
         for action in plan.actions where action.enabled {
             if Task.isCancelled {
                 wasCancelled = true
                 break
             }
 
+            let transfer: LocalFileOperations.TransferPaths
             do {
-                try FileManager.default.createDirectory(
-                    at: action.destination.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-            } catch {
-                outcomes.append(
-                    SyncItemOutcome(relativePath: action.relativePath, outcome: .failed(error.localizedDescription))
-                )
-                continue
-            }
-
-            if action.kind == .createDirectoryLeftToRight || action.kind == .createDirectoryRightToLeft {
-                do {
-                    try FileManager.default.createDirectory(at: action.destination, withIntermediateDirectories: true)
+                guard let source = action.sourcePath, let destination = action.destinationPath,
+                      let original = source.entry, action.overwritesExisting == (destination.entry != nil),
+                      !original.identity.directory || destination.entry == nil else { throw SyncFailure.changed(action.relativePath) }
+                let input = try source.openParent(of: action.relativePath, created: &created)
+                defer { close(input) }
+                guard try SyncStamp.read(action.source) == original else { throw SyncFailure.changed(action.relativePath) }
+                let output = try destination.openParent(of: action.relativePath, created: &created)
+                defer { close(output) }
+                if original.identity.directory {
+                    try SyncActionPath.createFolder(action.destination, in: output, created: &created)
                     outcomes.append(SyncItemOutcome(relativePath: action.relativePath, outcome: .completed))
-                } catch {
-                    outcomes.append(
-                        SyncItemOutcome(relativePath: action.relativePath, outcome: .failed(error.localizedDescription))
-                    )
+                    continue
                 }
+
+                let file = try local.entryAndParent(at: action.source, in: input)
+                guard file.version.isRegularFile, try SyncStamp.read(action.source) == original,
+                      try SyncStamp.read(action.destination) == destination.entry,
+                      destination.entry?.identity.directory != true else { throw SyncFailure.changed(action.relativePath) }
+                transfer = try LocalFileOperations.TransferPaths(
+                    source: file, destination: local.directoryVersion(at: action.destination.deletingLastPathComponent(), in: output)
+                )
+            } catch is SyncFailure {
+                outcomes.append(SyncItemOutcome(relativePath: action.relativePath, outcome: .skipped))
+                continue
+            } catch {
+                outcomes.append(SyncItemOutcome(relativePath: action.relativePath, outcome: .failed(error.localizedDescription)))
                 continue
             }
 
-            let report = await operations.perform(
-                .copy(sources: [action.source], destinationDirectory: action.destination.deletingLastPathComponent()),
-                resolveConflict: { _ in action.overwritesExisting ? .replace : .skip },
-                progress: progress
-            )
+            let report = await LocalFileOperations.$transferPaths.withValue(transfer) {
+                await operations.perform(
+                    .copyItem(source: action.source, destination: action.destination),
+                    resolveConflict: { conflict in
+                        guard action.overwritesExisting, !conflict.isAskedAgain,
+                              let expected = action.destinationPath?.entry,
+                              (try? SyncStamp.read(action.destination)) == expected else { return .skip }
+                        return .replace
+                    },
+                    progress: progress
+                )
+            }
             let outcome = report.items.first?.outcome ?? (report.wasCancelled ? .cancelled : .failed("No copy result"))
             outcomes.append(SyncItemOutcome(relativePath: action.relativePath, outcome: outcome))
             wasCancelled = wasCancelled || report.wasCancelled
@@ -472,15 +491,6 @@ public struct DirectorySync: Sendable {
         }
     }
 
-    private func destinationRoot(for kind: SyncActionKind, leftRoot: URL, rightRoot: URL) -> URL {
-        switch kind {
-        case .copyLeftToRight, .createDirectoryLeftToRight:
-            return rightRoot
-        case .copyRightToLeft, .createDirectoryRightToLeft:
-            return leftRoot
-        }
-    }
-
     private func destinationExistsAtComparison(for kind: SyncActionKind, comparison: SyncComparison) -> Bool {
         switch kind {
         case .copyLeftToRight, .createDirectoryLeftToRight:
@@ -581,4 +591,84 @@ private struct ScanResult {
     let entries: [String: ScannedEntry]
     let inaccessible: [String]
     var exceededLimit = false
+}
+
+/// Only a selected root may be an alias. Below it, pin the existing prefix and
+/// create missing directories relative to checked descriptors, never through links.
+private struct SyncActionPath: Sendable, Equatable {
+    struct Root: Sendable, Equatable {
+        let selected: URL
+        let resolved: URL
+        let identity: SyncIdentity
+
+        init(_ url: URL) throws {
+            var path = [CChar](repeating: 0, count: Int(PATH_MAX))
+            guard url.isFileURL, realpath(url.path, &path) != nil else { throw SyncFailure.unsafeRoots }
+            selected = url
+            resolved = URL(fileURLWithPath: String(cString: path), isDirectory: true)
+            guard !resolved.pathComponents.contains(where: DirectorySync.isReserved),
+                  let stamp = try SyncStamp.read(resolved), stamp.identity.directory else { throw SyncFailure.unsafeRoots }
+            identity = stamp.identity
+        }
+    }
+
+    let root: Root
+    private var parents: [SyncIdentity] = []
+    private(set) var entry: SyncStamp?
+
+    init(root: Root, path: String) throws {
+        self.root = root
+        var url = root.resolved
+        for part in path.split(separator: "/").dropLast() {
+            url.appendPathComponent(String(part), isDirectory: true)
+            guard let stamp = try SyncStamp.read(url) else { return }
+            guard stamp.identity.directory else { throw SyncFailure.changed(path) }
+            parents.append(stamp.identity)
+        }
+        entry = try SyncStamp.read(root.resolved.appendingPathComponent(path, isDirectory: false))
+    }
+
+    private static func folderIdentity(_ fd: Int32) throws -> SyncIdentity {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw SyncFailure.unsafeRoots }
+        return SyncIdentity(device: info.st_dev, inode: info.st_ino, directory: true)
+    }
+
+    static func createFolder(_ url: URL, in parent: Int32, created: inout [String: SyncIdentity]) throws {
+        guard mkdirat(parent, url.lastPathComponent, 0o755) == 0 else {
+            if errno == EEXIST { throw SyncFailure.changed(url.path) }
+            throw CorePOSIXError(code: errno, path: url.path)
+        }
+        let fd = openat(parent, url.lastPathComponent, O_EXEC | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw SyncFailure.changed(url.path) }
+        defer { close(fd) }
+        created[url.path] = try folderIdentity(fd)
+    }
+
+    func openParent(of path: String, created: inout [String: SyncIdentity]) throws -> Int32 {
+        guard try Root(root.selected) == root else { throw SyncFailure.unsafeRoots }
+        let flags = O_EXEC | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var parent = open(root.resolved.path, flags)
+        guard parent >= 0 else { throw SyncFailure.unsafeRoots }
+        do {
+            guard try Self.folderIdentity(parent) == root.identity else { throw SyncFailure.unsafeRoots }
+            var url = root.resolved
+            for (index, part) in path.split(separator: "/").dropLast().enumerated() {
+                url.appendPathComponent(String(part), isDirectory: true)
+                if index >= parents.count && created[url.path] == nil {
+                    try Self.createFolder(url, in: parent, created: &created)
+                }
+                let expected = index < parents.count ? parents[index] : created[url.path]
+                let child = openat(parent, String(part), flags)
+                guard child >= 0 else { throw SyncFailure.changed(path) }
+                close(parent)
+                parent = child
+                guard try Self.folderIdentity(child) == expected else { throw SyncFailure.changed(path) }
+            }
+            return parent
+        } catch {
+            close(parent)
+            throw error
+        }
+    }
 }

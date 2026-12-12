@@ -28,6 +28,129 @@ final class DirectorySyncTests: XCTestCase {
         XCTAssertThrowsError(try sync.compare(left: right, right: alias)) { XCTAssertEqual($0 as? SyncFailure, .unsafeRoots) }
     }
 
+    func testLegacyPlanAndAutomationRefuseRecoveryAliasesOnEitherSide() async throws {
+        let sync = DirectorySync()
+        let fm = FileManager.default
+        for toLeft in [false, true] {
+            for reserved in [".wsc-sync-" + UUID().uuidString, DirectorySync.historyName] {
+                let (root, left, right) = try fixture()
+                defer { try? fm.removeItem(at: root) }
+                let source = toLeft ? right : left, destination = toLeft ? left : right
+                let history = destination.appendingPathComponent(reserved)
+                try fm.createDirectory(at: history, withIntermediateDirectories: false)
+                try put("private", at: "original", in: history)
+                try fm.createDirectory(at: source.appendingPathComponent("docs/sub"), withIntermediateDirectories: true)
+                try put("source", at: "docs/sub/file", in: source)
+                try fm.createSymbolicLink(at: destination.appendingPathComponent("docs"), withDestinationURL: history)
+                for direction in [SyncDirection.both, toLeft ? .rightToLeft : .leftToRight] {
+                    let result = try sync.compare(left: left, right: right)
+                    let plan = sync.plan(comparisons: result.comparisons, leftRoot: left, rightRoot: right, direction: direction)
+                    XCTAssertTrue(plan.actions.isEmpty)
+                    var options = AutomationFileService.CompareOptions()
+                    options.direction = direction
+                    let response = try AutomationFileService.compare(left: left.path, right: right.path, options: options)
+                    XCTAssertEqual(response["actions"], [])
+                    let report = await sync.execute(plan)
+                    XCTAssertTrue(report.outcomes.isEmpty)
+                    XCTAssertEqual(try fm.contentsOfDirectory(atPath: history.path), ["original"])
+                }
+            }
+        }
+    }
+
+    func testLegacyExecutionRejectsParentChangesAndNeverCreatesThroughLinks() async throws {
+        let sync = DirectorySync()
+        let fm = FileManager.default
+        for changeSource in [true, false] {
+            for useLink in [true, false] {
+                let (root, left, right) = try fixture()
+                defer { try? fm.removeItem(at: root) }
+                try fm.createDirectory(at: left.appendingPathComponent("docs/sub"), withIntermediateDirectories: true)
+                try put("source", at: "docs/sub/file", in: left)
+                let peer = changeSource ? left : right
+                let docs = peer.appendingPathComponent("docs")
+                if !changeSource { try fm.createDirectory(at: docs, withIntermediateDirectories: false) }
+                let compared = try sync.compare(left: left, right: right)
+                let plan = sync.plan(comparisons: compared.comparisons, leftRoot: left, rightRoot: right, direction: .both)
+                let displaced = peer.appendingPathComponent(DirectorySync.historyName)
+                try fm.moveItem(at: docs, to: displaced)
+                if useLink {
+                    try fm.createSymbolicLink(at: docs, withDestinationURL: displaced)
+                } else {
+                    try fm.createDirectory(at: docs, withIntermediateDirectories: false)
+                    if changeSource {
+                        try fm.moveItem(at: displaced.appendingPathComponent("sub"), to: docs.appendingPathComponent("sub"))
+                    }
+                }
+                let report = await sync.execute(plan)
+                XCTAssertFalse(report.outcomes.isEmpty)
+                XCTAssertTrue(report.outcomes.allSatisfy { $0.outcome == .skipped })
+                XCTAssertFalse(fm.fileExists(atPath: right.appendingPathComponent("docs/sub").path))
+                if changeSource { XCTAssertTrue(try fm.contentsOfDirectory(atPath: right.path).isEmpty) }
+            }
+        }
+    }
+
+    func testLegacyRootAliasesAllowMissingParentsButRefuseRetargetingAndLateLinks() async throws {
+        let (root, left, right) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sync = DirectorySync()
+        let fm = FileManager.default
+        let l = root.appendingPathComponent("l"), r = root.appendingPathComponent("r")
+        try fm.createSymbolicLink(at: l, withDestinationURL: left)
+        try fm.createSymbolicLink(at: r, withDestinationURL: right)
+        let history = right.appendingPathComponent(DirectorySync.historyName)
+        try fm.createDirectory(at: history, withIntermediateDirectories: false)
+        try fm.createDirectory(at: left.appendingPathComponent("docs/sub"), withIntermediateDirectories: true)
+        try put("source", at: "docs/sub/file", in: left)
+        let compared = try sync.compare(left: l, right: r)
+        var plan = sync.plan(comparisons: compared.comparisons, leftRoot: l, rightRoot: r, direction: .leftToRight)
+        plan.actions.removeAll { $0.relativePath != "docs/sub/file" }
+        XCTAssertEqual(plan.actions.count, 1)
+        let docs = right.appendingPathComponent("docs")
+        try fm.createSymbolicLink(at: docs, withDestinationURL: history)
+        let late = await sync.execute(plan)
+        XCTAssertEqual(late.outcomes.first?.outcome, .skipped)
+        try fm.removeItem(at: docs)
+        for (alias, target) in [(l, left), (r, right)] {
+            try fm.removeItem(at: alias)
+            try fm.createSymbolicLink(at: alias, withDestinationURL: history)
+            let changed = await sync.execute(plan)
+            XCTAssertEqual(changed.outcomes.first?.outcome, .skipped)
+            XCTAssertFalse(fm.fileExists(atPath: docs.path))
+            try fm.removeItem(at: alias)
+            try fm.createSymbolicLink(at: alias, withDestinationURL: target)
+        }
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: history.path).isEmpty)
+        let ordinary = await sync.execute(plan)
+        XCTAssertEqual(ordinary.outcomes.first?.outcome, .completed)
+        XCTAssertEqual(try String(contentsOf: right.appendingPathComponent("docs/sub/file"), encoding: .utf8), "source")
+    }
+
+    func testLegacyExecutionSkipsChangedSourceAndDestinationFiles() async throws {
+        let (root, left, right) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sync = DirectorySync()
+        for path in ["source", "destination", "link"] {
+            try put("replace", at: path, in: left)
+            try put("old", at: path, in: right)
+        }
+        let result = try sync.compare(left: left, right: right, dateTolerance: 60)
+        let plan = sync.plan(comparisons: result.comparisons, leftRoot: left, rightRoot: right, direction: .leftToRight)
+        XCTAssertEqual(plan.actions.count, 3)
+        try put("different source", at: "source", in: left)
+        try put("different destination", at: "destination", in: right)
+        let link = left.appendingPathComponent("link")
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: right.appendingPathComponent("destination"))
+        let report = await sync.execute(plan)
+        XCTAssertEqual(report.outcomes.map(\.outcome), [.skipped, .skipped, .skipped])
+        for path in ["source", "link"] {
+            XCTAssertEqual(try String(contentsOf: right.appendingPathComponent(path), encoding: .utf8), "old")
+        }
+        XCTAssertEqual(try String(contentsOf: right.appendingPathComponent("destination"), encoding: .utf8), "different destination")
+    }
+
     func testClassificationFilteringAndDateTolerance() throws {
         let (root, left, right) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
