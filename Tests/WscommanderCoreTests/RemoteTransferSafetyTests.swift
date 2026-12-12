@@ -649,7 +649,7 @@ final class RemoteTransferSafetyTests: XCTestCase {
     private func exerciseEditRace(_ race: EditRaceTransport.Race, digest: Bool, hidePosixRename: Bool = false) async throws {
         // The last READ exists only on connections without a digest. Conversely,
         // losing a rollback reply requires a server that can authorize rollback.
-        if digest && race == .lastRead || !digest && race == .lostRollbackOffline { return }
+        if digest && race == .lastRead || !digest && [.lostRollbackOffline, .lostRemoval].contains(race) { return }
         let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path))
         let folder = fixture.left.appendingPathComponent(UUID().uuidString)
@@ -704,6 +704,26 @@ final class RemoteTransferSafetyTests: XCTestCase {
             XCTAssertTrue(reason.contains(backup.lastPathComponent), label)
         }
         let external = Data("external".utf8)
+        if race == .lostClaim || race == .lostRemoval {
+            let backup = try XCTUnwrap(backupPath, label)
+            XCTAssertNil(upload.retainedBackup, label)
+            XCTAssertEqual(upload.backupToCheck, backup.path, label)
+            XCTAssertTrue(upload.needsLocalRecovery, label)
+            guard case .failed(let reason) = report?.items.first?.outcome else { return XCTFail(label) }
+            let note = race == .lostClaim ? RemoteFileSystemError.existingFileMayBeSetAside(at: backup.path)
+                                          : RemoteFileSystemError.previousFileKept(at: backup.path)
+            XCTAssertTrue(reason.contains(note), label)
+            XCTAssertFalse(reason.contains("it remains at") || reason.contains("it is at"), label)
+            if race == .lostClaim {
+                XCTAssertEqual(try Data(contentsOf: backup), external, label)
+                XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("movedOriginal")), original, label)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: document.path), label)
+            } else {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path), label)
+                XCTAssertEqual(try Data(contentsOf: document), mine, label)
+            }
+            return
+        }
         if race == .rollbackSubstitution || race == .earlySubstitution {
             XCTAssertEqual(rollbackAttempts, 0, label)
             XCTAssertFalse(FileManager.default.fileExists(atPath: document.path), label)
@@ -1100,7 +1120,7 @@ private actor EditRaceTransport: SFTPByteTransport {
         case none, originalSwap, stageSwap, stageMode, stageSwapAfterClaim, stageModeAfterClaim
         case fillGap, publishedSwap, publishedMode
         case heldBackup, backupSwap, finalSwap, rollbackSubstitution
-        case earlySubstitution, lastRead, lostRollback, lostRollbackOffline
+        case earlySubstitution, lastRead, lostRollback, lostRollbackOffline, lostClaim, lostRemoval
     }
     private let base: SFTPProcessTransport
     private let document: URL
@@ -1135,6 +1155,10 @@ private actor EditRaceTransport: SFTPByteTransport {
         let reply = try await base.readPacket()
         if loseReply {
             loseReply = false
+            if race == .lostClaim, let backup {
+                try FileManager.default.moveItem(at: backup, to: document.deletingLastPathComponent().appendingPathComponent("movedOriginal"))
+                try replace(backup, with: "external")
+            }
             offline = race == .lostRollbackOffline
             throw RemoteFileSystemError.connectionLost("fixture")
         }
@@ -1162,6 +1186,11 @@ private actor EditRaceTransport: SFTPByteTransport {
 
     func writePacket(_ packet: Data) async throws {
         let type = packet[4]
+        if race == .lostRemoval, type == 13, let backup,
+           String(decoding: packet.dropFirst(13), as: UTF8.self) == backup.path {
+            fired = true
+            loseReply = true
+        }
         if type == 3 || type == 18 {
             let length = packet[9..<13].reduce(0) { ($0 << 8) | Int($1) }
             let path = String(decoding: packet[13..<(13 + length)], as: UTF8.self)
@@ -1172,6 +1201,7 @@ private actor EditRaceTransport: SFTPByteTransport {
                 } else { reading = path }
             } else if path == document.path {
                 claimed = true
+                if race == .lostClaim { loseReply = true }
                 let offset = 13 + length
                 let size = packet[offset..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
                 let start = offset + 4

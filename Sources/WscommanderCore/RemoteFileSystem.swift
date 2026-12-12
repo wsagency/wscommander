@@ -274,9 +274,9 @@ extension RemoteFileSystemError {
         String(localized: "The existing file was set aside and could not be put back; it remains at \(path).", bundle: .main, comment: "Added to an upload's failure when the file it was replacing was renamed to a temporary name and could not be renamed back. The placeholder is the file's full path on the server.")
     }
 
-    /// The sentence for a replaced file's old version that could not be deleted and is still at `path`.
+    /// The replacement was installed, but removal of the previous version was not confirmed.
     static func previousFileKept(at path: String) -> String {
-        String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(path).", bundle: .main, comment: "File operation item failure.")
+        String(localized: "The replacement was installed. The previous file may still be at \(path). Check the server before restoring it.", bundle: .main, comment: "File operation item failure.")
     }
 
     /// The failure of an upload whose staged name no longer holds what was sent, so that
@@ -301,7 +301,7 @@ extension RemoteFileSystemError {
     /// The sentence for a file an upload was setting aside when the answer did not arrive, and
     /// the server does not show where the file is.
     static func existingFileMayBeSetAside(at path: String) -> String {
-        String(localized: "The rename that sets the existing file aside was sent, and its answer did not arrive: if the file is missing, it is at \(path).", bundle: .main, comment: "Added to an upload's failure when the connection was lost while the server was renaming the file that is being replaced to a temporary name. The placeholder is that temporary name's full path on the server.")
+        String(localized: "The server did not confirm the rename. The original file may be at \(path). Verify its contents before restoring it.", bundle: .main, comment: "Added to an upload's failure when the connection was lost while the server was renaming the file that is being replaced to a temporary name. The placeholder is that temporary name's full path on the server.")
     }
 
     /// The sentence for a file an upload set aside to replace, when nothing shows that its

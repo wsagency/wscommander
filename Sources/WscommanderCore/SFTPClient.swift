@@ -1256,7 +1256,11 @@ public actor SFTPClient: RemoteFileSystem {
             }
         }
         do { try await removeRemoteFile(backup) }
-        catch { throw ServerRemnant.adding(RemoteFileSystemError.previousFileKept(at: backup), to: error) }
+        catch {
+            // REMOVE may have succeeded before its reply was lost.
+            RemoteEditUpload.active?.checkBackup(at: backup)
+            throw ServerRemnant.adding(RemoteFileSystemError.previousFileKept(at: backup), to: error)
+        }
     }
 
     private enum EditRestoration {
