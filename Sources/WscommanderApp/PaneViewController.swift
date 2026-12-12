@@ -853,6 +853,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         for id in searchResultsByTab.keys {
             searchResultsByTab[id]?.recordRenames(replacements)
         }
+        // An older refresh must not commit its pre-rename snapshot over this mapping.
+        if isShowingSearchResults, listingRequest?.isNavigation == false { loadDirectory(origin: .ambient) }
     }
 
     func toggleBranchView(selectedOnly: Bool) {
@@ -1917,7 +1919,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         guard let selection = pendingSelection,
               let row = visibleEntries.firstIndex(where: selection.target.matches) else { return }
         pendingSelection = nil
-        setCursorRow(row, clearMarks: true, origin: selection.origin)
+        let clearMarks: Bool = switch selection.target {
+        case .entry: !isShowingSearchResults
+        case .name: true
+        }
+        setCursorRow(row, clearMarks: clearMarks, origin: selection.origin)
     }
     func selectEntry(named name: String) {
         let selection = PendingSelection(target: .name(name), origin: ViewChangeTurn.origin())
@@ -2626,15 +2632,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 self.listingRequest = nil
                 connectionState = listing.connectionState
                 currentCapabilities = listing.capabilities
-                sourceEntries = listing.entries
                 if feed != nil {
-                    searchResultsByTab[tabID]?.recordListing(listing)
+                    let marks = SearchSourcePins(selectionModel.selectedEntries(in: sourceEntries))
+                    selectedIDs = searchResultsByTab[tabID]?.recordListing(listing, preserving: marks) ?? []
                     searchPaths = Dictionary(uniqueKeysWithValues: listing.entries.compactMap { entry in
                         guard case .local(let url) = entry.reference else { return nil }
                         return (entry.id, url.deletingLastPathComponent().path)
                     })
-                    selectedIDs.formIntersection(searchPaths.keys)
                 }
+                sourceEntries = listing.entries
                 if leavingSearch { updatePresentation() }
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }

@@ -937,7 +937,11 @@ private struct SpotlightDirectorySearcher {
             let url = URL(fileURLWithPath: path).standardizedFileURL
             guard isWithinRoot(url, root: root), FileManager.default.fileExists(atPath: url.path) else { continue }
             let creationDate = MDItemCopyAttribute(item, kMDItemFSCreationDate) as? Date
-            if let hit = SearchPaneHit(indexedURL: url, creationDate: creationDate) { hits.append(hit) }
+            let types = MDItemCopyAttribute(item, kMDItemContentTypeTree) as? [String]
+            if let hit = SearchPaneHit(indexedURL: url, creationDate: creationDate, contentTypeTree: types),
+               let current = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL), CFEqual(item, current) {
+                hits.append(hit)
+            }
             results.append(DirectorySearchResult(url: url, matches: [request.includeContents ? .content : .name]))
             metadata[url] = SearchResultMetadata(
                 size: (MDItemCopyAttribute(item, kMDItemFSSize) as? NSNumber)?.int64Value,

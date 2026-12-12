@@ -2877,6 +2877,46 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: an unwritable local directory refused rename and kept the bytes")
         try await navigate(.local(leftPath))
+
+        // The inactive search pane must follow the renamed source, never the
+        // displaced destination's mark. Exercise the real rename and clipboard routes.
+        for reverse in [false, true] {
+            for markWinner in [false, true] {
+                let tag = "\(reverse)-\(markWinner)"
+                let a = leftPath.appendingPathComponent("source-\(tag).txt")
+                let b = leftPath.appendingPathComponent("overwritten-\(tag).txt")
+                let c = targetPath.appendingPathComponent("survivor-\(tag).txt")
+                try payload.write(to: a)
+                try Data("discard".utf8).write(to: b)
+                try Data("keep".utf8).write(to: c)
+                pane.refresh()
+                let feed = SearchPaneResults(query: "*", roots: [leftPath, targetPath], urls: reverse ? [b, a, c] : [a, b, c])
+                guard other.showSearchResults(feed) else { throw smokeFailure("Could not feed the inactive pane.") }
+                try await wait("the three search hits") { !other.isListingInProgress && other.displayedEntries.count == 3 }
+                let marked = markWinner ? a : b
+                other.markEntries(named: [marked.lastPathComponent, c.lastPathComponent])
+                try await wait("the two original marks") {
+                    Set(other.markedEntries.map(\.id)) == [.local(marked.path), .local(c.path)]
+                }
+                try await rename(a.lastPathComponent, to: b.lastPathComponent, shift: false)
+                try await wait("the overwrite conflict") { button("operation-conflict-overwrite", in: mainWindow.attachedSheet) != nil }
+                button("operation-conflict-overwrite", in: mainWindow.attachedSheet)?.performClick(nil)
+                try await acknowledgeRename(containing: "\(a.lastPathComponent) — Completed")
+                try await wait("the inactive search pane to refresh") {
+                    !other.isListingInProgress && other.displayedEntries.count == 2
+                }
+                let expected = Set(markWinner ? [b.path, c.path] : [c.path])
+                other.onActivate?()
+                guard Set(other.markedEntries.map(\.id)) == Set(expected.map(PaneEntryID.local)),
+                      app.commandDispatcher.invoke("file.copyClipboard"),
+                      let copied = NSPasteboard.general.readObjects(forClasses: [NSURL.self],
+                          options: [.urlReadingFileURLsOnly: true]) as? [URL],
+                      Set(copied.map(\.path)) == expected, try Data(contentsOf: b) == payload else {
+                    throw smokeFailure("Overwrite transferred a displaced mark or lost a surviving mark (\(tag)).")
+                }
+            }
+        }
+        print("SMOKE ASSERT PASS: search marks and clipboard followed overwrite winners in both row orders")
     }
 
     private func runTransferDestinationSmoke() async throws {

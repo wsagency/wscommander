@@ -11,16 +11,27 @@ public struct SearchPaneHit: Equatable, Sendable {
         self.identity = identity
     }
 
-    /// Spotlight may report an old path. Require its creation date to agree
-    /// with the local item before pinning it, allowing whole-second index dates.
-    public init?(indexedURL url: URL, creationDate: Date?) {
-        guard let creationDate, let hit = Self(capturing: url) else { return nil }
-        let item = hit.identity.item
-        let seconds = TimeInterval(item.birthSeconds)
-        let birth = seconds + TimeInterval(item.birthNanoseconds) / 1e9
-        let indexed = creationDate.timeIntervalSince1970
-        guard indexed == seconds || abs(indexed - birth) < 0.000001 else { return nil }
-        self = hit
+    /// An indexed path can already refer to a replacement. Only accept the
+    /// original kind and an exact, subsecond birth date from the same stat.
+    public init?(indexedURL url: URL, creationDate: Date?, contentTypeTree: [String]? = nil) {
+        guard url.isFileURL, let creationDate, let types = contentTypeTree else { return nil }
+        let url = url.standardizedFileURL
+        guard url.path != "/", let (identity, info) = SearchSourceIdentity.read(url) else { return nil }
+        let kind: mode_t
+        if types.contains("public.symlink") { kind = S_IFLNK }
+        else if types.contains("public.directory") { kind = S_IFDIR }
+        else if types.contains("public.data") { kind = S_IFREG }
+        else { return nil }
+        let seconds = TimeInterval(identity.item.birthSeconds)
+        let fraction = TimeInterval(identity.item.birthNanoseconds) / 1e9
+        // Foundation can construct the date relative to 1970 or 2001. Round
+        // once in either representation, without allowing a time tolerance.
+        let unixDate = Date(timeIntervalSince1970: seconds + fraction)
+        let referenceDate = Date(timeIntervalSinceReferenceDate: seconds - Date.timeIntervalBetween1970AndReferenceDate + fraction)
+        let indexed = creationDate.timeIntervalSinceReferenceDate
+        guard info.st_mode & S_IFMT == kind, indexed != indexed.rounded(),
+              creationDate == unixDate || creationDate == referenceDate else { return nil }
+        self.init(url: url, identity: identity)
     }
 
     public init?(capturing url: URL) {
@@ -37,6 +48,8 @@ public struct SearchPaneResults: Sendable {
     public let query: String
     public let roots: [URL]
     private var hits: [SearchPaneHit]
+    // From each renamed hit back to the row in the last committed listing.
+    private var markOrigins: [String: String] = [:]
     public var urls: [URL] { hits.map(\.url) }
     public var isEmpty: Bool { hits.isEmpty }
 
@@ -87,23 +100,34 @@ public struct SearchPaneResults: Sendable {
 
     /// Only a committed generation can change membership. A replacement at the
     /// same path is a different hit and must not inherit marks or cursor actions.
-    public mutating func recordListing(_ listing: PaneListing) {
+    @discardableResult
+    public mutating func recordListing(_ listing: PaneListing, preserving marks: SearchSourcePins = [:]) -> Set<PaneEntryID> {
+        var retained = Set<PaneEntryID>()
         hits = listing.entries.compactMap { entry in
             guard case .local(let url) = entry.reference, let identity = entry.searchIdentity else { return nil }
+            if marks[markOrigins[url.path] ?? url.path] == identity { retained.insert(entry.id) }
             return SearchPaneHit(url: url, identity: identity)
         }
+        markOrigins.removeAll()
+        return retained
     }
 
     public mutating func recordRenames(_ replacements: [String: URL]) {
         // Apply the whole mapping simultaneously. An overwritten destination loses
         // its old identity regardless of row order, while swaps keep both sources.
         let destinations = Set(replacements.values.map(\.path))
+        var origins: [String: String] = [:]
         hits = hits.compactMap { hit in
-            if let renamed = replacements[hit.url.path] {
+            let path = hit.url.path
+            if let renamed = replacements[path] {
+                origins[renamed.path] = markOrigins[path] ?? path
                 return SearchPaneHit(url: renamed, identity: hit.identity)
             }
-            return destinations.contains(hit.url.path) ? nil : hit
+            guard !destinations.contains(path) else { return nil }
+            origins[path] = markOrigins[path]
+            return hit
         }
+        markOrigins = origins
     }
 }
 

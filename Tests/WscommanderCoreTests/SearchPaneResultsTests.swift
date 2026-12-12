@@ -80,12 +80,14 @@ final class SearchPaneResultsTests: XCTestCase {
 
     func testIndexedPathCaptureRejectsMissingAndRedirectedParents() async throws {
         let missing = target.appendingPathComponent("missing")
+        let types = ["public.plain-text", "public.data", "public.item"]
         let creation = try XCTUnwrap(a.resourceValues(forKeys: [.creationDateKey]).creationDate)
-        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: nil))
-        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: creation.addingTimeInterval(-5)))
-        XCTAssertNil(SearchPaneHit(indexedURL: missing, creationDate: creation))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: nil, contentTypeTree: types))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: creation.addingTimeInterval(-5), contentTypeTree: types))
+        XCTAssertNil(SearchPaneHit(indexedURL: missing, creationDate: creation, contentTypeTree: types))
         let hits = try [a, b].compactMap { url in
-            SearchPaneHit(indexedURL: url, creationDate: try url.resourceValues(forKeys: [.creationDateKey]).creationDate)
+            SearchPaneHit(indexedURL: url, creationDate: try url.resourceValues(forKeys: [.creationDateKey]).creationDate,
+                          contentTypeTree: types)
         }
         XCTAssertEqual(hits.map(\.url), [a, b])
         let folder = b.deletingLastPathComponent()
@@ -97,6 +99,43 @@ final class SearchPaneResultsTests: XCTestCase {
         let completed = SearchPaneResults(query: "*", roots: [root], hits: hits)
         let listing = try await completed.listing()
         XCTAssertEqual(listing.entries.map(\.id), [.local(a.path)])
+    }
+
+    func testIndexedHitRequiresOriginalTypeAndPreciseBirthBeforeAnyFeed() async throws {
+        let files = FileManager.default
+        let second = Date(timeIntervalSince1970: 1_700_000_000)
+        let original = second.addingTimeInterval(0.25)
+        let replacement = second.addingTimeInterval(0.75)
+        let fileTypes = ["public.plain-text", "public.data", "public.item"]
+        let folderTypes = ["public.folder", "public.directory", "public.item"]
+        try files.setAttributes([.creationDate: original], ofItemAtPath: a.path)
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: original))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: original, contentTypeTree: ["public.item"]))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: original, contentTypeTree: folderTypes))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: second, contentTypeTree: fileTypes))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: original.addingTimeInterval(0.0000005), contentTypeTree: fileTypes))
+        let hit = try XCTUnwrap(SearchPaneHit(indexedURL: a, creationDate: original, contentTypeTree: fileTypes))
+        let completed = SearchPaneResults(query: "*", roots: [root], hits: [hit])
+        let first = try await completed.listing()
+        XCTAssertEqual(first.entries.map(\.id), [.local(a.path)])
+
+        try files.moveItem(at: a, to: target.appendingPathComponent("saved"))
+        try files.createDirectory(at: a, withIntermediateDirectories: false)
+        let child = a.appendingPathComponent("unrelated")
+        try Data("keep".utf8).write(to: child)
+        try files.setAttributes([.creationDate: replacement], ofItemAtPath: a.path)
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: second, contentTypeTree: fileTypes))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: second, contentTypeTree: folderTypes))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: original, contentTypeTree: folderTypes))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: replacement, contentTypeTree: fileTypes))
+        XCTAssertNotNil(SearchPaneHit(indexedURL: a, creationDate: replacement, contentTypeTree: folderTypes))
+        for snapshot in [SearchPaneResults(query: "*", roots: [root], hits: [hit]), completed] {
+            let listing = try await snapshot.listing()
+            XCTAssertTrue(listing.entries.isEmpty)
+        }
+        try files.setAttributes([.creationDate: second], ofItemAtPath: a.path)
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: second, contentTypeTree: folderTypes))
+        XCTAssertEqual(try Data(contentsOf: child), Data("keep".utf8))
     }
 
     func testExplicitRootsPinTheLinkItselfEvenWhenMatchingThroughIt() async throws {
@@ -137,6 +176,39 @@ final class SearchPaneResultsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), Data("a".utf8))
     }
 
+    func testOverwriteMarksAndCopyFollowOriginalSourcesInBothOrders() async throws {
+        let overwritten = a.deletingLastPathComponent().appendingPathComponent("overwritten.txt")
+        try Data("discard".utf8).write(to: overwritten)
+        let snapshots = [[a, overwritten, b], [overwritten, a, b]].map {
+            SearchPaneResults(query: "*", roots: [root], urls: $0)
+        }
+        let before = try await snapshots[0].listing()
+        let source = try await InteractiveRenameSource(capturing: XCTUnwrap(before.entries.first))
+        let report = await executor.renameInteractively(source, to: overwritten.lastPathComponent, settings: .init(),
+            admission: OperationAdmissionOrder(), resolveConflict: { _ in .replace }, confirmUnconfirmedName: { _ in false })
+        XCTAssertTrue(report.succeeded)
+        for snapshot in snapshots {
+            for markWinner in [false, true] {
+                var feed = snapshot
+                let marks = SearchSourcePins(before.entries.filter {
+                    $0.id == .local(b.path) || $0.id == .local(markWinner ? a.path : overwritten.path)
+                })
+                feed.recordRenames([a.path: overwritten])
+                let after = try await feed.listing()
+                let retained = feed.recordListing(after, preserving: marks)
+                let expected: Set<PaneEntryID> = markWinner ? [.local(overwritten.path), .local(b.path)] : [.local(b.path)]
+                XCTAssertEqual(retained, expected)
+                let selected = PaneSelectionModel(selectedIDs: retained).effectiveSelectedEntries(in: after.entries)
+                let output = target.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+                let copy = await executor.perform(.copy(selected.map(\.reference), to: .local(output)).pinning(SearchSourcePins(selected)))
+                XCTAssertTrue(copy.succeeded)
+                XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent(b.lastPathComponent)), Data("b".utf8))
+                XCTAssertEqual(FileManager.default.fileExists(atPath: output.appendingPathComponent(overwritten.lastPathComponent).path), markWinner)
+            }
+        }
+    }
+
     func testSimultaneousSwapRetainsBothOriginalIdentities() async throws {
         let other = a.deletingLastPathComponent().appendingPathComponent("other.txt")
         try Data("other".utf8).write(to: other)
@@ -149,6 +221,8 @@ final class SearchPaneResultsTests: XCTestCase {
         let after = try await feed.listing()
         XCTAssertEqual(after.entries.map(\.id), [.local(other.path), .local(a.path)])
         XCTAssertEqual(after.entries.map(\.searchIdentity), first.entries.map(\.searchIdentity))
+        let marked = SearchSourcePins([try XCTUnwrap(first.entries.first)])
+        XCTAssertEqual(feed.recordListing(after, preserving: marked), [.local(other.path)])
     }
 
     func testRealPathWithArchiveDelimiterRemainsAFeedableHit() throws {
