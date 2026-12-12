@@ -358,7 +358,7 @@ enum WscommanderAppSmoke {
                 print("SMOKE PHASE PASS: context-menu (row, marked-selection, folder, mixed-selection, empty-area, Brief, Copy Path, Open With)")
             }
             if smoke.succeeded, requestedPhase == nil || requestedPhase == .paneStatus {
-                try runGitPaneSmoke(home: home)
+                try runGitPaneSmoke(home: home, app: appDelegate)
             }
             if requestedPhase != .deleteNoTrash {
                 try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
@@ -13123,7 +13123,7 @@ private struct SlowSmokeDirectoryListing: DirectoryListing {
 }
 
 @MainActor
-private func runGitPaneSmoke(home: URL) throws {
+private func runGitPaneSmoke(home: URL, app: AppDelegate) throws {
     let root = home.appendingPathComponent("git-smoke", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     func git(_ args: String...) throws {
@@ -13199,6 +13199,78 @@ private func runGitPaneSmoke(home: URL) throws {
         throw smokeError("Cancelling the Git switch lost an untracked change.")
     }
     print("GIT PANE PASS: header, badge, search, labels, dirty switch cancellation and navigation")
+
+    let note = root.appendingPathComponent("note.txt")
+    try git("add", "note.txt")
+    try git("commit", "-qm", "base")
+    try Data("index\n".utf8).write(to: note)
+    try git("add", "note.txt")
+    try Data("work\n".utf8).write(to: note)
+    let active = app.activePane
+    let previous = active.navigation.location
+    active.goToLocation(.local(root))
+    try waitForSmokeCondition("Git review command did not become available.") {
+        active.gitSnapshot?.root.path == root.path && app.commandDispatcher.isAvailable("view.gitReview")
+    }
+    guard app.commandDispatcher.invoke("view.gitReview"),
+          let review = app.gitReview, let reviewWindow = review.window, let content = reviewWindow.contentView,
+          let files = findSmokeView("git-review-files", in: content) as? NSTableView,
+          let detail = findSmokeView("git-review-detail", in: content) as? NSTableView,
+          let mode = findSmokeView("git-review-mode", in: content) as? NSPopUpButton,
+          let source = findSmokeView("git-review-source", in: content) as? NSPopUpButton else {
+        throw smokeError("Missing Git review controls.")
+    }
+    func reviewCell(_ column: Int, _ row: Int) -> String? {
+        guard row < detail.numberOfRows, column < detail.numberOfColumns else { return nil }
+        return (detail.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTextField)?.stringValue
+    }
+    func select(_ popup: NSPopUpButton, _ index: Int) {
+        popup.selectItem(at: index)
+        _ = popup.sendAction(popup.action, to: popup.target)
+    }
+    try waitForSmokeCondition("Staged Git diff was not displayed.") {
+        files.numberOfRows == 2 && reviewCell(0, 1) == "+ index"
+    }
+    files.selectRowIndexes([1], byExtendingSelection: false)
+    select(mode, 2)
+    select(mode, 1)
+    try waitForSmokeCondition("Stale Git result replaced the working diff.") {
+        reviewCell(0, 0) == "− index" && reviewCell(1, 0) == "+ work"
+    }
+    try Data("updated\n".utf8).write(to: note)
+    try waitForSmokeCondition("The selected working diff did not refresh.") { reviewCell(1, 0) == "+ updated" }
+    select(mode, 2)
+    try waitForSmokeCondition("Missing Git blame annotation.") { reviewCell(0, 0)?.contains("Smoke") == true }
+    select(mode, 3)
+    try waitForSmokeCondition("Missing codebase tree.") { reviewCell(0, 0) == "note.txt" }
+    func sendFunctionKey(_ number: Int, code: UInt16) throws {
+        let key = String(UnicodeScalar(0xF703 + number)!)
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function],
+                                          timestamp: 0, windowNumber: reviewWindow.windowNumber,
+                                          context: nil, characters: key, charactersIgnoringModifiers: key,
+                                          isARepeat: false, keyCode: code) else { throw smokeError("Missing key event.") }
+        reviewWindow.sendEvent(event)
+    }
+    try sendFunctionKey(3, code: 99)
+    try waitForSmokeCondition("Git F3 did not open Lister.") {
+        app.fileInspectorWindowController?.window?.title.hasSuffix("note.txt") == true
+    }
+    app.fileInspectorWindowController?.window?.close()
+    try sendFunctionKey(4, code: 118)
+    try waitForSmokeCondition("Git F4 did not open the editor.") { app.textEditors.controller(for: note) != nil }
+    app.textEditors.controller(for: note)?.window?.close()
+    select(mode, 0)
+    select(source, 2)
+    try waitForSmokeCondition("Git history did not replace working rows.") {
+        files.isEnabled && files.numberOfRows == 1 && !review.canOpen && reviewCell(0, 0)?.contains("new") == true
+    }
+    guard app.commandDispatcher.invoke("view.gitReview"), app.gitReview == nil,
+          try String(contentsOf: note) == "updated\n" else { throw smokeError("Git review changed the file or stayed open.") }
+    active.goToLocation(previous)
+    try waitForSmokeCondition("Git review smoke did not restore its pane.") {
+        !active.isListingInProgress && active.navigation.location == previous
+    }
+    print("GIT REVIEW PASS: staged, live working diff, blame, tree, F3, F4, history and toggle")
 }
 
 @MainActor
@@ -14273,6 +14345,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
             ChecksumVerification(entries: [ChecksumEntryResult(name: fixture.lastPathComponent, status: .ok)], malformedLines: [])
         ),
         editor,
+        GitReviewWindowController(dispatcher: dispatcher),
         HelpWindowController(commandRegistry: registry, bindingsProvider: { dispatcher.effectiveBindings(for: $0) }, onOpenURL: { _ in })
     ]
     for controller in controllers { controller.showWindow(nil) }

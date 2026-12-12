@@ -283,6 +283,7 @@ public enum BuiltInCommands {
         command("pane.openDirectoryInNewTab", "Open Directory in New Tab", .pane, app, menu: ["Navigate"], tc: [key(.arrow(.up), [.control])]),
         command("pane.openDirectoryInOtherPaneTab", "Open Directory in Other Pane Tab", .pane, app, menu: ["Navigate"], tc: [key(.arrow(.up), [.control, .shift])]),
         command("view.toggleHiddenFiles", "Show Hidden Files", .view, [.menu, .toolbar, .palette], menu: ["View"], tc: [key(.character("."), [.command, .shift])], symbolName: "eye"),
+        command("view.gitReview", "Git Review", .view, app, menu: ["View"]),
         command("view.toggleDirectoryTree", "Toggle Directory Tree", .view, [.menu, .buttonBar, .palette], menu: ["View"], tc: [key(.function(8), [.control])], availability: .localPane),
         command("view.toggleCommandOutput", "Show Command Output", .view, app, menu: ["View"], tc: [key(.character("o"), [.control])]),
         command("view.chooseDirectoryFromTree", "Choose Directory from Tree…", .view, app, menu: ["View"], tc: [key(.function(10), [.option])], availability: .localPane),

@@ -81,3 +81,18 @@ If you remove a save from the queue, keep the editor open and press Cmd+S to ret
 - If you close the editor with changes still waiting for upload, note the local copy’s path in the alert. Open that file to recover your text.
 - To stop pending uploads when quitting, choose **Keep Copies and Quit**. The app shows the paths of the verified copies.
 - If the app cannot verify a local copy, it keeps your edits in memory and blocks quitting. Free disk space and choose **Retry** or save a copy from the open editor.
+
+## Review a local Git repository
+
+Open a folder in a local Git working tree. When the branch appears in the pane header, choose **View > Git Review**. The review opens in a separate split window. Choose the command again to close it. You need Apple Git from Command Line Tools or Xcode.
+
+- Choose **Changed Files** to compare **Staged** changes against HEAD or **Unstaged** changes against the index. A file can appear twice. Moves appear as a deletion and an addition.
+- Choose **Repository Files** for all tracked paths. Select **Codebase Tree** on the right to locate a file in the index.
+- Choose **Unified Diff** or **Side by Side**. A plus marks an addition and a minus marks a deletion. A ␍ marks CRLF and a ␄ marks a missing final newline.
+- Select a conflict to compare **Base**, **Ours** and **Theirs** in the diff pane. Review leaves the conflict unresolved.
+- Choose **Blame** to see the commit and author for each line at HEAD or at the selected revision.
+- Choose **Commits** or **Stashes** and select one of the most recent 100 entries. Compare its contents with its first parent. A stash can also contain untracked files.
+- Press F3 to read the working file in Lister or F4 to open it in the built-in editor. These actions always use the local working copy. Historical rows have neither action.
+- Choose **Refresh** after staging files or changing branches. The diff also refreshes when the selected working file changes.
+
+> **Note:** Review reads local Git data only. Text comparison accepts UTF-8 files up to 2 MiB per side, 50,000 lines and 16 KiB per line, with an edit distance up to 4,096. Use F3 to inspect a binary or larger working file.

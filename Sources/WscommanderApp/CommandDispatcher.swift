@@ -47,7 +47,22 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
         register(CommandID(id), handler: handler, validator: validator)
     }
 
+    // A Git selection belongs to its own window. Never route pane operations to
+    // the background file manager while the review window is key.
+    private func reviewAvailability(_ id: CommandID) -> Bool? {
+        guard !isInvokingForAutomation,
+              let review = menuKeyWindow()?.windowController as? GitReviewWindowController else { return nil }
+        if id == "file.inspect" || id == "file.edit" { return review.canOpen }
+        if id == "view.gitReview" || id.rawValue.hasPrefix("application.") || id.rawValue.hasPrefix("window.") { return nil }
+        return false
+    }
+
     func invoke(_ id: CommandID, sender: Any? = nil) -> Bool {
+        if let available = reviewAvailability(id) {
+            guard available, let review = menuKeyWindow()?.windowController as? GitReviewWindowController else { return false }
+            review.openWorkingFile(edit: id == "file.edit")
+            return true
+        }
         guard let definition = registry.command(id: id), let handler = handlers[id],
               definition.availability.evaluate(availabilityProvider()).isAvailable,
               additionalValidators[id]?() != false else { return false }
@@ -57,6 +72,7 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
         return true
     }
     func isAvailable(_ id: CommandID) -> Bool {
+        if let available = reviewAvailability(id) { return available }
         guard let definition = registry.command(id: id), handlers[id] != nil,
               definition.availability.evaluate(availabilityProvider()).isAvailable,
               additionalValidators[id]?() != false else { return false }

@@ -347,3 +347,156 @@ final class GitRepositoryTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("ignored")), "precious")
     }
 }
+
+extension GitRepositoryTests {
+    func testReviewDistinguishesIndexWorkingTreeAndUntrackedLiteralPaths() async throws {
+        try setupRepository()
+        try write("tracked", "staged\n")
+        try git("add", "tracked")
+        try write("tracked", "working\n")
+        let name = "-:[a] \nfile"
+        try write(name, "new\n")
+        try write("ignored", "ignored")
+        let state = try await snapshot()
+        let index = try Data(contentsOf: root.appendingPathComponent(".git/index"))
+        let changes = try await repo.reviewChanges(in: state)
+        XCTAssertEqual(changes.count, 3)
+        let staged = try XCTUnwrap(changes.first { $0.scope == .staged })
+        let working = try XCTUnwrap(changes.first { $0.scope == .unstaged })
+        let untracked = try XCTUnwrap(changes.first { $0.scope == .untracked })
+        XCTAssertEqual(untracked.path, name)
+        let a = try await repo.reviewDiff(staged, in: state)
+        let b = try await repo.reviewDiff(working, in: state)
+        let c = try await repo.reviewDiff(untracked, in: state)
+        XCTAssertEqual(a, [.init(kind: .changed, left: "original ␄", right: "staged")])
+        XCTAssertEqual(b, [.init(kind: .changed, left: "staged", right: "working")])
+        XCTAssertEqual(c, [.init(kind: .inserted, left: nil, right: "new")])
+        let files = try await repo.repositoryFiles(in: state)
+        XCTAssertEqual(files.map(\.path), [".gitignore", "tracked"])
+        let d = try await repo.reviewDiff(XCTUnwrap(files.last), in: state)
+        XCTAssertEqual(d, b)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(".git/index")), index)
+    }
+
+    func testReviewHistoryBlameAndStashIncludingUntracked() async throws {
+        try setupRepository()
+        try write("tracked", "next\n")
+        try git("commit", "-qam", "second")
+        try write("tracked", "stashed\n")
+        try write("new", "extra\n")
+        try git("stash", "push", "-qu")
+        let state = try await snapshot()
+        let revisions = try await repo.revisions(in: state, stashes: false)
+        XCTAssertEqual(revisions.map(\.subject), ["second", "initial"])
+        let initial = try await repo.revisionFiles(XCTUnwrap(revisions.last), in: state)
+        let original = try XCTUnwrap(initial.first { $0.path == "tracked" })
+        let blame = try await repo.blame(original, in: state)
+        XCTAssertEqual(blame.first?.oid, revisions.last?.oid)
+        XCTAssertEqual(blame.first?.text, "original")
+        XCTAssertEqual(blame.first?.author, "Fixture")
+        let latest = try await repo.revisionFiles(XCTUnwrap(revisions.first), in: state)
+        let diff = try await repo.reviewDiff(XCTUnwrap(latest.first), in: state)
+        XCTAssertEqual(diff.first?.right, "next")
+        let stashes = try await repo.revisions(in: state, stashes: true)
+        let stash = try await repo.revisionFiles(XCTUnwrap(stashes.first), in: state)
+        XCTAssertEqual(Set(stash.map(\.path)), ["tracked", "new"])
+        let saved = try await repo.reviewDiff(XCTUnwrap(stash.first { $0.path == "tracked" }), in: state)
+        XCTAssertEqual(saved.first?.right, "stashed")
+        XCTAssertEqual(try git("rev-parse", "refs/stash").trimmingCharacters(in: .newlines), stashes.first?.oid)
+        XCTAssertEqual(try git("status", "--porcelain"), "")
+        do {
+            _ = try await repo.workingURL(original, in: state)
+            XCTFail("Historical rows must not open the current working copy")
+        } catch GitError.unavailable {}
+    }
+
+    func testReviewAlignsConflictStagesWithoutResolving() async throws {
+        try setupRepository()
+        try write("tracked", "ours\n")
+        try git("commit", "-qam", "ours")
+        try git("switch", "-q", "feature/test")
+        try write("tracked", "theirs\n")
+        try git("commit", "-qam", "theirs")
+        try git("switch", "-q", "main")
+        XCTAssertThrowsError(try git("merge", "--no-edit", "feature/test"))
+        let state = try await snapshot()
+        let changes = try await repo.reviewChanges(in: state)
+        let conflict = try XCTUnwrap(changes.first { $0.scope == .conflict })
+        let rows = try await repo.reviewConflict(conflict, in: state)
+        XCTAssertEqual(rows.first?.base, "original ␄")
+        XCTAssertEqual(rows.first?.ours, "ours")
+        XCTAssertEqual(rows.first?.theirs, "theirs")
+        XCTAssertEqual(try git("ls-files", "-u").split(separator: "\n").count, 3)
+    }
+
+    func testReviewRefusesSymlinksBinaryAndOversizedContent() async throws {
+        try setupRepository()
+        try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("link").path,
+                                                  withDestinationPath: "tracked")
+        try write("binary", "a\0b")
+        try write("large", String(repeating: "a", count: 2 * 1024 * 1024 + 1))
+        let state = try await snapshot()
+        let changes = try await repo.reviewChanges(in: state)
+        XCTAssertEqual(changes.count, 3)
+        for file in changes {
+            do {
+                _ = try await repo.reviewDiff(file, in: state)
+                XCTFail("Unexpected content")
+            } catch GitError.unavailable { XCTAssertEqual(file.path, "link") }
+            catch FileComparisonError.invalidText { XCTAssertEqual(file.path, "binary") }
+            catch FileComparisonError.textTooLarge { XCTAssertEqual(file.path, "large") }
+        }
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await self.repo.reviewChanges(in: state)
+        }
+        do { _ = try await cancelled.value; XCTFail("Cancelled read succeeded") } catch is CancellationError {}
+    }
+
+    func testReviewUnbornHeadDeletionAndAbsentStash() async throws {
+        try git("init", "-q", "-b", "main")
+        try write("note", "first\n")
+        try git("add", "note")
+        let initial = try await snapshot()
+        let commits = try await repo.revisions(in: initial, stashes: false)
+        let stashes = try await repo.revisions(in: initial, stashes: true)
+        XCTAssertTrue(commits.isEmpty)
+        XCTAssertTrue(stashes.isEmpty)
+        let staged = try await repo.reviewChanges(in: initial)
+        let added = try await repo.reviewDiff(XCTUnwrap(staged.first), in: initial)
+        XCTAssertEqual(added, [.init(kind: .inserted, left: nil, right: "first")])
+        try git("commit", "-qm", "initial")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("note"))
+        let state = try await snapshot()
+        let changes = try await repo.reviewChanges(in: state)
+        let deleted = try await repo.reviewDiff(XCTUnwrap(changes.first), in: state)
+        XCTAssertEqual(deleted, [.init(kind: .deleted, left: "first", right: nil)])
+    }
+
+    func testReviewRejectsReplacedParentBeforeReadingWorkingFile() async throws {
+        try setupRepository()
+        let parent = root.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        try write("sub/tracked", "nested")
+        let state = try await snapshot()
+        let files = try await repo.reviewChanges(in: state)
+        let file = try XCTUnwrap(files.first)
+        try FileManager.default.removeItem(at: parent)
+        try FileManager.default.createSymbolicLink(atPath: parent.path, withDestinationPath: ".")
+        do {
+            _ = try await repo.workingURL(file, in: state)
+            XCTFail("Opened a file through a substituted directory")
+        } catch GitError.unavailable {}
+        do {
+            _ = try await repo.reviewDiff(file, in: state)
+            XCTFail("Read a file through a substituted directory")
+        } catch GitError.unavailable {}
+    }
+
+    func testReviewPreservesFinalLFAndCRLF() throws {
+        let changes = try FileComparison.gitDiff(Data("a\r\nb".utf8), Data("a\nb\n".utf8))
+        XCTAssertEqual(changes.map(\.kind), [.changed, .changed])
+        XCTAssertEqual(changes.map(\.left), ["a␍", "b ␄"])
+        XCTAssertTrue(try FileComparison.gitDiff(Data(), Data()).isEmpty)
+    }
+}

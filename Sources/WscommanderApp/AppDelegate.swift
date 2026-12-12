@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private weak var networkVolumesPane: PaneViewController?
     private var isWorkspaceClosed = false
     var networkUnmountInProgress = false
+    private(set) var gitReview: GitReviewWindowController?
     var fileInspectorWindowController: FileInspectorWindowController?
     private var inspectorStagingURL: URL?
     private var inspectorStagingRoots: Set<URL> = []
@@ -485,6 +486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         case "view.toggleUserCommandBar": return userCommandBar?.view.isHidden == false ? .on : .off
         case "view.toggleFunctionBar": return settingsCoordinator?.effectivePanels.showFunctionBar != false ? .on : .off
         case "view.toggleCommandLine": return settingsCoordinator?.effectivePanels.showCommandLine != false ? .on : .off
+        case "view.gitReview": return gitReview == nil ? .off : .on
         case "view.toggleDirectoryTree": return treePanelItem == nil ? .off : .on
         case "view.branch": return activePane.isBranchViewActive && !activePane.isSelectedBranchViewActive ? .on : .off
         case "view.branchSelectedDirectories": return activePane.isSelectedBranchViewActive ? .on : .off
@@ -1792,6 +1794,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         !isTerminating && fileOpenRequest?.id == request.id && activePane === request.pane
             && request.pane.tabs.activeID == request.tabID && request.pane.navigation.location == request.location
             && !request.pane.hasPendingLocationChange
+    }
+
+    func toggleGitReview() {
+        if let gitReview {
+            gitReview.close()
+            return
+        }
+        guard let snapshot = activePane.gitSnapshot, !activePane.hasPendingLocationChange else { return }
+        let controller = GitReviewWindowController(dispatcher: commandDispatcher)
+        gitReview = controller
+        controller.onClose = { [weak self] in
+            self?.gitReview = nil
+            self?.refreshCommandSurfaces()
+        }
+        controller.openFile = { [weak self] url, edit in
+            guard let self, let request = self.beginFileOpen(in: self.activePane) else { return }
+            if edit {
+                self.openInBuiltInEditor(url, request: request, externalApplication: nil)
+            } else {
+                self.presentInspector(for: url, orderedFileURLs: [url], request: request, initialView: .text)
+            }
+        }
+        controller.showWindow(self)
+        WindowCentering.center(controller.window, on: window)
+        controller.load(snapshot)
+        refreshCommandSurfaces()
     }
 
     func openSelectedAsText(edit: Bool) {

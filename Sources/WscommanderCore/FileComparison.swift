@@ -166,6 +166,39 @@ public struct FileComparison {
         )
     }
 
+    // A Git blob can be absent, empty or lack its final LF. Intern raw bytes so that
+    // normalization, CRLF and final-newline edits remain visible in repository review.
+    static func gitDiff(_ left: Data, _ right: Data) throws -> [TextDiffLine] {
+        var ids = [Data: Int]()
+        func lines(_ data: Data) throws -> ([String], [Int]) {
+            guard data.count <= 2 * 1024 * 1024 else { throw FileComparisonError.textTooLarge }
+            guard !data.contains(0) else { throw FileComparisonError.invalidText }
+            var lines = [String](), keys = [Int]()
+            var start = data.startIndex
+            while start < data.endIndex {
+                try Task.checkCancellation()
+                let lf = data[start...].firstIndex(of: 10)
+                let end = lf.map { $0 + 1 } ?? data.endIndex
+                guard lines.count < 50_000, end - start <= 16_384 else { throw FileComparisonError.textTooLarge }
+                let bytes = data[start..<end]
+                guard var line = String(data: bytes, encoding: .utf8) else { throw FileComparisonError.invalidText }
+                if lf != nil {
+                    line.removeLast()
+                    if bytes.dropLast().last == 13 { line += "␍" }
+                } else {
+                    line += " ␄"
+                }
+                if ids[bytes] == nil { ids[bytes] = ids.count }
+                keys.append(ids[bytes]!)
+                lines.append(line)
+                start = end
+            }
+            return (lines, keys)
+        }
+        let a = try lines(left), b = try lines(right)
+        return try myersDiff(a.0, b.0, leftKeys: a.1, rightKeys: b.1, maximumEditDistance: 4096)
+    }
+
     /// Diffs interned line keys with linear-space bidirectional Myers (Myers 1986, section 4b).
     /// Throws `textTooLarge` when the shortest edit script is longer than `maximumEditDistance`.
     private static func myersDiff(

@@ -11,6 +11,11 @@ extension AppDelegate {
             guard let self else { return }
             self.setHiddenFiles(!self.showHiddenFiles, sender: sender)
         }
+        dispatcher.register("view.gitReview", handler: { [weak self] _ in self?.toggleGitReview() },
+                            validator: { [weak self] in
+                                guard let self else { return false }
+                                return self.gitReview != nil || (!self.activePane.hasPendingLocationChange && self.activePane.gitSnapshot != nil)
+                            })
         dispatcher.register("view.toggleDirectoryTree") { [weak self] sender in
             guard let self else { return }
             self.toggleTreePanel(sender)

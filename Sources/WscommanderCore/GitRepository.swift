@@ -116,7 +116,7 @@ public struct GitSnapshot: Sendable, Equatable {
 
 // Foundation can shorten /private/var to /var. Use the physical repository root
 // both for the sandbox boundary and for descriptor-relative, no-follow reads.
-private func physicalGitRoot(_ root: URL) throws -> String {
+func physicalGitRoot(_ root: URL) throws -> String {
     var physical = [CChar](repeating: 0, count: Int(PATH_MAX))
     guard realpath(root.path, &physical) != nil else { throw GitError.unavailable }
     return String(cString: physical)
@@ -368,6 +368,15 @@ public actor GitRepository {
             let paths = try git(root, ["ls-tree", "-r", "--name-only", "-z", oid])
             for path in paths.split(separator: 0) { try check(path) }
         }
+    }
+
+    // Review commands never opt into the branch switcher's write permissions.
+    func reviewRead(_ snapshot: GitSnapshot, _ arguments: [String]) throws -> Data {
+        try Task.checkCancellation()
+        var info = stat()
+        guard lstat(snapshot.root.appendingPathComponent(".git").path, &info) == 0,
+              info.st_dev == snapshot.device, info.st_ino == snapshot.identity else { throw GitError.unavailable }
+        return try git(snapshot.root, ["--literal-pathspecs", "--no-replace-objects"] + arguments)
     }
 
     // Use the real Apple tool, not the /usr/bin/git installer shim. Disable optional writes,
