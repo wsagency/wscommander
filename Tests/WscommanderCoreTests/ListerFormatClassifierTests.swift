@@ -139,12 +139,15 @@ final class ListerFormatClassifierTests: XCTestCase {
     func testShortBOMLessUTF16WithZeroLowBytesAndCorruption() throws {
         let url = URL(fileURLWithPath: "/project/.env")
         for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
-            for source in ["A=😀\n", "A=Ā\n"] {
+            for source in ["A=😀\n", "A=Ā\n", "A=😀", "KEY=😀😀\n", "A=🙂", "A=😀🙂😀"] {
                 let bytes = try XCTUnwrap(source.data(using: encoding))
-                XCTAssertEqual(ListerFormatClassifier.classify(url, prefix: bytes).text, source)
+                let result = ListerFormatClassifier.classify(url, prefix: bytes)
+                XCTAssertEqual(result.mode, .text)
+                XCTAssertEqual(result.text, source)
                 let document = try TextDocumentCodec.decode(bytes)
                 XCTAssertEqual(document.text, source)
-                XCTAssertEqual(try TextDocumentCodec.encode(source, format: document.format), bytes)
+                XCTAssertFalse(document.format.includesByteOrderMark)
+                XCTAssertEqual(try TextDocumentCodec.encode(document.text, format: document.format), bytes)
                 for corrupt in [bytes.dropLast(), bytes + Data([0, 0])] {
                     XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: corrupt), .hex)
                     XCTAssertThrowsError(try TextDocumentCodec.decode(corrupt))

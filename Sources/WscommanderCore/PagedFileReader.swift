@@ -128,7 +128,14 @@ public final class PagedFileReader: @unchecked Sendable {
         }
 
         let start = aligned(min(behind, bytes.count))
-        let end = aligned(min(behind + pageSize, bytes.count))
+        let boundary = min(behind + pageSize, bytes.count)
+        var end = aligned(boundary)
+        // A legacy single-byte file can coincidentally have a valid UTF-8 pair
+        // at the boundary. Keep all its bytes when the prefix disproves UTF-8.
+        if offset == 0, encoding == nil, selected == .utf8, end < boundary,
+           String(data: bytes.prefix(end), encoding: .utf8) == nil {
+            end = boundary
+        }
         return (windowStart + UInt64(start), bytes.subdata(in: start..<end))
     }
 
@@ -517,12 +524,34 @@ public final class PagedFileReader: @unchecked Sendable {
         for (index, byte) in sample.enumerated() where byte == 0 {
             if index.isMultiple(of: 2) { even += 1 } else { odd += 1 }
         }
-        // A non-ASCII scalar (including an emoji's low surrogate) can itself
-        // have a zero low byte. Three aligned high zeros and one low zero
-        // are enough for short assignments like "A=Ā\n" or "A=😀\n".
+        // Allow an occasional zero low byte in a non-ASCII character such as Ā.
         let minimum = max(2, sample.count / 4 + 1)
         if even >= minimum && even >= 3 * odd { return .utf16BigEndian }
         if odd >= minimum && odd >= 3 * even { return .utf16LittleEndian }
+        // A surrogate pair contributes no zero high bytes, and may add zeros
+        // on the opposite side. Apply the same test to the remaining units so
+        // short assignments such as "A=😀" don't depend on a trailing newline.
+        guard max(even, odd) >= 2 else { return nil }
+        let bytes = Array(sample)
+        func matches(high: Int) -> Bool {
+            var aligned = 0, opposite = 0, units = 0
+            var i = 0
+            while i < bytes.count {
+                if i + 3 < bytes.count, (0xd8...0xdb).contains(bytes[i + high]),
+                   (0xdc...0xdf).contains(bytes[i + high + 2]) {
+                    i += 4
+                    continue
+                }
+                if bytes[i + high] == 0 { aligned += 1 }
+                if bytes[i + 1 - high] == 0 { opposite += 1 }
+                units += 1
+                i += 2
+            }
+            return aligned >= max(2, units / 2 + 1) && aligned >= 3 * opposite
+        }
+        let big = even >= 2 && matches(high: 0)
+        let little = odd >= 2 && matches(high: 1)
+        if big != little { return big ? .utf16BigEndian : .utf16LittleEndian }
         return nil
     }
 

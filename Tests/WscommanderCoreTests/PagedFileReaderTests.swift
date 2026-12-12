@@ -53,6 +53,20 @@ final class PagedFileReaderTests: XCTestCase {
         }
     }
 
+    func testLegacyPrefixDoesNotLoseAByteAtAnApparentUTF8Boundary() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data([0x80, 0x41, 0x42, 0xc3, 0xa9, 0x43])
+        try bytes.write(to: url)
+        let reader = try PagedFileReader(url: url)
+        let first = try reader.readTextPage(at: 0, pageSize: 4)
+        let decoded = PagedFileReader.decode(first.data)
+        XCTAssertEqual(decoded.encoding, .windowsCP1252)
+        let next = try reader.readTextPage(at: 4, pageSize: 4, encoding: decoded.encoding)
+        XCTAssertEqual(first.data + next.data, bytes)
+        XCTAssertEqual(decoded.text + PagedFileReader.decode(next.data, encoding: decoded.encoding).text, "€ABÃ©C")
+    }
+
     func testTextPageNavigationInsideScalarAndAtMalformedEOF() throws {
         let url = temporaryFile()
         defer { try? FileManager.default.removeItem(at: url) }
