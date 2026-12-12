@@ -1612,6 +1612,8 @@ public struct LocalFileOperations: FileOperations {
 
 
     private func partialOrFailure(_ error: Error, output: URL?) -> FileOperationOutcome {
+        // A cancelled operation must still tell the user where its retained work lives.
+        if case OperationFailure.stagedFileKept = error { return .failed(error.localizedDescription) }
         if Task.isCancelled {
             if let output, pathExists(output) { return .partialOutput(output, String(localized: "Operation cancelled. Partial output was retained at \(output.path).", bundle: .main, comment: "File operation item failure.")) }
             return .cancelled

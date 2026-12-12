@@ -474,6 +474,55 @@ final class OperationUndoJournalTests: XCTestCase {
         }
     }
 
+    func testCancelledCloneReportsUnverifiableWorkshopInsteadOfHidingIt() async throws {
+        for oversized in [false, true] {
+            let source = try folder(UUID().uuidString), dest = try folder(UUID().uuidString)
+            let output = dest.appendingPathComponent("out")
+            let count = oversized ? 4097 : 1
+            for index in 0..<count { try payload.write(to: source.appendingPathComponent("f\(index)")) }
+            let attr = "com.example.undo-test"
+            let report = await Task {
+                await LocalFileOperations.$beforeClonePublication.withValue({ staged, _ in
+                    if !oversized {
+                        XCTAssertEqual(setxattr(staged.appendingPathComponent("f0").path, attr, "outside", 7, 0, 0), 0)
+                    }
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }) { await self.run(.copyItem(source: source, destination: output)) }
+            }.value
+            XCTAssertTrue(report.wasCancelled)
+            XCTAssertFalse(files.fileExists(atPath: output.path))
+            XCTAssertNil(report.items.first?.undoReceipt)
+            let workshop = try XCTUnwrap(try files.contentsOfDirectory(at: dest, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix(StagedEntry.Workshop.namePrefix) })
+            let staged = workshop.appendingPathComponent("payload")
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: staged.path).count, count)
+            if !oversized { XCTAssertEqual(getxattr(staged.appendingPathComponent("f0").path, attr, nil, 0, 0, 0), 7) }
+            guard case .failed(let reason) = report.items.first?.outcome else {
+                XCTFail("Cancellation hid the retained clone (oversized=\(oversized))")
+                continue
+            }
+            XCTAssertTrue(reason.contains(dest.appendingPathComponent(workshop.lastPathComponent).appendingPathComponent("payload").path))
+        }
+    }
+
+    func testPaneCancellationPropagatesRetainedClonePath() async throws {
+        let source = try folder("src"), dest = try folder("dest")
+        try payload.write(to: source.appendingPathComponent("leaf"))
+        let report = await Task {
+            await LocalFileOperations.$beforeClonePublication.withValue({ staged, _ in
+                XCTAssertEqual(setxattr(staged.appendingPathComponent("leaf").path, "com.example.undo-test", "edited", 6, 0, 0), 0)
+                withUnsafeCurrentTask { $0?.cancel() }
+            }) { await self.pane.perform(.copy([.local(source)], to: .local(dest))) }
+        }.value
+        let workshop = try XCTUnwrap(try files.contentsOfDirectory(at: dest, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix(StagedEntry.Workshop.namePrefix) })
+        guard case .failed(let reason) = report.items.first?.outcome else {
+            return XCTFail("Pane cancellation hid the retained clone")
+        }
+        XCTAssertTrue(reason.contains(dest.appendingPathComponent(workshop.lastPathComponent).appendingPathComponent("payload").path))
+        XCTAssertFalse(files.fileExists(atPath: dest.appendingPathComponent("src").path))
+    }
+
     func testFailedPublicationPreservesAnEditedStagedResourceFork() async throws {
         let source = try folder("tree"), dest = try folder("dest")
         try payload.write(to: source.appendingPathComponent("leaf"))

@@ -2011,7 +2011,13 @@ public struct PaneFileOperations: Sendable {
     /// Accepts only fully completed or skipped items; partial output, failure, or
     /// cancellation of any item ends the pane item before a move could remove its source.
     private func check(_ report: FileOperationReport) throws {
-        if report.wasCancelled { throw CancellationError() }
+        if report.wasCancelled {
+            // Cleanup failures carry the recovery path even when cancellation stopped the batch.
+            for item in report.items {
+                if case .failed(let message) = item.outcome { throw PaneOperationFailure.failed(message) }
+            }
+            throw CancellationError()
+        }
         for item in report.items {
             switch item.outcome {
             case .completed, .skipped: continue
