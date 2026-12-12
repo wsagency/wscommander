@@ -739,7 +739,10 @@ public struct PaneFileOperations: Sendable {
                         TransferMeasurement.current?.retainedSource(bytes: target.publishedBytes ?? itemProgress?.coveredBytes ?? reporter.itemBytes)
                     }
                     if let byteProgress { byteProgress.completeItem() }
-                    else { progress(reporter.completed(index: index + 1, path: label(source), publishedBytes: target.publishedBytes)) }
+                    else {
+                        progress(reporter.completed(index: index + 1, path: label(source),
+                                                    publishedBytes: target.skipped ? 0 : target.publishedBytes))
+                    }
                 }
             }
         } catch is CancellationError {
@@ -1140,7 +1143,7 @@ public struct PaneFileOperations: Sendable {
                                   try removeLocalSource(sourceURL, unchangedSince: snapshot, protecting: protectedLocations)
                                   return nil
                               }
-                          }, archiveRewrite: rewrite)
+                          }, publishedBytes: rewrite.additionBytes, archiveRewrite: rewrite)
     }
 
     /// The archive whose entries an operation read, and the parent holding its directory entry.
@@ -1191,6 +1194,7 @@ public struct PaneFileOperations: Sendable {
     private struct ArchiveRewrite: Sendable {
         let skippedSymlinks: [String]
         let committedVersion: ArchiveVersion?
+        let additionBytes: Int64?
     }
 
     /// Rewrites the archive to a staged copy and puts it in place. `version` is the archive file
@@ -1267,7 +1271,8 @@ public struct PaneFileOperations: Sendable {
                 guard status == 0 else { throw CorePOSIXError(code: errno, path: archiveURL.path) }
                 let published = try? ArchiveVersion(of: archiveURL, in: directory, followingLinks: false)
                 let committed = published.flatMap { $0.matchesPublication(of: prepared) ? $0 : nil }
-                return ArchiveRewrite(skippedSymlinks: result.skippedSymlinks, committedVersion: committed)
+                return ArchiveRewrite(skippedSymlinks: result.skippedSymlinks, committedVersion: committed,
+                                      additionBytes: result.additionBytes)
             }
         } catch {
             throw LocalFileOperations.discarding(stagedURL, created: staged, after: error)
@@ -1475,7 +1480,8 @@ public struct PaneFileOperations: Sendable {
                 }
                 let published = path.isEmpty ? folder : report.items.first?.destination ?? target
                 return CopyResult(reference: .local(published), skipped: skipped, fullyTransferred: fullyTransferred,
-                                  removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) })
+                                  removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) },
+                                  publishedBytes: report.deliveredBytes)
             }
         case (.archive(let archiveURL, let path), .remote(let id, let remotePath)):
             let version = try ArchiveVersion(of: archiveURL)

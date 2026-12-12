@@ -274,6 +274,11 @@ enum StagedEntry {
         /// another device; nil when the whole tree is the operation's. `url` is the folder
         /// itself, or an entry in it.
         func unknownEntry(in url: URL) -> String? {
+            var bytes: Int64 = 0
+            return unknownEntry(in: url, bytes: &bytes)
+        }
+
+        private func unknownEntry(in url: URL, bytes: inout Int64) -> String? {
             var info = stat()
             guard url.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &info) } ?? -1 }) == 0 else { return url.path }
             guard isOwnFolder(Identity(info)) else { return url.path }
@@ -282,28 +287,35 @@ enum StagedEntry {
             guard descriptor >= 0 else { return url.path }
             defer { _ = close(descriptor) }
             guard StagedEntry.identity(of: descriptor) == Identity(info) else { return url.path }
-            return unknownEntry(in: descriptor, path: url.path, device: info.st_dev)
+            return unknownEntry(in: descriptor, path: url.path, device: info.st_dev, bytes: &bytes)
         }
 
-        private func unknownEntry(in folder: Int32, path: String, device: dev_t) -> String? {
+        private func unknownEntry(in folder: Int32, path: String, device: dev_t, bytes: inout Int64) -> String? {
             guard let names = StagedEntry.names(in: folder) else { return path }
             for name in names {
                 var info = stat()
                 guard name.withCString({ fstatat(folder, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0, info.st_dev == device,
                       contents.contains(Identity(info)) else { return path + "/" + name }
+                if info.st_mode & S_IFMT == S_IFREG {
+                    bytes = FileOperationProgress.addingBytes(bytes, max(0, info.st_size))
+                }
                 guard info.st_mode & S_IFMT == S_IFDIR else { continue }
                 let child = name.withCString { openat(folder, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
                 guard child >= 0 else { return path + "/" + name }
                 defer { _ = close(child) }
                 guard StagedEntry.identity(of: child) == Identity(info) else { return path + "/" + name }
-                if let unknown = unknownEntry(in: child, path: path + "/" + name, device: device) { return unknown }
+                if let unknown = unknownEntry(in: child, path: path + "/" + name, device: device, bytes: &bytes) { return unknown }
             }
             return nil
         }
 
         /// Throws when something at or below `url` is not the operation's; see `unknownEntry(in:)`.
-        func requireTree(at url: URL) throws {
-            if let path = unknownEntry(in: url) { throw unknownEntry(at: path) }
+        /// Reuse the mandatory validation walk for a directory delivered by one rename or clone.
+        @discardableResult
+        func requireTree(at url: URL) throws -> Int64 {
+            var bytes: Int64 = 0
+            if let path = unknownEntry(in: url, bytes: &bytes) { throw unknownEntry(at: path) }
+            return bytes
         }
 
         private func unknownEntry(at path: String) -> Error {

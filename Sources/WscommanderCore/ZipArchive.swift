@@ -120,6 +120,9 @@ public struct ArchiveCreationResult: Sendable {
     /// The archive file as the writer created it (`StagedEntry`): what a caller that staged
     /// the archive may publish or remove under that name.
     var created: StagedEntry.Identity? = nil
+    /// Logical payload of new entries in a rewrite, excluding existing records and
+    /// skipped conflicts. Only the caller that publishes the rewrite can credit it.
+    var additionBytes: Int64? = nil
 }
 
 /// A parsed ZIP archive with virtual directory browsing and safe extraction.
@@ -1385,6 +1388,7 @@ extension ZipArchiveWriter {
         }
 
         var skippedSymlinks: [String] = []
+        var additionBytes: Int64 = 0
         for addition in plan.additions {
             try Task.checkCancellation()
             let temporaryArchive = workingDirectory
@@ -1405,6 +1409,9 @@ extension ZipArchiveWriter {
             for addedEntry in addedArchive.entries {
                 let path = ArchiveMutationPaths.addedPath(addedEntry.path, source: addition.source, destination: addition.path)
                 guard !ArchiveMutationPaths.isRemoved(path, paths: addition.excludedPaths) else { continue }
+                if !addedEntry.isDirectory && !addedEntry.isSymlink {
+                    additionBytes = FileOperationProgress.addingBytes(additionBytes, Int64(clamping: addedEntry.uncompressedSize))
+                }
                 entries.append(RewriteEntry(archiveURL: temporaryArchive, entry: addedEntry, path: path))
             }
         }
@@ -1485,7 +1492,8 @@ extension ZipArchiveWriter {
                             size: centralEnd - centralOffset, to: output)
         try output.synchronize()
         completed = true
-        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks, created: created)
+        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks, created: created,
+                                     additionBytes: additionBytes)
     }
 
     private static func copyLocalRecord(

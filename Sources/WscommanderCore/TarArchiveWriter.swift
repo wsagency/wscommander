@@ -243,6 +243,7 @@ extension TarArchiveWriter {
             ))
         }
 
+        let preservedCount = entries.count
         var skippedSymlinks: [String] = []
         for addition in plan.additions {
             try Task.checkCancellation()
@@ -290,7 +291,8 @@ extension TarArchiveWriter {
         }
 
         var writtenPaths: [String] = []
-        for rewriteEntry in entries {
+        var additionBytes: Int64 = 0
+        for (index, rewriteEntry) in entries.enumerated() {
             try Task.checkCancellation()
             guard let input = handles[rewriteEntry.archiveURL.standardizedFileURL.path] else {
                 throw TarArchiveError.io("Missing TAR input handle.")
@@ -312,13 +314,17 @@ extension TarArchiveWriter {
                 try copyRange(input, offset: entry.dataOffset, size: entry.size, to: output,
                               path: rewriteEntry.path, progress: progress)
                 try writePadding(size: entry.size, to: output)
+                if index >= preservedCount {
+                    additionBytes = FileOperationProgress.addingBytes(additionBytes, Int64(clamping: entry.size))
+                }
             }
             writtenPaths.append(rewriteEntry.path)
         }
         try output.write(contentsOf: Data(repeating: 0, count: 1024))
         try output.synchronize()
         completed = true
-        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks, created: created)
+        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks, created: created,
+                                     additionBytes: additionBytes)
     }
 
     /// `created` is the temporary archive as it was created: it is read back from that file,

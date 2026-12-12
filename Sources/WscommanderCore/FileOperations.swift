@@ -428,6 +428,9 @@ public struct FileOperationItemResult: Sendable, Equatable {
 public struct FileOperationReport: Sendable, Equatable {
     public let items: [FileOperationItemResult]
     public let wasCancelled: Bool
+    /// Only for staged delivery. A whole archive can deliver several roots, each
+    /// with its own progress stream starting at zero.
+    fileprivate(set) var deliveredBytes: Int64 = 0
 
     public init(items: [FileOperationItemResult], wasCancelled: Bool) {
         self.items = items
@@ -543,18 +546,18 @@ public struct LocalFileOperations: FileOperations {
 
     /// Before a source is renamed or cloned into the destination as it is: it must be
     /// recorded, and so must everything below it when it is a folder.
-    private func requireStagedTree(_ info: stat, at url: @autoclosure () -> URL) throws {
-        guard let stagedSources else { return }
+    private func requireStagedTree(_ info: stat, at url: @autoclosure () -> URL) throws -> Int64? {
+        guard let stagedSources else { return nil }
         try requireStaged(info, at: url().path)
-        if isDirectoryInfo(info) { try stagedSources.requireTree(at: url()) }
+        return isDirectoryInfo(info) ? try stagedSources.requireTree(at: url()) : nil
     }
 
     /// The same for the entry `name` in a folder that is held open, as it is now.
-    private func requireStagedTree(named name: String, in directory: Int32, at url: @autoclosure () -> URL) throws {
-        guard stagedSources != nil else { return }
+    private func requireStagedTree(named name: String, in directory: Int32, at url: @autoclosure () -> URL) throws -> Int64? {
+        guard stagedSources != nil else { return nil }
         var info = stat()
         _ = try statAt(directory, name: name, path: url().path, into: &info)
-        try requireStagedTree(info, at: url())
+        return try requireStagedTree(info, at: url())
     }
 
     /// The failure for an entry in a work folder that is not the operation's and was left there.
@@ -585,6 +588,7 @@ public struct LocalFileOperations: FileOperations {
         progress: @escaping @Sendable (FileOperationProgress) -> Void
     ) async -> FileOperationReport {
         let items = workItems(for: operation)
+        var deliveredBytes: Int64 = 0
         var results: [FileOperationItemResult] = []
         results.reserveCapacity(items.count)
         var wasCancelled = false
@@ -612,6 +616,9 @@ public struct LocalFileOperations: FileOperations {
             progress(FileOperationProgress(completedItems: index, totalItems: items.count, currentPath: sourcePath, bytesCopied: 0))
             let result = await perform(item, reservedNames: reservedNames, resolveConflict: resolveConflict, transfer: transfer)
             transfer?.settle(result)
+            if stagedSources != nil, result.outcome == .completed, let transfer {
+                deliveredBytes = FileOperationProgress.addingBytes(deliveredBytes, transfer.completedByteCount)
+            }
             results.append(result)
             if result.outcome == .cancelled {
                 wasCancelled = true
@@ -624,7 +631,9 @@ public struct LocalFileOperations: FileOperations {
                 progress(FileOperationProgress(completedItems: index + 1, totalItems: items.count, currentPath: item.destination?.path, bytesCopied: 0))
             }
         }
-        return FileOperationReport(items: results, wasCancelled: wasCancelled || Task.isCancelled)
+        var report = FileOperationReport(items: results, wasCancelled: wasCancelled || Task.isCancelled)
+        report.deliveredBytes = deliveredBytes
+        return report
     }
 
     private struct WorkItem: Sendable {
@@ -1007,7 +1016,7 @@ public struct LocalFileOperations: FileOperations {
                             try Task.checkCancellation()
                             usedDirectoryClone = operationSettings.cloneEnabled
                                 ? try cloneDirectoryRoot(source, expected: rootInfo, to: output, created: created,
-                                                         contents: streamingBuffer.contents)
+                                                         contents: streamingBuffer.contents, transfer: transfer)
                                 : false
                         }
                     }
@@ -1083,8 +1092,7 @@ public struct LocalFileOperations: FileOperations {
                     if let sourceInfo {
                         let current = try fileStat(source)
                         guard sameIdentity(current, sourceInfo) else { throw OperationFailure.sourceChanged(source.path) }
-                        try requireStagedTree(sourceInfo, at: source)
-                        payloadSize = EntryVersion(info: current).transferPayloadSize
+                        payloadSize = try requireStagedTree(sourceInfo, at: source) ?? EntryVersion(info: current).transferPayloadSize
                         transfer?.expect(payloadSize)
                     }
                     if replacementDestination != nil {
@@ -1984,7 +1992,7 @@ public struct LocalFileOperations: FileOperations {
     /// scanned source, so a root renamed or replaced during a conflict decision is
     /// never cloned in its place.
     private func cloneDirectoryRoot(_ source: URL, expected: stat, to output: URL, created: CreatedOutput,
-                                    contents: StagedEntry.Manifest) throws -> Bool {
+                                    contents: StagedEntry.Manifest, transfer: CopyProgressThrottle?) throws -> Bool {
         try requireTransferSource(source)
         let sourceDirectory = try openDirectoryNoFollow(source)
         defer { _ = Darwin.close(sourceDirectory) }
@@ -1993,7 +2001,7 @@ public struct LocalFileOperations: FileOperations {
             throw OperationFailure.sourceChanged(source.path)
         }
         // The clone takes the folder with everything in it, in one call.
-        try requireStagedTree(opened, at: source)
+        let payload = try requireStagedTree(opened, at: source)
         let destinationParent = try openDirectory(output.deletingLastPathComponent())
         defer { _ = Darwin.close(destinationParent) }
         try requireTransferDestination(output.deletingLastPathComponent(), in: destinationParent)
@@ -2003,6 +2011,7 @@ public struct LocalFileOperations: FileOperations {
         created.identity = StagedEntry.identity(named: output.lastPathComponent, in: destinationParent)
         // One call made the whole tree: it is read directly after that call.
         StagedEntry.recordTree(named: output.lastPathComponent, in: destinationParent, into: contents)
+        if let payload { transfer?.credit(payload) }
         return true
     }
 
@@ -3086,7 +3095,8 @@ extension LocalFileOperations {
         let output = destination.appendingPathComponent(name)
         if context.isMove && context.sameVolume {
             try context.checkSource(sourceDirectory, source)
-            do { try requireStagedTree(named: child.name, in: sourceDirectory, at: childSource) } catch {
+            let payload: Int64?
+            do { payload = try requireStagedTree(named: child.name, in: sourceDirectory, at: childSource) } catch {
                 context.state.failures.append(error.localizedDescription)
                 return
             }
@@ -3094,7 +3104,7 @@ extension LocalFileOperations {
                 name.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
             }
             if renamed == 0 {
-                context.copy.transfer?.credit(EntryVersion(info: child.info).transferPayloadSize)
+                context.copy.transfer?.credit(payload ?? EntryVersion(info: child.info).transferPayloadSize)
                 context.state.transferred += 1
             } else {
                 context.state.failures.append(CorePOSIXError(code: errno, path: output.path).localizedDescription)
@@ -3158,7 +3168,8 @@ extension LocalFileOperations {
         if context.isMove && context.sameVolume {
             try context.checkSource(sourceDirectory, source)
             do { try confirmReplacement(of: childDestination) } catch OperationFailure.answerWithdrawn { return .answerWithdrawn }
-            do { try requireStagedTree(named: child.name, in: sourceDirectory, at: childSource) } catch {
+            let payload: Int64?
+            do { payload = try requireStagedTree(named: child.name, in: sourceDirectory, at: childSource) } catch {
                 context.state.failures.append(replacementFailureMessage(error))
                 return .settled
             }
@@ -3181,7 +3192,7 @@ extension LocalFileOperations {
                                                       destinationURL: childDestination, expected: existing) {
                     context.state.failures.append(String(localized: "Move replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                 }
-                context.copy.transfer?.credit(EntryVersion(info: moved).transferPayloadSize)
+                context.copy.transfer?.credit(payload ?? EntryVersion(info: moved).transferPayloadSize)
                 context.state.transferred += 1
             } catch {
                 // Only the entry that was moved there gets its name back, and it replaces nothing.
