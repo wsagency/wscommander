@@ -740,7 +740,7 @@ public actor FileOperationQueue {
 private extension FileOperation {
     var itemCount: Int {
         switch self {
-        case .copy(let sources, _), .move(let sources, _), .trash(let sources, _):
+        case .copy(let sources, _), .move(let sources, _), .trash(let sources, _, _):
             return sources.count
         case .rename, .copyItem, .moveItem, .createDirectory:
             return 1

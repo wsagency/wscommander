@@ -216,7 +216,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard let self, let entry = self.activePane.selectedEntries.first else { return nil }
             return self.activePane.localURLs(for: [entry]).first
         }
-        commandLineBar.currentFileNameProvider = { [weak self] in self?.activePane.selectedEntries.first?.name }
+        commandLineBar.currentFileNameProvider = { [weak self] in
+            guard let pane = self?.activePane, let entry = pane.selectedEntries.first else { return nil }
+            if pane.isShowingSearchResults, case .local(let url) = entry.reference { return url.path }
+            return entry.name
+        }
         commandLineBar.onCommand = { [weak self] command in self?.handleNonLocalCommand(command) ?? false }
         commandLineBar.onCancel = { [weak self] in
             guard let self else { return }
@@ -1264,10 +1268,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard let pane else { return }
             self?.reconnectRemote(profileID, in: pane)
         }
-        pane.onDropEntries = { [weak self, weak pane] references, destination, move in
+        pane.onDropEntries = { [weak self, weak pane] references, destination, move, pins in
             guard let self, let pane else { return }
             pane.onActivate?()
-            self.enqueueDrop(references, to: destination, move: move, pane: pane)
+            self.enqueueDrop(references, to: destination, move: move, pane: pane, searchSources: pins)
         }
         pane.onOpenInNewTab = { [weak self, weak pane] location, other in
             guard let self, let pane else { return }
@@ -1721,13 +1725,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return
         }
         if let controller = batchRenameWindowController {
-            if !controller.isRunning { controller.updateSelection(selection) }
+            if !controller.isRunning { controller.updateSelection(selection, searchSources: SearchSourcePins(selected)) }
             controller.showWindow(self)
             WindowCentering.center(controller.window, on: window)
             controller.window?.makeKeyAndOrderFront(self)
             return
         }
-        let controller = BatchRenameWindowController(selection: selection)
+        let controller = BatchRenameWindowController(selection: selection, searchSources: SearchSourcePins(selected))
         controller.onDidApply = { [weak self] report in
             self?.recordSearchRenames(report)
             self?.leftPane.refresh()
@@ -2240,7 +2244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard !selected.isEmpty else { sourcePane.setStatus(String(localized: "Select one or more items to copy.")); return }
         if promptForTransferDestination(.copy, entries: selected) { return }
         let destination = otherPane.navigation.location
-        let operation = PaneOperation.copy(selected.map(\.reference), to: destination)
+        let operation = PaneOperation.copy(selected.map(\.reference), to: destination).pinning(SearchSourcePins(selected))
         if !commandDispatcher.isInvokingForAutomation,
            case .local(let sourceFolder) = sourcePane.navigation.location, case .local(let folder) = destination {
             submitUserCopy(operation, sourceFolder: sourceFolder, destination: .intoDirectory(folder), action: .confirm, from: sourcePane)
@@ -2256,7 +2260,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to move.")); return }
         if promptForTransferDestination(.move, entries: selected) { return }
-        runUserTransfer(.move(selected.map(\.reference), to: otherPane.navigation.location), from: activePane)
+        runUserTransfer(.move(selected.map(\.reference), to: otherPane.navigation.location).pinning(SearchSourcePins(selected)), from: activePane)
+    }
+
+    /// A search tab's underlying folder need not contain any selected item.
+    static func transferDestination(_ input: String, sources: [URL], relativeTo folder: URL,
+                                    fromSearch: Bool) throws -> TransferDestination {
+        var base = folder
+        if fromSearch, let first = sources.first {
+            base = first.deletingLastPathComponent()
+            let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, !text.hasPrefix("/"), text != "~", !text.hasPrefix("~/"),
+               sources.contains(where: { $0.deletingLastPathComponent().path != base.path }) {
+                throw CocoaError(.fileWriteInvalidFileName, userInfo: [
+                    NSLocalizedDescriptionKey: String(localized: "Enter an absolute destination for items from different folders.")
+                ])
+            }
+        }
+        return try TransferDestinationResolver.resolve(input, sources: sources, relativeTo: base,
+                                                       homeDirectory: URL(fileURLWithPath: NSHomeDirectory()))
     }
 
     /// Shows the F5/F6 destination sheet for local-to-local transfers; returns `false` to transfer to the other pane directly.
@@ -2278,18 +2300,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         let text = otherFolder.path.hasSuffix("/") ? otherFolder.path : otherFolder.path + "/"
         let sourcePane = activePane
+        let pins = SearchSourcePins(entries)
         let mayUseDirectCopy = kind == .copy && !sourcePane.isShowingSearchResults && !commandDispatcher.isInvokingForAutomation
         TransferDestinationSheet.present(
             on: window, message: message, confirmTitle: kind == .copy ? String(localized: "Copy") : String(localized: "Move"),
             text: text, selection: NSRange(location: 0, length: (text as NSString).length),
             resolve: { input in
-                try TransferDestinationResolver.resolve(
-                    input, sources: sources, relativeTo: folder, homeDirectory: URL(fileURLWithPath: NSHomeDirectory())
-                )
+                try Self.transferDestination(input, sources: sources, relativeTo: folder, fromSearch: !pins.isEmpty)
             },
             submit: { [weak self, weak sourcePane] destination, action in
                 guard let sourcePane else { return }
-                let operation = TransferDestinationResolver.operation(kind, sources: sources, destination: destination)
+                let operation = TransferDestinationResolver.operation(kind, sources: sources, destination: destination).pinning(pins)
                 if mayUseDirectCopy {
                     self?.submitUserCopy(operation, sourceFolder: folder, destination: destination, action: action, from: sourcePane)
                 } else {
@@ -2360,6 +2381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private struct ClipboardPayload: Codable {
         let references: [PaneEntryReference]
         let cut: Bool
+        var searchSources: SearchSourcePins?
     }
 
     func writeClipboard(from pane: PaneViewController, cutting: Bool) {
@@ -2370,7 +2392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         pasteboard.clearContents()
         let customType = NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")
         do {
-            let data = try JSONEncoder().encode(ClipboardPayload(references: references, cut: cutting))
+            let data = try JSONEncoder().encode(ClipboardPayload(references: references, cut: cutting, searchSources: SearchSourcePins(entries)))
             let urls = entries.compactMap { entry -> NSURL? in
                 guard case .local(let url) = entry.reference else { return nil }
                 return url as NSURL
@@ -2398,9 +2420,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let clipboardData = pasteboard.data(forType: customType)
         var references: [PaneEntryReference] = []
         var cut = false
+        var pins = SearchSourcePins()
         if let clipboardData, let payload = try? JSONDecoder().decode(ClipboardPayload.self, from: clipboardData) {
             references = payload.references
             cut = payload.cut
+            pins = payload.searchSources ?? [:]
         } else if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
             references = urls.map(PaneEntryReference.local)
         }
@@ -2413,12 +2437,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             [self.leftPane, self.rightPane].forEach { $0.clearCutEntries() }
             pasteboard.clearContents()
         } : nil
-        enqueueDrop(references, to: pane.navigation.location, move: forceMove || cut, pane: pane,
+        enqueueDrop(references, to: pane.navigation.location, move: forceMove || cut, pane: pane, searchSources: pins,
                     afterCompletion: completion)
     }
 
     private func enqueueDrop(_ references: [PaneEntryReference], to destination: PaneLocation, move: Bool,
-                             pane: PaneViewController, afterCompletion: ((PaneOperationReport) -> Void)? = nil) {
+                             pane: PaneViewController, searchSources: SearchSourcePins, afterCompletion: ((PaneOperationReport) -> Void)? = nil) {
         if case .archive(let archiveURL, _) = destination,
            (try? ArchiveFormat.detect(at: archiveURL))?.isModifiable != true {
             pane.setStatus(String(localized: "This archive format is read-only; choose a writable archive, local, or remote destination."))
@@ -2428,9 +2452,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             alert.beginSheetModal(for: window, completionHandler: nil)
             return
         }
-        run(move ? .move(references, to: destination) : .copy(references, to: destination)) { report in
-            afterCompletion?(report)
-        }
+        let operation = move ? PaneOperation.move(references, to: destination) : .copy(references, to: destination)
+        run(operation.pinning(searchSources), afterRefresh: afterCompletion)
     }
     private func makeFilePromise(reference: PaneEntryReference, name: String, isDirectory: Bool,
                                  pane: PaneViewController) -> NSPasteboardWriting {
@@ -2554,14 +2577,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 let archiveName = options.format.archiveFilename(for: valid)
                 self.run(PaneOperation.pack(
                     sources, named: archiveName, into: self.otherPane.navigation.location, options: options
-                ))
+                ).pinning(SearchSourcePins(entries)))
             }
         }
     }
 
     func unpackSelection() {
         guard canReceiveFiles(otherPane) else { return }
-        let archives = activePane.selectedEntries.compactMap { entry -> PaneEntryReference? in
+        let entries = activePane.selectedEntries
+        let archives = entries.compactMap { entry -> PaneEntryReference? in
             guard case .local(let url) = entry.reference, ArchiveFormat.isArchiveFilename(url) else { return nil }
             return .archive(archiveURL: url, path: "")
         }
@@ -2571,7 +2595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         promptForUnpackOptions { [weak self] options in
             guard let self else { return }
-            self.run(PaneOperation.extract(archives, to: self.otherPane.navigation.location, options: options))
+            self.run(PaneOperation.extract(archives, to: self.otherPane.navigation.location, options: options).pinning(SearchSourcePins(entries)))
         }
     }
 
@@ -2888,6 +2912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             ? DeleteSelectionGrouping.group(references, using: trashCapabilityProvider)
             : DeleteSelectionGroups(trash: [], immediate: references, immediateVolumeNames: [])
 
+        let pins = SearchSourcePins(selected)
         let deleteImmediately = { [weak self] in
             guard let self else { return }
             if !groups.trash.isEmpty {
@@ -2895,9 +2920,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                     guard case .local(let url) = reference else { return nil }
                     return url
                 }
-                if urls.count == groups.trash.count { self.run(.trash(sources: urls)) }
+                if urls.count == groups.trash.count { self.run(.trash(sources: urls, searchSources: pins)) }
             }
-            if !groups.immediate.isEmpty { self.run(PaneOperation.delete(groups.immediate)) }
+            if !groups.immediate.isEmpty { self.run(PaneOperation.delete(groups.immediate).pinning(pins)) }
         }
 
         if !groups.immediate.isEmpty {

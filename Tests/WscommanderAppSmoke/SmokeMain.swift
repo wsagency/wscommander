@@ -7738,6 +7738,25 @@ private final class AppKitSmoke {
               appDelegate.commandDispatcher.invoke("mark.copyPaths"), NSPasteboard.general.string(forType: .string) == b.path else {
             throw smokeFailure("Sorting or Copy Paths lost the identity of a marked search hit.")
         }
+        appDelegate.focusCommandLine()
+        guard let command = appDelegate.commandLineBar,
+              let editor = (command.focusField as? NSTextField)?.currentEditor() as? NSTextView else {
+            throw smokeFailure("The search hit could not be inserted into the command line.")
+        }
+        editor.string = ""
+        guard command.handleTextInputCommand(NSSelectorFromString("insertNewline:"), modifiers: .control),
+              editor.string == "'\(b.path)'" else {
+            throw smokeFailure("Insert Name resolved a same-named hit against the underlying folder.")
+        }
+        editor.string = ""
+        command.cancelCommandLine()
+        guard try AppDelegate.transferDestination("renamed.txt", sources: [b], relativeTo: leftPath, fromSearch: true)
+                    == .item(rightPath.appendingPathComponent("renamed.txt")),
+              (try? AppDelegate.transferDestination(".", sources: [a, b], relativeTo: leftPath, fromSearch: true)) == nil,
+              try AppDelegate.transferDestination(targetPath.path, sources: [a, b], relativeTo: leftPath, fromSearch: true)
+                    == .intoDirectory(targetPath) else {
+            throw smokeFailure("A relative transfer destination used an ambiguous source folder.")
+        }
         let beforeTab = pane.listingSnapshot.generation
         pane.createTab(at: .local(targetPath))
         guard awaitListing(pane, after: beforeTab, matching: { $0.location == .local(self.targetPath) }) != nil,
@@ -7758,6 +7777,30 @@ private final class AppKitSmoke {
               !FileManager.default.fileExists(atPath: c.path),
               try Data(contentsOf: rightPath.appendingPathComponent(c.lastPathComponent)) == Data("target fixture".utf8) else {
             throw smokeFailure("Moving a search hit did not reconcile the virtual listing.")
+        }
+        pane.onActivate?()
+        guard let marked = pane.displayedEntries.firstIndex(where: { $0.id == .local(b.path) }) else {
+            throw smokeFailure("The duplicate hit disappeared before replacement.")
+        }
+        table.selectRowIndexes(IndexSet(integer: marked), byExtendingSelection: false)
+        pane.toggleCurrentMarkAndAdvance()
+        guard pane.markedEntries.map(\.id) == [.local(b.path)] else { throw smokeFailure("Could not mark the stale hit.") }
+        let beforeReplacement = pane.listingSnapshot.generation
+        let beforeDelete = appDelegate.operationTerminalSnapshot.generation
+        guard let window = pane.view.window else { throw smokeFailure("Missing pane window.") }
+        appDelegate.deletePermanentlySelection()
+        guard awaitSheetLifecycle(window, presented: true, timeout: 5) else { throw smokeFailure("Missing delete prompt.") }
+        try FileManager.default.moveItem(at: b, to: rightPath.appendingPathComponent("previous-hit"))
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: false)
+        let unrelated = b.appendingPathComponent("unrelated.txt")
+        try Data("keep".utf8).write(to: unrelated)
+        guard waitAndClickSheetButton(in: window, title: "Delete"),
+              !awaitOperation(after: beforeDelete, titleContaining: b.lastPathComponent),
+              appDelegate.operationTerminalSnapshot.generation > beforeDelete,
+              appDelegate.operationTerminalSnapshot.state?.hasPrefix("failed") == true,
+              awaitListing(pane, after: beforeReplacement, matching: { $0.entries.map(\.id) == [.local(a.path)] }) != nil,
+              pane.markedEntries.isEmpty, try Data(contentsOf: unrelated) == Data("keep".utf8) else {
+            throw smokeFailure("Delete accepted a replacement or refresh retained its mark.")
         }
         let beforeExit = pane.listingSnapshot.generation
         guard let exit = findView(pane.view, identifier: "pane-left-exit-search", as: NSButton.self) else {
@@ -7914,7 +7957,7 @@ private final class AppKitSmoke {
         }
         fputs("SMOKE_PHASE pane-interactions: drag pasteboard ready.\n", stderr)
         let dragTerminalGeneration = appDelegate.operationTerminalSnapshot.generation
-        rightPane.onDropEntries?(dragReferences, .local(rightDirectory), false)
+        rightPane.onDropEntries?(dragReferences, .local(rightDirectory), false, [:])
         fputs("SMOKE_PHASE pane-interactions: invoking pane drop.\n", stderr)
         guard awaitOperation(after: dragTerminalGeneration, titleContaining: dragSource.lastPathComponent),
               FileManager.default.fileExists(atPath: dragDestination.path),

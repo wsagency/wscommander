@@ -39,7 +39,9 @@ public struct PaneEntry: Sendable, Identifiable, Equatable {
     public let modifiedAt: Date?
     public let attributes: String?
     public let networkVolumeLabel: String?
+    public let localIdentity: LocalListingIdentity?
     fileprivate(set) var remoteSessionGeneration: UUID?
+    public internal(set) var searchIdentity: SearchSourceIdentity?
 
     public var displayName: String {
         guard let networkVolumeLabel else { return name }
@@ -47,7 +49,9 @@ public struct PaneEntry: Sendable, Identifiable, Equatable {
     }
 
     public init(id: PaneEntryID, reference: PaneEntryReference, name: String, kind: PaneEntryKind,
-                size: UInt64?, modifiedAt: Date?, attributes: String? = nil, networkVolumeLabel: String? = nil) {
+                size: UInt64?, modifiedAt: Date?, attributes: String? = nil, networkVolumeLabel: String? = nil,
+                localIdentity: LocalListingIdentity? = nil) {
+        self.localIdentity = localIdentity
         self.id = id; self.reference = reference; self.name = name; self.kind = kind
         self.size = size; self.modifiedAt = modifiedAt; self.attributes = attributes
         self.networkVolumeLabel = networkVolumeLabel

@@ -15,7 +15,7 @@ public struct InteractiveRenameSource: Sendable {
         self.entry = entry
         switch entry.reference {
         case .local(let url):
-            let (version, parent) = try LocalFileOperations().entryAndParent(at: url)
+            let (version, parent) = try LocalFileOperations().entryAndParent(at: url, expecting: entry.searchIdentity)
             localVersion = version
             localParent = parent
         case .archive(let url, _):
@@ -246,7 +246,7 @@ enum AdmittedOperation: Sendable {
                 return Scope([.local(source), .local(target), .local(target.deletingLastPathComponent())])
             case .createDirectory(let directory):
                 return Scope([.local(directory)])
-            case .trash(let sources, _):
+            case .trash(let sources, _, _):
                 return Scope(sources.map(PaneLocation.local))
             }
         case .pane(let operation):

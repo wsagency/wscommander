@@ -8,13 +8,14 @@ struct PaneDragDropCallbacks {
     let capabilities: () -> PaneCapabilities
     let childLocation: (PaneEntry, PaneLocation) -> PaneLocation?
     let navigate: (PaneLocation) -> Void
-    let onDropEntries: ([PaneEntryReference], PaneLocation, Bool) -> Void
+    let onDropEntries: ([PaneEntryReference], PaneLocation, Bool, SearchSourcePins) -> Void
     let onCreateFilePromise: (PaneEntryReference, String, Bool) -> NSPasteboardWriting?
     let setStatus: (String) -> Void
 }
 
 @MainActor
 final class PaneDragDropAdapter {
+    private static let pinType = NSPasteboard.PasteboardType("com.wscommander.search-source-identities")
     private var callbacks: PaneDragDropCallbacks?
     private weak var tableView: CommanderTableView?
     private var springLoadWorkItem: DispatchWorkItem?
@@ -49,6 +50,10 @@ final class PaneDragDropAdapter {
             pasteboard.clearContents()
             pasteboard.writeObjects(writers)
             pasteboard.setData(encoded, forType: customType)
+            let pins = SearchSourcePins(entries)
+            if !pins.isEmpty {
+                guard pasteboard.setData(try JSONEncoder().encode(pins), forType: Self.pinType) else { return false }
+            }
             pasteboard.setString(entries.map(\.name).joined(separator: "\n"), forType: .string)
             return true
         } catch {
@@ -108,7 +113,12 @@ final class PaneDragDropAdapter {
         if entries.indices.contains(row), entries[row].isDirectory {
             destination = callbacks.childLocation(entries[row], destination) ?? destination
         }
-        callbacks.onDropEntries(references, destination, NSEvent.modifierFlags.contains(.shift))
+        var pins = SearchSourcePins()
+        if let data = pasteboard.data(forType: Self.pinType) {
+            guard let decoded = try? JSONDecoder().decode(SearchSourcePins.self, from: data) else { return false }
+            pins = decoded
+        }
+        callbacks.onDropEntries(references, destination, NSEvent.modifierFlags.contains(.shift), pins)
         return true
     }
 

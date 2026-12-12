@@ -1813,7 +1813,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     /// Answers every waiting conflict with Cancel and closes the visible conflict sheet.
     private static func itemCount(for operation: FileOperation) -> Int {
         switch operation {
-        case .copy(let sources, _), .move(let sources, _), .trash(let sources, _): return sources.count
+        case .copy(let sources, _), .move(let sources, _), .trash(let sources, _, _): return sources.count
         case .rename, .copyItem, .moveItem, .createDirectory: return 1
         }
     }
@@ -1845,7 +1845,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             return "\(String(localized: "Move")) \(source.lastPathComponent) → \(destination.lastPathComponent)"
         case .createDirectory(let location):
             return "\(String(localized: "Create folder")) \(location.lastPathComponent)"
-        case .trash(let sources, _):
+        case .trash(let sources, _, _):
             return "\(String(localized: "Move to Trash")): \(sources.first?.lastPathComponent ?? "")"
         }
     }

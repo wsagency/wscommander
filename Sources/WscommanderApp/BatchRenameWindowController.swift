@@ -50,7 +50,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     private let applyButton = NSButton(title: String(localized: "Apply", comment: "Apply the planned batch rename operations."), target: nil, action: nil)
     private let cancelButton = NSButton(title: String(localized: "Cancel", comment: "Cancel batch rename."), target: nil, action: nil)
     private let helpButton = NSButton()
-    private let executor = BatchRenameExecutor()
+    private var executor: BatchRenameExecutor
     private let undoStore: RenameUndoStore
     private let progressRelay = BatchRenameProgressRelay()
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Batch Rename")
@@ -67,7 +67,8 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     var onDidApply: ((BatchRenameReport) -> Void)?
     var onOpenHelp: ((HelpSectionLink) -> Void)?
 
-    init(selection: [URL], undoDirectoryURL: URL? = nil, presetFileURL: URL? = nil, lastSettingsFileURL: URL? = nil) {
+    init(selection: [URL], searchSources: SearchSourcePins = [:], undoDirectoryURL: URL? = nil, presetFileURL: URL? = nil, lastSettingsFileURL: URL? = nil) {
+        self.executor = BatchRenameExecutor(searchSources: searchSources)
         self.selection = selection
         self.showsParentFolders = Self.hasMultipleParents(selection)
         let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -163,10 +164,11 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
             status.stringValue = String(localized: "Could not delete rename preset: \(error.localizedDescription)", comment: "Error status when a batch rename preset cannot be deleted.")
         }
     }
-    func updateSelection(_ selection: [URL]) {
+    func updateSelection(_ selection: [URL], searchSources: SearchSourcePins = [:]) {
         guard !isRunning else { return }
         validationTask?.cancel()
         editedNames = nil
+        self.executor = BatchRenameExecutor(searchSources: searchSources)
         self.selection = selection
         updatePreview()
     }

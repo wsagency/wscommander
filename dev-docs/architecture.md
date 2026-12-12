@@ -120,6 +120,12 @@ The AppDelegate connects the search result’s go-to-file action to `PaneViewCon
 
 **Feed to Pane** gives the active local tab a temporary `SearchPaneResults` snapshot. The snapshot keeps the query, roots and local URLs. Archive members carry an explicit flag so their display paths never become local operation sources. The Full table shows each parent path and uses the original local entry IDs. Refresh rechecks those paths without watching directories or rerunning the search. Successful navigation discards the snapshot. The workspace stores the tab’s real folder and view mode.
 
+Each committed hit carries a `LocalListingIdentity` for the item and its parent (device, inode and birth time). The listing reads both through the same open parent, using `fstatat` without following the last component. Refresh drops missing and replaced hits, including their marks. A successful in-app rename moves the existing identity to the new path.
+
+When adding a command that acts on search rows, preserve `SearchSourcePins(entries)` through the prompt, clipboard or drag payload and queue. A `PaneEntryReference.local` alone addresses a path and has no identity guarantee. The executor checks the selection before starting. Transfers reuse the selected transfer checks across waits. Permanent deletion and batch rename operate relative to checked parent descriptors. Trash checks the source immediately before calling the system's path-based Trash API. Other applications receiving a file URL have their own semantics.
+
+The command line keeps the underlying working directory and inserts the absolute path for a search hit. Relative F5/F6 input resolves against the selected items’ common parent. A mixed-folder selection requires an absolute destination or a home-relative path.
+
 A results tab can supply sources for transfers. It cannot receive them. Before a mixed-folder operation starts, `LocalSelectionConflict` rejects selections containing both a folder and its descendants and checks for colliding copy, move or pack outputs.
 
 ## Batch rename staging and rollback

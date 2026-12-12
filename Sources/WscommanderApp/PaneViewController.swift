@@ -187,7 +187,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
     var onColumnLayoutEdit: ((SettingsMutation) -> Bool)?
-    var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
+    var onDropEntries: (([PaneEntryReference], PaneLocation, Bool, SearchSourcePins) -> Void)?
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
     var onViewModeChanged: (() -> Void)?
     var onCursorChanged: (() -> Void)?
@@ -318,7 +318,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             capabilities: { [weak self] in self?.isShowingSearchResults == true ? [] : self?.currentCapabilities ?? [] },
             childLocation: { [weak self] entry, location in self?.router.childLocation(for: entry, in: location) },
             navigate: { [weak self] location in self?.navigate(.openLocation(location)) },
-            onDropEntries: { [weak self] entries, location, move in self?.onDropEntries?(entries, location, move) },
+            onDropEntries: { [weak self] entries, location, move, pins in self?.onDropEntries?(entries, location, move, pins) },
             onCreateFilePromise: { [weak self] reference, name, isDirectory in
                 self?.onCreateFilePromise?(reference, name, isDirectory)
             },
@@ -2628,6 +2628,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 currentCapabilities = listing.capabilities
                 sourceEntries = listing.entries
                 if feed != nil {
+                    searchResultsByTab[tabID]?.recordListing(listing)
                     searchPaths = Dictionary(uniqueKeysWithValues: listing.entries.compactMap { entry in
                         guard case .local(let url) = entry.reference else { return nil }
                         return (entry.id, url.deletingLastPathComponent().path)

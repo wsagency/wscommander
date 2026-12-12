@@ -42,6 +42,21 @@ public struct PaneOperation: Sendable {
     public let id: UUID
     public let kind: PaneOperationKind
     public let sources: [PaneEntryReference]
+    public private(set) var searchSources: SearchSourcePins = [:]
+
+    public func pinning(_ pins: SearchSourcePins) -> Self {
+        var copy = self
+        copy.searchSources = [:]
+        if !pins.isEmpty {
+            for source in sources {
+                switch source {
+                case .local(let url), .archive(let url, _): copy.searchSources[url.path] = pins[url.path]
+                case .remote: break
+                }
+            }
+        }
+        return copy
+    }
     public let destination: PaneLocation?
     public let name: String?
     public let compressionMethod: ArchiveCompressionMethod
@@ -77,19 +92,19 @@ public struct PaneOperation: Sendable {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
-             protectedLocations: protectedLocations, directCopy: directCopy)
+             protectedLocations: protectedLocations, directCopy: directCopy).pinning(searchSources)
     }
     public func withConflictPolicy(_ conflictPolicy: PaneConflictPolicy) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
-             protectedLocations: protectedLocations, directCopy: directCopy)
+             protectedLocations: protectedLocations, directCopy: directCopy).pinning(searchSources)
     }
     public func protecting(_ protectedLocations: ProtectedLocations) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
-             protectedLocations: protectedLocations, directCopy: directCopy)
+             protectedLocations: protectedLocations, directCopy: directCopy).pinning(searchSources)
     }
     /// Copies sources into `destination`; a `name` gives the single source a new name there.
     public static func copy(_ sources: [PaneEntryReference], to destination: PaneLocation, named name: String? = nil) -> Self {
@@ -275,7 +290,7 @@ public struct PaneFileOperations: Sendable {
         if let conflict = LocalSelectionConflict.check(operation) {
             return unsupported(operation, conflictDescription(conflict))
         }
-        if let directCopy = operation.directCopy {
+        if let directCopy = operation.directCopy, operation.searchSources.isEmpty {
             return await directCopy.perform(operation, beforeItem: beforeTransferItem, progress: progress)
         }
         return await Self.$pinnedRemoteGenerations.withValue(remoteGenerations) {
@@ -298,6 +313,7 @@ public struct PaneFileOperations: Sendable {
         do {
             try Task.checkCancellation()
             try authority?.requireFileChanges()
+            try operation.searchSources.validateSources()
             switch operation.kind {
             case .createDirectory:
                 guard let destination = operation.destination, let name = operation.name else {
@@ -507,7 +523,10 @@ public struct PaneFileOperations: Sendable {
                     case .local(let url):
                         // An automation API delete works on folders it holds open and asks where
                         // each of them is before it takes an entry out of it.
-                        if let protected = operation.protectedLocations {
+                        if let listed = operation.searchSources[url.path] {
+                            let protection = HeldFolderProtection(operation.protectedLocations ?? ProtectedLocations())
+                            try localEngine.removeItem(url, protecting: protection, expecting: listed)
+                        } else if let protected = operation.protectedLocations {
                             try localEngine.removeItem(url, protecting: protected)
                         } else {
                             try FileManager.default.removeItem(at: url)
@@ -561,7 +580,7 @@ public struct PaneFileOperations: Sendable {
                         )
                         let commit = try await createArchive(
                             from: [sourceURL], sourceReference: sourceReference, at: archiveURL,
-                            options: options, resolveConflict: resolveConflict
+                            options: options, listed: operation.searchSources, resolveConflict: resolveConflict
                         ) { path, bytes, _ in
                             progress(reporter.transferred(bytes, index: index, path: path))
                         }
@@ -570,7 +589,7 @@ public struct PaneFileOperations: Sendable {
                         )
                         var outcome: PaneOperationOutcome = commit.created && !skipped ? .completed : .skipped
                         if commit.created && options.moveSources && !skipped,
-                           let failure = removePackedSource(sourceURL, commit: commit, protecting: operation.protectedLocations,
+                           let failure = removePackedSource(sourceURL, commit: commit, listed: operation.searchSources[sourceURL.path], protecting: operation.protectedLocations,
                                                             ownUnlinks: .init()) {
                             outcome = .failed(failure)
                         }
@@ -585,7 +604,7 @@ public struct PaneFileOperations: Sendable {
                     )
                     let commit = try await createArchive(
                         from: sources, sourceReference: operation.sources.first, at: archiveURL,
-                        options: options, resolveConflict: resolveConflict
+                        options: options, listed: operation.searchSources, resolveConflict: resolveConflict
                     ) { path, bytes, _ in
                         progress(reporter.transferred(bytes, index: 0, path: path))
                     }
@@ -600,7 +619,7 @@ public struct PaneFileOperations: Sendable {
                         where !Self.shouldPreservePackSource(
                             sourceURL, options: options, skippedSymlinks: commit.skippedSymlinks
                         ) {
-                            if let failure = removePackedSource(sourceURL, commit: commit, protecting: operation.protectedLocations,
+                            if let failure = removePackedSource(sourceURL, commit: commit, listed: operation.searchSources[sourceURL.path], protecting: operation.protectedLocations,
                                                                 ownUnlinks: ownUnlinks) {
                                 results.append(.init(source: sourceReference, destination: nil, outcome: .failed(failure)))
                             }
@@ -630,8 +649,9 @@ public struct PaneFileOperations: Sendable {
                         path.isEmpty ? nil : (path as NSString).lastPathComponent
                     }
                 })
-                let checks = beforeTransferItem != nil
-                    ? TransferPathChecks(sources: operation.sources, destination: destination, local: localEngine) : nil
+                let checks = beforeTransferItem != nil || !operation.searchSources.isEmpty
+                    ? TransferPathChecks(sources: operation.sources, destination: destination, local: localEngine,
+                                         listed: operation.searchSources) : nil
                 var archiveVersions = checks?.archives ?? [:]
                 let remoteSources = checks != nil
                     ? try await remoteSourceListings(in: Self.remoteParents(of: operation.sources[...]), whenAvailable: true) : [:]
@@ -761,6 +781,7 @@ public struct PaneFileOperations: Sendable {
         sourceReference: PaneEntryReference?,
         at archiveURL: URL,
         options: ArchivePackOptions,
+        listed: SearchSourcePins,
         resolveConflict: @escaping ConflictResolver,
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void
     ) async throws -> ArchiveCommitResult {
@@ -784,6 +805,7 @@ public struct PaneFileOperations: Sendable {
             var ownsStaged = true
             /// The staged archive as it was created; only that file is published or removed.
             var staged: StagedEntry.Identity?
+            for source in sources { try listed[source.path]?.require(source) }
             // Sources that are removed afterwards are recorded now, before the writer reads them.
             var snapshots: [URL: LocalFileOperations.SourceSnapshot] = [:]
             if options.moveSources {
@@ -814,6 +836,7 @@ public struct PaneFileOperations: Sendable {
                 // The archive replaces only the file the decision was about, in the state it had
                 // then; a name that was free must still be free. Otherwise the question is asked
                 // (again) on the next loop, about what has the name now.
+                for source in sources { try listed[source.path]?.require(source) }
                 guard try mayReplace(existing, at: archiveURL) else { throw ArchiveError.conflict(archiveURL.path) }
                 ownsStaged = false
                 switch try localEngine.install(stagingURL, created: staged, at: archiveURL, replacing: existing) {
@@ -934,11 +957,12 @@ public struct PaneFileOperations: Sendable {
     }
 
     /// Removes a packed source; returns why something of it was kept, or nil.
-    private func removePackedSource(_ url: URL, commit: ArchiveCommitResult,
+    private func removePackedSource(_ url: URL, commit: ArchiveCommitResult, listed: SearchSourceIdentity?,
                                     protecting protectedLocations: ProtectedLocations?,
                                     ownUnlinks: LocalFileOperations.OwnUnlinks) -> String? {
         guard let snapshot = commit.sourceSnapshots[url] else { return nil }
         do {
+            try listed?.require(url)
             try removeLocalSource(url, unchangedSince: snapshot, protecting: protectedLocations, ownUnlinks: ownUnlinks)
             return nil
         } catch {
@@ -1626,7 +1650,7 @@ public struct PaneFileOperations: Sendable {
         var archives: [URL: ArchiveVersion] = [:]
         let localDestination: LocalFileOperations.EntryVersion?
 
-        init(sources: [PaneEntryReference], destination: PaneLocation, local: LocalFileOperations) {
+        init(sources: [PaneEntryReference], destination: PaneLocation, local: LocalFileOperations, listed: SearchSourcePins) {
             if case .local(let folder) = destination {
                 localDestination = try? local.directoryVersion(at: folder)
             } else {
@@ -1635,7 +1659,7 @@ public struct PaneFileOperations: Sendable {
             if case .archive(let url, _) = destination { archives[url] = try? ArchiveVersion(of: url) }
             for source in sources {
                 switch source {
-                case .local(let url): self.local[url] = try? local.entryAndParent(at: url)
+                case .local(let url): self.local[url] = try? local.entryAndParent(at: url, expecting: listed[url.path])
                 case .archive(let url, _):
                     if archives[url] == nil { archives[url] = try? ArchiveVersion(of: url) }
                 case .remote: break

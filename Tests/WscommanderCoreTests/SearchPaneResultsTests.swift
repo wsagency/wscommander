@@ -53,12 +53,101 @@ final class SearchPaneResultsTests: XCTestCase {
     func testRenamingOneHitKeepsItsNamesakeAndOtherTabsIndependent() async throws {
         let original = SearchPaneResults(query: "*", roots: [root], urls: [a, b])
         var feed = original
+        let before = try await feed.listing()
+        feed.recordListing(before)
         let renamed = a.deletingLastPathComponent().appendingPathComponent("renamed.txt")
         try FileManager.default.moveItem(at: a, to: renamed)
         feed.recordRenames([a.standardizedFileURL.path: renamed])
         let updated = try await feed.listing()
         XCTAssertEqual(updated.entries.map(\.id), [.local(renamed.path), .local(b.path)])
         XCTAssertEqual(original.urls, [a, b])
+    }
+
+    func testStaleFileReplacedWithPopulatedDirectoryRejectsWholeDeleteAndRefreshDropsHit() async throws {
+        var feed = SearchPaneResults(query: "*", roots: [root], urls: [a, b])
+        let first = try await feed.listing()
+        feed.recordListing(first)
+        let operation = PaneOperation.delete(first.entries.map(\.reference))
+            .pinning(SearchSourcePins(first.entries)).withSettings(.init())
+        try FileManager.default.moveItem(at: b, to: root.appendingPathComponent("old"))
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: false)
+        let child = b.appendingPathComponent("unrelated")
+        try Data("keep".utf8).write(to: child)
+
+        let report = await executor.perform(operation)
+        XCTAssertFalse(report.succeeded)
+        XCTAssertEqual(try Data(contentsOf: a), Data("a".utf8))
+        XCTAssertEqual(try Data(contentsOf: child), Data("keep".utf8))
+        let refreshed = try await feed.listing()
+        XCTAssertEqual(refreshed.entries.map(\.id), [.local(a.path)])
+    }
+
+    func testParentRedirectCannotDeleteEvenAnotherHardLinkOfTheListedItem() async throws {
+        try FileManager.default.removeItem(at: b)
+        try FileManager.default.linkItem(at: a, to: b)
+        let feed = SearchPaneResults(query: "*", roots: [root], urls: [b])
+        let first = try await feed.listing()
+        let operation = PaneOperation.delete([.local(b)]).pinning(SearchSourcePins(first.entries))
+        let folder = b.deletingLastPathComponent()
+        try FileManager.default.moveItem(at: folder, to: root.appendingPathComponent("original"))
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: a.deletingLastPathComponent())
+        let report = await executor.perform(operation)
+        XCTAssertFalse(report.succeeded)
+        XCTAssertEqual(try Data(contentsOf: a), Data("a".utf8))
+    }
+
+    func testReplacementCannotBeCopiedMovedPackedOrRenamedFromStaleSelection() async throws {
+        let listing = try await SearchPaneResults(query: "*", roots: [root], urls: [b]).listing()
+        let row = try XCTUnwrap(listing.entries.first)
+        let pins = try JSONDecoder().decode(SearchSourcePins.self, from: JSONEncoder().encode(SearchSourcePins([row])))
+        try FileManager.default.moveItem(at: b, to: root.appendingPathComponent("original"))
+        try Data("replacement".utf8).write(to: b)
+        for op in [PaneOperation.copy([row.reference], to: .local(target)), .move([row.reference], to: .local(target)),
+                   .pack([row.reference], named: "test.zip", into: .local(target))] {
+            let report = await executor.perform(op.pinning(pins).withConflictPolicy(.overwrite).withSettings(.init()))
+            XCTAssertFalse(report.succeeded)
+        }
+        do {
+            _ = try await InteractiveRenameSource(capturing: row)
+            XCTFail("Captured an unrelated replacement for interactive rename")
+        } catch { }
+        let plan = BatchRenamePlan(pairs: [.init(source: b, newName: "new.txt")])
+        let batch = BatchRenameExecutor(searchSources: pins).execute(plan)
+        XCTAssertEqual(batch.validationIssues.first?.kind, .missingSource)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), [])
+        XCTAssertEqual(try Data(contentsOf: b), Data("replacement".utf8))
+    }
+
+    func testConflictWaitDoesNotRecaptureReplacement() async throws {
+        let listing = try await SearchPaneResults(query: "*", roots: [root], urls: [a]).listing()
+        let output = target.appendingPathComponent("same.txt")
+        try Data("destination".utf8).write(to: output)
+        let input = a
+        let operation = PaneOperation.move([.local(input)], to: .local(target)).pinning(SearchSourcePins(listing.entries))
+        let report = await executor.perform(operation, resolveConflict: { _ in
+            do { try Data("replacement".utf8).write(to: input, options: .atomic) }
+            catch { return .cancelRemaining }
+            return .replace
+        })
+        XCTAssertFalse(report.succeeded)
+        XCTAssertEqual(try Data(contentsOf: input), Data("replacement".utf8))
+        XCTAssertEqual(try Data(contentsOf: output), Data("destination".utf8))
+    }
+
+    func testPinnedBatchRenameChecksAgainBetweenValidationAndStaging() async throws {
+        let listing = try await SearchPaneResults(query: "*", roots: [root], urls: [a, b]).listing()
+        let batch = BatchRenameExecutor(searchSources: SearchSourcePins(listing.entries))
+        let plan = BatchRenamePlan(pairs: [a, b].map { .init(source: $0, newName: "renamed") })
+        let second = b
+        let result = batch.execute(plan) { progress in
+            if progress.phase == .staging, progress.currentURL == second {
+                try? Data("replacement".utf8).write(to: second, options: .atomic)
+            }
+        }
+        XCTAssertFalse(result.items.contains { $0.outcome == .completed })
+        XCTAssertEqual(try Data(contentsOf: a), Data("a".utf8))
+        XCTAssertEqual(try Data(contentsOf: b), Data("replacement".utf8))
+        XCTAssertEqual(batch.execute(plan).validationIssues.first?.kind, .missingSource)
     }
 
     func testCollisionRejectsWholeCopyMoveAndPackEvenWithOverwrite() async throws {

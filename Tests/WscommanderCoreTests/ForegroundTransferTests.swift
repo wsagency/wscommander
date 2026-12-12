@@ -542,7 +542,7 @@ private struct HeldTrash: FileOperations {
     let steps: TransferSteps
     func perform(_ operation: FileOperation, resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
                  progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> FileOperationReport {
-        guard case .trash(let sources, _) = operation, let source = sources.first else {
+        guard case .trash(let sources, _, _) = operation, let source = sources.first else {
             return FileOperationReport(items: [], wasCancelled: true)
         }
         await steps.hold(source.lastPathComponent)

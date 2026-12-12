@@ -594,8 +594,25 @@ public struct BatchRenameReport: Sendable, Equatable {
 public struct BatchRenameExecutor: Sendable {
     private let fileSystem: any BatchRenameFileSystem
 
-    public init(fileSystem: any BatchRenameFileSystem = LocalBatchRenameFileSystem()) {
+    private let searchSources: SearchSourcePins
+
+    public init(fileSystem: any BatchRenameFileSystem = LocalBatchRenameFileSystem(), searchSources: SearchSourcePins = [:]) {
         self.fileSystem = fileSystem
+        self.searchSources = searchSources
+    }
+
+    /// Keep the checked parent open for every rename, including compensation.
+    private func rename(_ source: URL, to destination: URL, original: URL) throws {
+        guard let listed = searchSources[original.path] else {
+            return try fileSystem.renameExclusively(source, to: destination)
+        }
+        let parent = Darwin.open(source.deletingLastPathComponent().path, O_EXEC | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw BatchRenameSourceChanged(url: original) }
+        defer { _ = Darwin.close(parent) }
+        try listed.require(source, in: parent)
+        guard Darwin.renameatx_np(parent, source.lastPathComponent, parent, destination.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else {
+            throw BatchRenameFileSystemError(code: errno, path: destination.path)
+        }
     }
 
     public func validate(_ plan: BatchRenamePlan) -> [BatchRenameIssue] {
@@ -645,7 +662,10 @@ public struct BatchRenameExecutor: Sendable {
 
             for index in indices {
                 let pair = plan.pairs[index]
-                do { _ = try fileSystem.identity(of: pair.source) }
+                do {
+                    try searchSources[pair.source.path]?.require(pair.source)
+                    _ = try fileSystem.identity(of: pair.source)
+                }
                 catch {
                     issues.append(BatchRenameIssue(kind: .missingSource, pairIndices: [index], message: String(localized: "The selected source is unavailable: \(error.localizedDescription)", bundle: .main, comment: "Batch rename error.")))
                 }
@@ -708,7 +728,7 @@ public struct BatchRenameExecutor: Sendable {
                 let identity = try fileSystem.identity(of: pair.source)
                 let temporary = pair.source.deletingLastPathComponent().appendingPathComponent(".wscommander-batch-rename-\(UUID().uuidString)-\(index)")
                 try Task.checkCancellation()
-                try fileSystem.renameExclusively(pair.source, to: temporary)
+                try rename(pair.source, to: temporary, original: pair.source)
                 stagingURLs[index] = temporary
                 stagedIndices.append(index)
                 guard try fileSystem.identity(of: temporary) == identity else {
@@ -724,7 +744,7 @@ public struct BatchRenameExecutor: Sendable {
                 try Task.checkCancellation()
                 guard let temporary = stagingURLs[index] else { throw BatchRenameInternalError.missingStagingURL }
                 try Task.checkCancellation()
-                try fileSystem.renameExclusively(temporary, to: plan.pairs[index].destination)
+                try rename(temporary, to: plan.pairs[index].destination, original: plan.pairs[index].source)
                 stagingURLs[index] = nil
                 committedIndices.append(index)
                 activeIndex = nil
@@ -742,7 +762,7 @@ public struct BatchRenameExecutor: Sendable {
         for index in committedIndices.reversed() {
             let temporary = stagingURLs[index] ?? stagingURL(for: plan.pairs[index], index: index)
             do {
-                try fileSystem.renameExclusively(plan.pairs[index].destination, to: temporary)
+                try rename(plan.pairs[index].destination, to: temporary, original: plan.pairs[index].source)
                 stagingURLs[index] = temporary
             } catch {
                 partialLocations[index] = plan.pairs[index].destination
@@ -751,7 +771,7 @@ public struct BatchRenameExecutor: Sendable {
         for index in stagedIndices.reversed() {
             guard partialLocations[index] == nil, let temporary = stagingURLs[index] else { continue }
             do {
-                try fileSystem.renameExclusively(temporary, to: plan.pairs[index].source)
+                try rename(temporary, to: plan.pairs[index].source, original: plan.pairs[index].source)
                 stagingURLs[index] = nil
             } catch {
                 partialLocations[index] = temporary

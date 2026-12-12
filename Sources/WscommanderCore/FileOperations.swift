@@ -215,7 +215,7 @@ public enum FileOperation: Sendable {
     case createDirectory(at: URL)
     /// `protecting` is set for automation API requests: each source is checked against those
     /// locations again immediately before it is moved to the Trash.
-    case trash(sources: [URL], protecting: ProtectedLocations? = nil)
+    case trash(sources: [URL], protecting: ProtectedLocations? = nil, searchSources: SearchSourcePins = [:])
 }
 
 /// A conflict decision. The `…All` cases also apply to every later conflict in
@@ -585,6 +585,14 @@ public struct LocalFileOperations: FileOperations {
         progress: @escaping @Sendable (FileOperationProgress) -> Void
     ) async -> FileOperationReport {
         let items = workItems(for: operation)
+        if case .trash(_, _, let pins) = operation {
+            do { try pins.validateSources() }
+            catch {
+                return FileOperationReport(items: items.map {
+                    .init(source: $0.source, destination: nil, outcome: .failed(error.localizedDescription))
+                }, wasCancelled: false)
+            }
+        }
         var results: [FileOperationItemResult] = []
         results.reserveCapacity(items.count)
         var wasCancelled = false
@@ -632,6 +640,7 @@ public struct LocalFileOperations: FileOperations {
         let source: URL?
         let destination: URL?
         var protectedLocations: ProtectedLocations?
+        var searchIdentity: SearchSourceIdentity?
     }
 
     private enum Kind: Sendable {
@@ -851,8 +860,9 @@ public struct LocalFileOperations: FileOperations {
             return [WorkItem(kind: .move, source: source, destination: destination)]
         case .createDirectory(let directory):
             return [WorkItem(kind: .createDirectory, source: nil, destination: directory)]
-        case .trash(let sources, let protecting):
-            return sources.map { WorkItem(kind: .trash, source: $0, destination: nil, protectedLocations: protecting) }
+        case .trash(let sources, let protecting, let pins):
+            return sources.map { WorkItem(kind: .trash, source: $0, destination: nil, protectedLocations: protecting,
+                                          searchIdentity: pins[$0.path]) }
         }
     }
 
@@ -1197,6 +1207,7 @@ public struct LocalFileOperations: FileOperations {
                 guard let source = item.source else { throw OperationFailure.invalidRequest }
                 try OperationAuthority.current?.requireRemoval()
                 try item.protectedLocations?.validate(source)
+                try item.searchIdentity?.require(source)
                 var resultingURL: NSURL?
                 try FileManager.default.trashItem(at: source, resultingItemURL: &resultingURL)
                 return FileOperationItemResult(source: source, destination: resultingURL as URL?, outcome: .completed)
@@ -1369,13 +1380,22 @@ public struct LocalFileOperations: FileOperations {
     }
     @TaskLocal static var transferPaths: TransferPaths?
 
+    static func listedSourceChanged(_ url: URL) -> Error { OperationFailure.sourceChanged(url.path) }
+
     /// Reads the entry through the same parent descriptor whose identity is recorded.
-    func entryAndParent(at source: URL, in directory: Int32? = nil) throws -> EntryAndParent {
+    func entryAndParent(at source: URL, in directory: Int32? = nil,
+                        expecting listed: SearchSourceIdentity? = nil) throws -> EntryAndParent {
         let parentURL = source.deletingLastPathComponent()
         let parent = try directory ?? openDirectory(parentURL, flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
         defer { if directory == nil { _ = Darwin.close(parent) } }
         guard let identity = StagedEntry.identity(of: parent) else { throw CorePOSIXError(code: errno, path: parentURL.path) }
-        return (EntryVersion(info: try fileStat(source, in: parent)), identity)
+        let info = try fileStat(source, in: parent)
+        if let listed {
+            var folder = stat()
+            guard fstat(parent, &folder) == 0, LocalListingIdentity(folder) == listed.parent,
+                  LocalListingIdentity(info) == listed.item else { throw OperationFailure.sourceChanged(source.path) }
+        }
+        return (EntryVersion(info: info), identity)
     }
 
     /// Reads the directory the path leads to, following symbolic links as the transfer will.
@@ -1724,12 +1744,16 @@ public struct LocalFileOperations: FileOperations {
         try removeItem(url, protecting: HeldFolderProtection(protectedLocations))
     }
 
-    func removeItem(_ url: URL, protecting protection: HeldFolderProtection) throws {
+    func removeItem(_ url: URL, protecting protection: HeldFolderProtection,
+                    expecting listed: SearchSourceIdentity? = nil) throws {
         try OperationAuthority.current?.requireRemoval()
         try protection.locations.validate(url)
         let parent = try openDirectory(url.deletingLastPathComponent())
         defer { _ = Darwin.close(parent) }
-        try removeEntry(named: url.lastPathComponent, in: parent, url: url, protecting: protection, checkParent: {})
+        try listed?.require(url, in: parent)
+        try removeEntry(named: url.lastPathComponent, in: parent, url: url, protecting: protection, expecting: listed?.item) {
+            try listed?.require(url, in: parent)
+        }
     }
 
     /// What the removal of a work folder asks about each folder it holds open, before it
@@ -1745,10 +1769,11 @@ public struct LocalFileOperations: FileOperations {
     /// `url` is only made for a folder and for an error: one is needed per entry otherwise.
     private func removeEntry(named name: String, in parent: Int32, url: @autoclosure () -> URL,
                              protecting protectedLocations: HeldFolderProtection,
-                             checkParent: () throws -> Void) throws {
+                             expecting listed: LocalListingIdentity? = nil, checkParent: () throws -> Void) throws {
         try Task.checkCancellation()
         var info = stat()
         _ = try statAt(parent, name: name, path: url().path, into: &info)
+        if let listed, LocalListingIdentity(info) != listed { throw OperationFailure.sourceChanged(url().path) }
         guard isDirectoryInfo(info) else {
             try checkParent()
             guard name.withCString({ Darwin.unlinkat(parent, $0, 0) }) == 0 else { throw CorePOSIXError(code: errno, path: url().path) }

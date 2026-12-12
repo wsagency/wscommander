@@ -6,6 +6,7 @@ public struct SearchPaneResults: Sendable {
     public let query: String
     public let roots: [URL]
     public private(set) var urls: [URL]
+    private var listed = SearchSourcePins()
 
     public init(query: String, roots: [URL], urls: [URL]) {
         self.query = query
@@ -23,10 +24,8 @@ public struct SearchPaneResults: Sendable {
                 let url = url.standardizedFileURL
                 let id = PaneEntryID.local(url.path)
                 guard url.path != "/", seen.insert(id).inserted else { continue }
-                var info = stat()
-                guard url.withUnsafeFileSystemRepresentation({ path in
-                    path.map { lstat($0, &info) } == 0
-                }) else { continue }
+                guard let (identity, info) = SearchSourceIdentity.read(url),
+                      listed.isEmpty || listed[url.path] == identity else { continue }
                 let kind: PaneEntryKind
                 switch info.st_mode & S_IFMT {
                 case S_IFDIR: kind = .directory
@@ -38,16 +37,76 @@ public struct SearchPaneResults: Sendable {
                 // Foundation can infer a trailing slash from a symlink's target.
                 // Keep the link itself as the operation source.
                 let source = URL(fileURLWithPath: url.path, isDirectory: kind == .directory)
-                entries.append(PaneEntry(id: id, reference: .local(source), name: url.lastPathComponent,
-                    kind: kind, size: UInt64(clamping: info.st_size), modifiedAt: Date(timeIntervalSince1970: date)))
+                var entry = PaneEntry(id: id, reference: .local(source), name: url.lastPathComponent,
+                    kind: kind, size: UInt64(clamping: info.st_size), modifiedAt: Date(timeIntervalSince1970: date),
+                    localIdentity: identity.item)
+                entry.searchIdentity = identity
+                entries.append(entry)
             }
             return PaneListing(entries: entries, capabilities: [.rename, .delete, .write])
         }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
+    /// Only a committed generation can change membership. A replacement at the
+    /// same path is a different hit and must not inherit marks or cursor actions.
+    public mutating func recordListing(_ listing: PaneListing) {
+        listed = SearchSourcePins(listing.entries)
+        urls = listing.entries.compactMap { entry in
+            guard case .local(let url) = entry.reference else { return nil }
+            return url
+        }
+    }
+
     public mutating func recordRenames(_ replacements: [String: URL]) {
-        urls = urls.map { replacements[$0.standardizedFileURL.path] ?? $0 }
+        let old = listed
+        listed = [:]
+        urls = urls.map { url in
+            let renamed = replacements[url.path] ?? url
+            listed[renamed.path] = old[url.path]
+            return renamed
+        }
+    }
+}
+
+/// Both facts are read via one parent descriptor. Checking the parent also
+/// rejects a redirected path to another hard link of the same inode.
+public struct SearchSourceIdentity: Codable, Equatable, Sendable {
+    let item: LocalListingIdentity
+    let parent: LocalListingIdentity
+
+    static func read(_ url: URL, in directory: Int32? = nil) -> (Self, stat)? {
+        let fd = directory ?? Darwin.open(url.deletingLastPathComponent().path, O_EXEC | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { if directory == nil { _ = Darwin.close(fd) } }
+        var folder = stat(), info = stat()
+        guard fstat(fd, &folder) == 0, fstatat(fd, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
+        return (Self(item: LocalListingIdentity(info), parent: LocalListingIdentity(folder)), info)
+    }
+
+    func require(_ url: URL, in directory: Int32? = nil) throws {
+        guard Self.read(url, in: directory)?.0 == self else {
+            throw LocalFileOperations.listedSourceChanged(url)
+        }
+    }
+}
+
+public typealias SearchSourcePins = [String: SearchSourceIdentity]
+
+extension Dictionary where Key == String, Value == SearchSourceIdentity {
+    public init(_ entries: [PaneEntry]) {
+        self.init()
+        for entry in entries {
+            if case .local(let url) = entry.reference, let identity = entry.searchIdentity {
+                self[url.path] = identity
+            }
+        }
+    }
+
+    func validateSources() throws {
+        for (path, identity) in self {
+            try identity.require(URL(fileURLWithPath: path, isDirectory: false))
+        }
     }
 }
 

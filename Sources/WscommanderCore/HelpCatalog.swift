@@ -378,7 +378,9 @@ public enum HelpCatalog {
                     bullets: [
                         "Mark rows and press F5 to copy or F6 to move them to the other pane. If two items would have the same name, transfer them separately.",
                         "Press Shift+Cmd+M to rename items in their own folders. Select folders separately from their contents.",
-                        "Refresh to check the original paths again. Run a new search to find new matches.",
+                        "For a relative copy or move destination, WS Commander uses the selected items’ folder. For items from different folders, enter an absolute path or a path starting with ~/.",
+                        "Inserting a result into the command line uses its full path.",
+                        "Refresh to remove missing or replaced items from the list. Run a new search to find new matches.",
                         "Click Exit Search or go up to return to the tab’s folder. The results last only for this session."
                     ],
                     callouts: [

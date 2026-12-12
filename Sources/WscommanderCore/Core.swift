@@ -94,6 +94,25 @@ public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
     }
 }
 
+/// Captured with the listing, before any asynchronous inspector work can be scheduled.
+public struct LocalListingIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+
+    init(device: dev_t, inode: ino_t, birth: timespec) {
+        self.device = device
+        self.inode = inode
+        birthSeconds = birth.tv_sec
+        birthNanoseconds = birth.tv_nsec
+    }
+
+    init(_ info: stat) {
+        self.init(device: info.st_dev, inode: info.st_ino, birth: info.st_birthtimespec)
+    }
+}
+
 public struct FileEntry: Equatable, Sendable, Identifiable {
     public let url: URL
     public let name: String
@@ -1338,3 +1357,6 @@ public enum LocationPickerFilter {
         return result
     }
 }
+
+// Search selections travel on the app's local pasteboard.
+extension LocalListingIdentity: Codable {}
