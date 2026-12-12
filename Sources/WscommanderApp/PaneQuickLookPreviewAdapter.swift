@@ -18,11 +18,14 @@ final class PaneQuickLookPreviewAdapter: NSObject, @preconcurrency QLPreviewPane
         panel.delegate = self
         panel.reloadData()
         panel.makeKeyAndOrderFront(nil)
+        if !panel.isVisible { panel.order(.above, relativeTo: 0) }
     }
 
     func dismiss() {
         guard let panel = QLPreviewPanel.shared() else { return }
+        // Quick Look can ignore orderOut while its panel is visible but not key.
         panel.orderOut(nil)
+        if panel.isVisible { panel.order(.out, relativeTo: 0) }
     }
 
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel) -> Bool { true }

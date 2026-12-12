@@ -1183,7 +1183,13 @@ private final class AppKitSmoke {
         if !didCompleteSupersededFailureRegression { return "stale-listing-regression" }
         if !didCompletePaneSourcesSmoke { return "pane-sources-\(paneSourcesPhase)" }
         if didVerifyQueuedCopies { return "conflict-cancellation" }
-        return "navigation-and-file-operations"
+        if !didClosePaneTab { return "navigation-and-tabs" }
+        if !didCloseQuickLook { return "quick-look" }
+        if !didCompleteIndexedSearch { return "indexed-search" }
+        if !didRevealSearchResult { return "selected-root-search" }
+        if !didOpenInspector { return "batch-rename-preview" }
+        if !didStartF5Copy { return "inspector-and-digest" }
+        return "file-operations"
     }
     init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL,
          targetPath: URL, archiveURL: URL, tarGzipArchiveURL: URL, cpioArchiveURL: URL,
@@ -4836,14 +4842,17 @@ private final class AppKitSmoke {
             func keyFocusIsInPane() -> Bool { mainWindow.firstResponder === targetView }
             for mode in [PaneViewMode.full, .brief] {
                 pane.setViewMode(mode)
-                targetView = mode == .brief
-                    ? (findView(content, identifier: "pane-left-collection-view", as: NSCollectionView.self) ?? table)
-                    : table
+                targetView = pane.focusView
+                let collection = targetView as? NSCollectionView
+                guard mode == .brief ? collection != nil : targetView === table else {
+                    fail("Quick-filter test did not activate the expected view in \(mode) mode.", timer: timer); return
+                }
+                var presentedRows: Int { collection?.numberOfItems(inSection: 0) ?? table.numberOfRows }
                 let beforeNavigation = pane.listingSnapshot.generation
                 pane.goToLocation(.local(fixture))
                 guard awaitListing(pane, after: beforeNavigation, timeout: 10, matching: { $0.location == .local(fixture) }) != nil,
-                      table.numberOfRows == 10 else {
-                    fail("Quick-filter fixture listing did not settle in \(mode) mode (rows=\(table.numberOfRows)).", timer: timer); return
+                      presentedRows == 10 else {
+                    fail("Quick-filter fixture listing did not settle in \(mode) mode (rows=\(presentedRows)).", timer: timer); return
                 }
                 let fixtureRefreshGeneration = pane.listingSnapshot.generation
                 pane.refresh()
@@ -4853,15 +4862,15 @@ private final class AppKitSmoke {
                 }
                 mainWindow.makeFirstResponder(targetView)
                 for character in "folder" { send(0, String(character)) }
-                guard filter.stringValue == "folder", table.numberOfRows == 2 else {
+                guard filter.stringValue == "folder", presentedRows == 2 else {
                     fail("Typing a folder filter did not isolate the subfolder row in \(mode) mode.", timer: timer); return
                 }
                 let nestedGeneration = pane.listingSnapshot.generation
                 pane.goToLocation(.local(nestedFolder))
                 guard awaitListing(pane, after: nestedGeneration, timeout: 10,
                                    matching: { $0.location == .local(nestedFolder) }) != nil,
-                      filter.stringValue.isEmpty, table.numberOfRows == 2,
-                      rowIndex(named: "inside-marker.txt", in: table) != nil else {
+                      filter.stringValue.isEmpty, presentedRows == 2,
+                      pane.displayedEntries.map(\.name) == ["inside-marker.txt"] else {
                     fail("Navigating into a subfolder did not clear the filter and show its rows in \(mode) mode.", timer: timer); return
                 }
                 mainWindow.makeFirstResponder(targetView)
@@ -4873,7 +4882,7 @@ private final class AppKitSmoke {
                 pane.goUp()
                 guard awaitListing(pane, after: fixtureGeneration, timeout: 10,
                                    matching: { $0.location == .local(fixture) }) != nil,
-                      filter.stringValue.isEmpty, table.numberOfRows == 10 else {
+                      filter.stringValue.isEmpty, presentedRows == 10 else {
                     fail("Navigating to the parent did not leave the filter empty in \(mode) mode.", timer: timer); return
                 }
                 mainWindow.makeFirstResponder(targetView)
@@ -4885,7 +4894,7 @@ private final class AppKitSmoke {
                 pane.refresh()
                 guard awaitListing(pane, after: refreshGeneration, timeout: 10,
                                    matching: { $0.location == .local(fixture) }) != nil,
-                      filter.stringValue == "fi", table.numberOfRows == 3 else {
+                      filter.stringValue == "fi", presentedRows == 3 else {
                     fail("Refresh cleared a typed filter in \(mode) mode.", timer: timer); return
                 }
                 filter.stringValue = ""
@@ -4896,7 +4905,7 @@ private final class AppKitSmoke {
                     fail("Cleared-filter fixture refresh did not settle in \(mode) mode.", timer: timer); return
                 }
                 mainWindow.makeFirstResponder(targetView)
-                let rows = table.numberOfRows
+                let rows = presentedRows
                 let arrowEvents: [(String, UInt16, String, Int)] = [
                     ("Up", 126, "\u{F700}", 4), ("Down", 125, "\u{F701}", 4),
                     ("Home", 115, "\u{F729}", 4), ("End", 119, "\u{F72B}", 4),
@@ -4907,26 +4916,26 @@ private final class AppKitSmoke {
                     let cursor = pane.cursorEntry?.name
                     mainWindow.makeFirstResponder(targetView)
                     send(code, chars, flags: [.function, .numericPad])
-                    guard filter.stringValue.isEmpty, table.numberOfRows == rows,
+                    guard filter.stringValue.isEmpty, presentedRows == rows,
                           pane.cursorEntry?.name != cursor else {
                         fail("Quick-filter regression: \(name) failed to move the cursor without changing rows/filter in \(mode) mode.", timer: timer); return
                     }
                 }
                 mainWindow.makeFirstResponder(targetView)
                 send(0, "f"); send(8, "i")
-                guard filter.stringValue == "fi", table.numberOfRows == 3 else {
-                    fail("Typing fi did not filter the owned fixture rows in \(mode) mode (filter=\(filter.stringValue.debugDescription), rows=\(table.numberOfRows)).", timer: timer); return
+                guard filter.stringValue == "fi", presentedRows == 3 else {
+                    fail("Typing fi did not filter the owned fixture rows in \(mode) mode (filter=\(filter.stringValue.debugDescription), rows=\(presentedRows)).", timer: timer); return
                 }
                 let firstFilteredCursor = pane.cursorEntry?.name
                 send(125, "\u{F701}", flags: [.function, .numericPad])
-                guard filter.stringValue == "fi", table.numberOfRows == 3,
+                guard filter.stringValue == "fi", presentedRows == 3,
                       pane.cursorEntry?.name != firstFilteredCursor else {
                     fail("Down did not move within the fi-filtered rows in \(mode) mode.", timer: timer); return
                 }
                 send(51, "\u{7F}")
                 guard filter.stringValue == "f" else { fail("Backspace did not shorten fi to f in \(mode) mode.", timer: timer); return }
                 send(51, "\u{7F}")
-                guard filter.stringValue.isEmpty, table.numberOfRows == rows else { fail("Backspace did not restore the full listing in \(mode) mode.", timer: timer); return }
+                guard filter.stringValue.isEmpty, presentedRows == rows else { fail("Backspace did not restore the full listing in \(mode) mode.", timer: timer); return }
                 let parentGeneration = pane.listingSnapshot.generation
                 send(51, "\u{7F}")
                 guard awaitListing(pane, after: parentGeneration, timeout: 10,
@@ -5766,33 +5775,41 @@ private final class AppKitSmoke {
         }
         paneTabRowsWaitStartedAt = nil
         if !didCloseQuickLook {
-            window.makeFirstResponder(rightTable)
-            guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
-            rightTable.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
             guard let panel = QLPreviewPanel.shared() else {
                 fail("Quick Look did not provide its system preview panel.", timer: timer)
                 return
             }
             if !didOpenQuickLook {
+                window.makeFirstResponder(rightTable)
+                guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
+                rightTable.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
                 rightTable.keyDown(with: spaceEvent(for: window))
                 didOpenQuickLook = true
-            } else if panel.isVisible {
-                rightTable.keyDown(with: spaceEvent(for: window))
-                didCloseQuickLook = true
-            } else {
-                fail("Space did not open the system Quick Look panel.", timer: timer)
                 return
             }
-            if didCloseQuickLook && (panel.isVisible || window.firstResponder !== rightTable) { return }
-            if !didCloseQuickLook { return }
-        }
-        if !didStartF5Copy {
-            guard let closedPanel = QLPreviewPanel.shared(),
-                  didCloseQuickLook, !closedPanel.isVisible,
-                  window.firstResponder === rightTable else { return }
+            // The panel reports visibility while the opening animation is still running.
+            // Wait for the selected preview before delivering the second Space to the pane.
+            guard panel.isVisible,
+                  panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "target-marker.txt" else {
+                if let started = activeSmokePhaseStartedAt, Date().timeIntervalSince(started) > 5 {
+                    fail("Space did not present the selected file in Quick Look.", timer: timer)
+                }
+                return
+            }
+            rightTable.keyDown(with: spaceEvent(for: window))
+            didCloseQuickLook = true
+            return
         }
         if !didCompleteIndexedSearch {
             if indexedSearchWindow == nil {
+                // Check focus at the transition. A later search window can legitimately take it.
+                guard let closedPanel = QLPreviewPanel.shared(), !closedPanel.isVisible,
+                      window.firstResponder === rightTable else {
+                    if let started = activeSmokePhaseStartedAt, Date().timeIntervalSince(started) > 5 {
+                        fail("Quick Look did not restore the right pane (visible=\(QLPreviewPanel.shared()?.isVisible == true), focused=\(window.firstResponder === rightTable)).", timer: timer)
+                    }
+                    return
+                }
                 let controller = SearchWindowController(root: URL(fileURLWithPath: "/System/Volumes/Preboot", isDirectory: true),
                                                         commandDispatcher: appDelegate.commandDispatcher)
                 indexedSearchWindow = controller
@@ -5802,7 +5819,12 @@ private final class AppKitSmoke {
                   let searchWindow = controller.window,
                   let content = searchWindow.contentView,
                   let query = findView(content, identifier: "search-query-field", as: NSSearchField.self),
-                  let mode = findView(content, identifier: "search-mode-choice", as: NSSegmentedControl.self) else { return }
+                  let mode = findView(content, identifier: "search-mode-choice", as: NSSegmentedControl.self) else {
+                if let started = activeSmokePhaseStartedAt, Date().timeIntervalSince(started) > 5 {
+                    fail("Indexed Search did not expose its query field and mode selector.", timer: timer)
+                }
+                return
+            }
             if !didSubmitIndexedSearch {
                 mode.selectedSegment = 1
                 searchWindow.makeFirstResponder(query)
