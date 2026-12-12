@@ -301,6 +301,93 @@ final class SyncProfileTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(preview().rows.first).replacesOrRemoves)
     }
 
+    func testHardLinkedTargetsAreNeverMovedIntoRecoveryHistory() async throws {
+        profile.mode = .mirrorRight
+        try store.save(profile)
+        try write("new", "replace", in: left)
+        for path in ["replace", "remove"] {
+            try write("old", path, in: right)
+            let alias = root.appendingPathComponent("alias-" + path)
+            try FileManager.default.linkItem(at: right.appendingPathComponent(path), to: alias)
+            do { try await applyPreview([path]); XCTFail("versioned a live hard link") }
+            catch is SyncFailure {}
+            XCTAssertEqual(try read(path, in: right), "old")
+            XCTAssertTrue(try store.checkpoint(profile).versions.isEmpty)
+        }
+    }
+
+    func testFileGlobDoesNotOptMatchingDirectoryIntoRecursiveRemoval() async throws {
+        profile.mode = .mirrorRight
+        profile.include = "*.txt"
+        try write("keep", "folder.txt/unrelated.bin", in: right)
+        try write("selected", "folder.txt/nested/file.txt", in: right)
+        try write("also keep", "folder.txt/nested/other.bin", in: right)
+        let plan = try preview()
+        XCTAssertEqual(plan.rows.map(\.path), ["folder.txt", "folder.txt/nested", "folder.txt/nested/file.txt"])
+        XCTAssertEqual(plan.rows.map(\.action), [.skip, .skip, .removeRight])
+        try await applyPreview()
+        XCTAssertEqual(try read("folder.txt/unrelated.bin", in: right), "keep")
+        XCTAssertEqual(try read("folder.txt/nested/other.bin", in: right), "also keep")
+        profile.include = "folder.txt/"
+        XCTAssertEqual(try preview().rows.filter { $0.action == .removeRight }.count, 4)
+    }
+
+    func testPartialRunRetainsVersionWithoutCommittingTwoWayChanges() async throws {
+        profile.maximumVersions = 1
+        try twoWay()
+        try write("first", "a", in: left)
+        try write("keep", "z/item", in: left)
+        try await applyPreview()
+        let previous = try store.checkpoint(profile)
+        try write("second", "a", in: left)
+        try FileManager.default.removeItem(at: left.appendingPathComponent("z"))
+        // Removing the nonempty folder without its child fails after the earlier replacement.
+        let interrupted = try preview()
+        do { try await engine.apply(interrupted, selecting: ["a", "z"]); XCTFail("removed an unselected child") }
+        catch is CorePOSIXError {}
+        XCTAssertEqual(try read("a", in: right), "second")
+        let recovered = try store.checkpoint(profile)
+        XCTAssertEqual(recovered.common, previous.common)
+        XCTAssertEqual(recovered.versions.count, 1)
+        XCTAssertNotEqual(recovered.revision, previous.revision)
+        profile.mode = .mirrorRight
+        try store.save(profile)
+        try write("third", "a", in: left)
+        try await applyPreview(["a"])
+        let next = try preview()
+        XCTAssertEqual(next.state.versions.count, 2)
+        let expired = try XCTUnwrap(next.expired.first)
+        XCTAssertEqual(try read(".wscommander-versions/" + expired.folder + "/a", in: right), "first")
+    }
+
+    func testResolvingDeleteEditRestoresNecessaryParentsInBothDirections() async throws {
+        try twoWay()
+        for folder in ["leftGone", "rightGone"] {
+            try write("initial", folder + "/nested/a", in: left)
+            try write("unchanged", folder + "/b", in: left)
+        }
+        try await applyPreview()
+        for (missing, survivor, folder) in [(left, right, "leftGone"), (right, left, "rightGone")] {
+            try FileManager.default.removeItem(at: missing.appendingPathComponent(folder))
+            try write("edited", folder + "/nested/a", in: survivor)
+        }
+        var plan = try preview()
+        for (folder, direction) in [("leftGone", SyncRule.copyLeft), ("rightGone", .copyRight)] {
+            let path = folder + "/nested/a"
+            plan.resolve(path, with: direction)
+            XCTAssertEqual(plan.rows.first { $0.path == folder }?.action, direction)
+            XCTAssertEqual(plan.rows.first { $0.path == folder + "/nested" }?.action, direction)
+            plan.resolve(path, with: .skip)
+            XCTAssertEqual(plan.rows.first { $0.path == folder }?.action, .skip)
+            plan.resolve(path, with: direction)
+        }
+        try await engine.apply(plan, selecting: ["leftGone/nested/a", "rightGone/nested/a"])
+        XCTAssertEqual(try read("leftGone/nested/a", in: left), "edited")
+        XCTAssertEqual(try read("rightGone/nested/a", in: right), "edited")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: left.appendingPathComponent("leftGone/b").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: right.appendingPathComponent("rightGone/b").path))
+    }
+
     func testMalformedCheckpointAndUnsafeRootsFailClosed() throws {
         try twoWay()
         try Data("bad".utf8).write(to: store.checkpointURL(profile))

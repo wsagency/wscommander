@@ -370,7 +370,10 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         order.last?.nextKeyView = first
     }
 
-    private var selection: Set<String> { checked.intersection(visible.map(\.path)) }
+    private var selection: Set<String> {
+        let choices = checked.intersection(visible.map(\.path))
+        return Set(visible.filter { $0.selected(by: choices) }.map(\.path))
+    }
 
     @objc private func summary() {
         let count = plan?.expiredVersions ?? 0
@@ -412,6 +415,8 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         case SyncFailure.unsafeRoots: status.stringValue = String(localized: "Choose separate, unchanged folders outside protected locations.")
         case SyncFailure.missingProfile: status.stringValue = String(localized: "Save this profile before previewing.")
         case SyncFailure.missingParent(let path): status.stringValue = String(localized: "Select the parent folder too. \(path)")
+        case SyncFailure.hardLinkedTarget(let path):
+            status.stringValue = String(localized: "Cannot preserve an independent version of a hard-linked file. \(path)")
         case SyncFailure.busy: status.stringValue = String(localized: "Another sync is running.")
         case SyncFailure.changed(let path), SyncFailure.unsupported(let path):
             status.stringValue = String(localized: "Changed or unsupported item. Preview again. \(path)")
@@ -430,8 +435,8 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
             let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle(_:)))
             check.identifier = NSUserInterfaceItemIdentifier("sync-row-check")
             check.setAccessibilityLabel(String(localized: "Synchronize \(item.path)"))
-            check.state = checked.contains(item.path) ? .on : .off
-            check.isEnabled = item.action != .skip
+            check.state = item.selected(by: checked) ? .on : .off
+            check.isEnabled = item.action != .skip && !item.isRestorationParent
             check.tag = row
             return check
         case "category": return NSTextField(labelWithString: item.category.title)
@@ -468,7 +473,7 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
     @objc private func toggle(_ sender: NSButton) {
         let path = visible[sender.tag].path
         if sender.state == .on { checked.insert(path) } else { checked.remove(path) }
-        summary()
+        if visible[sender.tag].category == .conflict { reload() } else { summary() }
     }
 }
 

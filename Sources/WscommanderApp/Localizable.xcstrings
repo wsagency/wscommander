@@ -1,6 +1,7 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Cannot preserve an independent version of a hard-linked file. %@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nije moguće sačuvati neovisnu verziju datoteke s čvrstom vezom. %@" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "Für eine Datei mit mehreren Hardlinks kann keine unabhängige Version gesichert werden. %@" } } } },
     "Select the parent folder too. %@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odaberite i nadređenu mapu. %@" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "Auch den übergeordneten Ordner auswählen. %@" } } } },
     "Another sync is running." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Druga je sinkronizacija u tijeku." } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "Eine andere Synchronisierung läuft." } } } },
     "Apply the selected replacements and removals?" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Primijeniti odabrane zamjene i uklanjanja?" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "Ausgewählte Ersetzungen und Entfernungen anwenden?" } } } },

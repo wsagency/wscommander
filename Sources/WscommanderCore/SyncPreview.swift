@@ -7,6 +7,17 @@ public struct SyncRow: Sendable {
     public internal(set) var action: SyncRule
     public let renamedFrom: String?
     let pair: SyncPair
+    fileprivate var requiredBy: Set<String> = []
+
+    /// Derived parent creations follow the selected conflict resolutions. Normal directory
+    /// actions remain independently selectable.
+    public var isRestorationParent: Bool { !requiredBy.isEmpty }
+    public func selected(by paths: Set<String>) -> Bool {
+        isRestorationParent ? !requiredBy.isDisjoint(with: paths) : paths.contains(path)
+    }
+
+    var writesLeft: Bool { action == .copyLeft || action == .removeLeft }
+
     public var resolutions: [SyncRule] {
         guard category == .conflict && !pair.isDirectory else { return [] }
         if pair.left == nil { return [.skip, .copyLeft, .removeRight] }
@@ -33,6 +44,22 @@ public struct SyncPreview: Sendable {
         guard profile.mode == .twoWay, let index = rows.firstIndex(where: { $0.path == path }),
               rows[index].resolutions.contains(rule) else { return }
         rows[index].action = rule
+        // A delete/edit conflict protects its whole parent chain from automatic removal.
+        // Restore only the missing directories this file needs, never a sibling subtree.
+        var parent = (path as NSString).deletingLastPathComponent
+        var ancestorIndex = index
+        while !parent.isEmpty, let i = rows[..<ancestorIndex].lastIndex(where: { $0.path == parent }) {
+            let pair = rows[i].pair
+            guard pair.isDirectory, pair.left == nil || pair.right == nil else { break }
+            let direction: SyncRule = pair.left == nil ? .copyLeft : .copyRight
+            if rows[i].isRestorationParent || rows[i].action == .skip {
+                if rule == direction { rows[i].requiredBy.insert(path) }
+                else { rows[i].requiredBy.remove(path) }
+                rows[i].action = rows[i].isRestorationParent ? direction : .skip
+            }
+            ancestorIndex = i
+            parent = (parent as NSString).deletingLastPathComponent
+        }
     }
 
     public var expiredVersions: Int { expired.count }
@@ -60,9 +87,12 @@ private struct SyncPatterns {
             return Pattern(directoryOnly: folder, fullPath: token.contains("/"), matcher: .init(patterns: token))
         }
     }
-    func matches(_ path: String, directory: Bool) -> Bool {
+    func matches(_ path: String, directory: Bool, explicitFolder: Bool = false) -> Bool {
         let name = (path as NSString).lastPathComponent
-        return patterns.contains { (!$0.directoryOnly || directory) && $0.matcher.matches($0.fullPath ? path : name) }
+        return patterns.contains {
+            (!explicitFolder || $0.directoryOnly) && (!$0.directoryOnly || directory)
+                && $0.matcher.matches($0.fullPath ? path : name)
+        }
     }
 }
 
@@ -141,9 +171,12 @@ extension DirectorySync {
                 included.insert(path)
                 continue
             }
-            let subtree = includedSubtrees.contains(parent) || (pair.isDirectory && include.matches(path, directory: true))
+            // Only a trailing slash opts an entire folder into the selection. File patterns
+            // can still bring in the ancestors of an individual matching descendant.
+            let subtree = includedSubtrees.contains(parent)
+                || (pair.isDirectory && include.matches(path, directory: true, explicitFolder: true))
             if subtree && pair.isDirectory { includedSubtrees.insert(path) }
-            guard include.patterns.isEmpty || subtree || include.matches(path, directory: pair.isDirectory) else {
+            guard include.patterns.isEmpty || subtree || (!pair.isDirectory && include.matches(path, directory: false)) else {
                 protectAncestors(path)
                 continue
             }

@@ -49,6 +49,7 @@ public struct SyncProfile: Codable, Equatable, Sendable {
 
 public enum SyncFailure: Error, Equatable {
     case invalidProfile, unsafeRoots, changed(String), unsupported(String), missingProfile, missingParent(String), busy
+    case hardLinkedTarget(String)
 }
 
 /// Profile documents and their independent, atomically replaced checkpoints live outside both trees.
@@ -146,7 +147,7 @@ struct SyncStamp: Codable, Equatable, Sendable {
         var time: Double { Double(seconds) + Double(nanos) / 1e9 }
     }
 
-    static func read(_ url: URL, hash: Bool = false) throws -> Self? {
+    static func read(_ url: URL, hash: Bool = false, requireSingleLink: Bool = false) throws -> Self? {
         var info = stat()
         guard lstat(url.path, &info) == 0 else {
             if errno == ENOENT { return nil }
@@ -155,6 +156,10 @@ struct SyncStamp: Codable, Equatable, Sendable {
         let kind = info.st_mode & S_IFMT
         guard kind == S_IFREG || kind == S_IFDIR else { throw SyncFailure.unsupported(url.path) }
         let directory = kind == S_IFDIR
+        // Renaming a hard link into history would leave its bytes mutable via the other name.
+        if requireSingleLink && !directory && info.st_nlink != 1 {
+            throw SyncFailure.hardLinkedTarget(url.path)
+        }
         var stamp = Self(identity: SyncIdentity(device: info.st_dev, inode: info.st_ino, directory: directory),
                          size: directory ? 0 : info.st_size,
                          modified: .init(seconds: directory ? 0 : info.st_mtimespec.tv_sec,

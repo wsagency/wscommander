@@ -15,9 +15,19 @@ extension DirectorySync {
         let profile = plan.profile
         guard try plan.store.checkpoint(profile).revision == plan.state.revision,
               !plan.store.overlapsRoots(profile) else { throw SyncFailure.changed(profile.name) }
-        let selected = plan.rows.filter { paths.contains($0.path) && $0.action != .skip }
+        let selected = plan.rows.filter { $0.selected(by: paths) && $0.action != .skip }
+        let selectedPaths = Set(selected.map(\.path))
+        let saved = try plan.store.profiles().contains { $0.id == profile.id }
         var state = plan.state
         state.roots = plan.roots
+        // Recovery records must survive an interrupted run. Keep the new two-way baseline
+        // separate until every selected action has succeeded.
+        var nextCommon = state.common
+        func persist() throws {
+            guard saved else { return }
+            state.revision = UUID()
+            try JSONEncoder().encode(state).write(to: plan.store.checkpointURL(profile), options: .atomic)
+        }
         var expected = plan.entries
         var completed = 0
         let roots = [profile.left, profile.right]
@@ -31,7 +41,8 @@ extension DirectorySync {
                     path += (path.isEmpty ? "" : "/") + component
                     var stamp = side == 0 ? expected[path]?.left : expected[path]?.right
                     stamp?.digest = nil
-                    guard try SyncStamp.read(root.appendingPathComponent(path)) == stamp else {
+                    let versionedTarget = path == row.path && row.replacesOrRemoves && row.writesLeft == (side == 0)
+                    guard try SyncStamp.read(root.appendingPathComponent(path), requireSingleLink: versionedTarget) == stamp else {
                         throw SyncFailure.changed(path)
                     }
                     if stamp == nil { break }
@@ -43,7 +54,7 @@ extension DirectorySync {
         for row in selected {
             try check(row)
             let parent = (row.path as NSString).deletingLastPathComponent
-            if !parent.isEmpty && !paths.contains(parent) {
+            if !parent.isEmpty && !selectedPaths.contains(parent) {
                 if (row.action == .copyLeft && expected[parent]?.left == nil)
                     || (row.action == .copyRight && expected[parent]?.right == nil) {
                     throw SyncFailure.missingParent(parent)
@@ -53,9 +64,9 @@ extension DirectorySync {
         if profile.mode == .twoWay {
             for row in plan.rows where row.category == .equal {
                 try check(row)
-                state.common[row.path] = row.pair
+                nextCommon[row.path] = row.pair
             }
-            for path in plan.vanished { state.common[path] = nil }
+            for path in plan.vanished { nextCommon[path] = nil }
         }
 
         let copies = selected.filter { $0.action == .copyLeft || $0.action == .copyRight }
@@ -64,7 +75,7 @@ extension DirectorySync {
         // old one is retired. Never recurse through an unchecked, excluded or unselected child.
         for row in copies + removals.reversed() {
             try check(row)
-            let left = row.action == .copyLeft || row.action == .removeLeft
+            let left = row.writesLeft
             let root = left ? profile.left : profile.right
             let destination = root.appendingPathComponent(row.path)
             let source = (left ? profile.right : profile.left).appendingPathComponent(row.path)
@@ -147,6 +158,7 @@ extension DirectorySync {
                         throw SyncFailure.changed(stage.path)
                     }
                     state.versions.append(SyncVersion(folder: folder, path: row.path, left: left, date: date, stamp: displaced))
+                    try persist()
                 }
             }
             let current = try SyncStamp.read(destination, hash: profile.mode == .twoWay)
@@ -156,7 +168,7 @@ extension DirectorySync {
                 if !remove && current?.digest != (left ? row.pair.right : row.pair.left)?.digest {
                     throw SyncFailure.changed(row.path)
                 }
-                state.common[row.path] = remove ? nil : expected[row.path]
+                nextCommon[row.path] = remove ? nil : expected[row.path]
             }
             completed += 1
         }
@@ -174,13 +186,12 @@ extension DirectorySync {
                                                     path: file.path, expectedVersion: record.stamp, url: file)
                 }
                 state.versions.removeAll { $0.folder == record.folder }
+                try persist()
             }
         }
         try Task.checkCancellation()
-        if try plan.store.profiles().contains(where: { $0.id == profile.id }) {
-            state.revision = UUID()
-            try JSONEncoder().encode(state).write(to: plan.store.checkpointURL(profile), options: .atomic)
-        }
+        state.common = nextCommon
+        try persist()
         return completed
     }
 
