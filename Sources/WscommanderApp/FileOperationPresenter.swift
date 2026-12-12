@@ -191,6 +191,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var isActive: Bool { hasUnfinishedWork && state == .running && !cancelRequested }
     }
     var onActivityChange: (() -> Void)?
+    var onOperationReport: ((OperationReport) -> Void)?
     var onSummaryDismissed: (() -> Void)?
     var onOpenDestination: ((PaneLocation, Bool) -> Void)?
 
@@ -427,6 +428,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             )
             guard let self else { return }
             interactiveRenameTask = nil
+            onOperationReport?(.pane(report))
             if !isTerminating { completion(report) }
         }
     }
@@ -686,6 +688,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             if selectedOperationID == nil { selectedOperationID = id }
         }
         endForeground(id)
+        onOperationReport?(.pane(report))
         publishTerminal(rows[index])
         if case .failed = state { announce(String(localized: "Operation failed"), priority: .high) }
         else if state == .cancelled { announce(String(localized: "Operation cancelled")) }
@@ -1215,6 +1218,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         guard let index = rows.firstIndex(where: { $0.id == id && $0.hasUnfinishedWork }) else { return }
         rows[index].hasUnfinishedWork = false
         rows[index].state = Self.state(for: report)
+        onOperationReport?(.file(report))
         publishTerminal(rows[index])
         let failed = report.items.contains { if case .failed = $0.outcome { true } else { false } }
         let announcement = failed
@@ -1814,6 +1818,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private static func itemCount(for operation: FileOperation) -> Int {
         switch operation {
         case .copy(let sources, _), .move(let sources, _), .trash(let sources, _): return sources.count
+        case .undo(let transaction): return transaction.count
         case .rename, .copyItem, .moveItem, .createDirectory: return 1
         }
     }
@@ -1826,13 +1831,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             return .local(destination.deletingLastPathComponent())
         case .createDirectory(let directory):
             return .local(directory)
-        case .trash:
+        case .trash, .undo:
             return nil
         }
     }
 
     private static func title(for operation: FileOperation) -> String {
         switch operation {
+        case .undo(let transaction): return transaction.menuTitle
         case .copy(let sources, let destination):
             return "\(String(localized: "Copy")) \(sources.first?.lastPathComponent ?? "") → \(destination.lastPathComponent)"
         case .move(let sources, let destination):
@@ -1874,7 +1880,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         case .move: return "\(String(localized: "Move")) \(source) → \(destination)"
         case .rename: return "\(String(localized: "Rename")) \(source)"
         case .createDirectory: return "\(String(localized: "Create folder")) \(operation.name ?? "")"
-        case .delete: return "\(String(localized: "Delete")) \(source)"
+        case .delete: return "\(String(localized: "Delete")) \(source) — \(String(localized: "This cannot be undone."))"
         case .extractFromArchive: return "\(String(localized: "Extract")) \(source) → \(destination)"
         case .pack: return "\(String(localized: "Pack Archive")) \(operation.name ?? "") → \(destination)"
         }

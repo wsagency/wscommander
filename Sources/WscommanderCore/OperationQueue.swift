@@ -742,6 +742,7 @@ private extension FileOperation {
         switch self {
         case .copy(let sources, _), .move(let sources, _), .trash(let sources, _):
             return sources.count
+        case .undo(let transaction): return transaction.count
         case .rename, .copyItem, .moveItem, .createDirectory:
             return 1
         }

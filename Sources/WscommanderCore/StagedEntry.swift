@@ -586,21 +586,25 @@ enum StagedEntry {
 
     /// The names in the folder `folder` holds, read through a descriptor of its own, so that
     /// `folder` keeps its position. Nil when it cannot be listed.
-    fileprivate static func names(in folder: Int32) -> [String]? {
+    static func names(in folder: Int32, limit: Int = .max) -> [String]? {
         let listing = openat(folder, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard listing >= 0, let stream = fdopendir(listing) else {
             if listing >= 0 { _ = close(listing) }
             return nil
         }
         var names: [String] = []
-        while let entry = readdir(stream) {
+        defer { closedir(stream) }
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else { return errno == 0 ? names : nil }
             let name = withUnsafePointer(to: &entry.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
             }
-            if name != ".", name != ".." { names.append(name) }
+            if name != ".", name != ".." {
+                guard names.count < limit else { return nil }
+                names.append(name)
+            }
         }
-        closedir(stream)
-        return names
     }
 
     /// Where the folder a descriptor holds is now.

@@ -57,7 +57,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     private var validationGeneration = UUID()
     private var executionGeneration = UUID()
     private(set) var isRunning = false
-    var onDidApply: (() -> Void)?
+    var onDidApply: ((BatchRenameReport) -> Void)?
     var onOpenHelp: ((HelpSectionLink) -> Void)?
 
     init(selection: [URL], undoDirectoryURL: URL? = nil, presetFileURL: URL? = nil, lastSettingsFileURL: URL? = nil) {
@@ -691,12 +691,14 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         let failed = report.items.filter { if case .failed = $0.outcome { return true }; return false }.count
         let cancelled = report.items.filter { $0.outcome == .cancelled }.count
         let summary = String(localized: "Batch rename finished: \(completed) completed, \(failed) failed, \(partial) partial, \(cancelled) cancelled. Atomicity is not guaranteed; see each row for rollback results.", comment: "Batch rename completion summary with outcome counts and rollback warning.")
-        let undoStatus = persistUndoLog(from: report) ?? ""
+        // The app owns the guarded journal. Keep the standalone controller's
+        // legacy store separate so Forget Undo cannot resurrect a weaker record.
+        let undoStatus = onDidApply == nil ? (persistUndoLog(from: report) ?? "") : ""
         status.stringValue = (report.validationIssues.isEmpty ? summary : summary + "  " + report.validationIssues.map(\.message).joined(separator: "  ")) + undoStatus
         NSAccessibility.post(element: status, notification: .announcementRequested, userInfo: [.announcement: status.stringValue, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         setRuleControlsEnabled(true)
         applyButton.isEnabled = false
-        onDidApply?()
+        onDidApply?(report)
     }
 
     private func progressText(_ update: BatchRenameProgress) -> String {

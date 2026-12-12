@@ -2866,6 +2866,45 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: an unwritable local directory refused rename and kept the bytes")
         try await navigate(.local(leftPath))
+
+        let dispatcher = app.commandDispatcher!
+        let originalWindow = dispatcher.menuKeyWindow
+        defer { dispatcher.menuKeyWindow = originalWindow }
+        let renamed = leftPath.appendingPathComponent("for-undo.txt")
+        try await rename(renameSource.lastPathComponent, to: renamed.lastPathComponent, shift: false)
+        try await acknowledgeRename(containing: "while-sftp-reads.txt — Completed")
+        dispatcher.menuKeyWindow = { mainWindow }
+        pane.focusTable()
+        guard let edit = menu(named: "Edit") else { throw smokeFailure("Missing Edit menu.") }
+        edit.update()
+        let index = edit.indexOfItem(withRepresentedObject: "edit.undo")
+        guard index >= 0, let undo = edit.item(at: index), undo.isEnabled,
+              undo.title.contains("Undo Rename"), undo.title.contains(renameSource.lastPathComponent) else {
+            let item = edit.items.first { ($0.representedObject as? String) == "edit.undo" }
+            throw smokeFailure("Edit > Undo did not describe the completed interactive rename. Title \(item?.title ?? "missing"), enabled \(item?.isEnabled == true), candidate \(dispatcher.fileUndoTitle?() ?? "none"), latest \(app.undoJournal?.latest?.menuTitle ?? "none").")
+        }
+        let field = try await openRename(renamed.lastPathComponent, shift: false)
+        guard let sheet = mainWindow.attachedSheet, let editor = field.currentEditor() as? NSTextView else {
+            throw smokeFailure("The rename field has no editor.")
+        }
+        dispatcher.menuKeyWindow = { sheet }
+        editor.allowsUndo = true
+        editor.insertText("replacement", replacementRange: editor.selectedRange())
+        application.sendEvent(functionMenuEvent("z", keyCode: 6, modifiers: .command, window: sheet))
+        guard editor.string == renamed.lastPathComponent, files.fileExists(atPath: renamed.path),
+              !app.operationPresenter.hasPendingOperations else { throw smokeFailure("⌘Z escaped the rename field.") }
+        button("transfer-destination-cancel", in: sheet)?.performClick(nil)
+        try await wait("the rename field to dismiss") { mainWindow.attachedSheet == nil }
+        dispatcher.menuKeyWindow = { mainWindow }
+        pane.focusTable()
+        application.sendEvent(functionMenuEvent("z", keyCode: 6, modifiers: .command, window: mainWindow))
+        try await wait("⌘Z to undo the interactive rename") {
+            !app.operationPresenter.hasPendingOperations && files.fileExists(atPath: renameSource.path)
+        }
+        guard !files.fileExists(atPath: renamed.path), try Data(contentsOf: renameSource) == Data("left fixture".utf8) else {
+            throw smokeFailure("File undo did not restore the interactive rename.")
+        }
+        print("SMOKE ASSERT PASS: dynamic Undo title and ⌘Z in the rename field and file pane")
     }
 
     private func runTransferDestinationSmoke() async throws {
@@ -3965,7 +4004,7 @@ private final class AppKitSmoke {
                         "utility.createChecksums", "utility.verifyChecksums", "utility.compareContent",
                         "utility.changeAttributes", "utility.createSymbolicLink", "utility.createHardLink",
                         "utility.synchronizeDirectories", "utility.findDuplicates",
-                        "file.batchRename", "file.undoLastBatchRename"] {
+                        "file.batchRename", "file.undoLastBatchRename", "edit.undo"] {
             try await refusal("command.run", ["id": .string(command)], .commandUnavailable)
         }
         guard window.attachedSheet == nil, FileManager.default.fileExists(atPath: marker.path),
@@ -3997,6 +4036,10 @@ private final class AppKitSmoke {
         guard copyStatus["state"] == "completed", copyStatus["items"]?.arrayValue?.first?["outcome"] == "completed",
               (try? Data(contentsOf: copiedFile)) == (try? Data(contentsOf: marker)), window.attachedSheet == nil else {
             throw smokeFailure("The queued copy did not complete cleanly: \(copyStatus.serializedString)")
+        }
+        guard appDelegate.undoJournal?.latest?.kind == .copy,
+              appDelegate.undoJournal?.latest?.name == marker.lastPathComponent else {
+            throw smokeFailure("The API copy did not reach the user's undo journal.")
         }
         print("SMOKE ASSERT PASS: operation.copy ran through the queue with an Operations row and no summary sheet")
 
@@ -4068,6 +4111,21 @@ private final class AppKitSmoke {
               !FileManager.default.fileExists(atPath: folderA.path) else {
             throw smokeFailure("A folder renamed onto an existing folder was merged or lost: \(keptBothStatus.serializedString)")
         }
+        guard appDelegate.undoJournal?.latest?.kind == .rename else {
+            throw smokeFailure("The API rename did not reach the user's undo journal.")
+        }
+        let dispatcher = appDelegate.commandDispatcher!
+        let originalKeyWindow = dispatcher.menuKeyWindow
+        dispatcher.menuKeyWindow = { window }
+        appDelegate.leftPane.focusTable()
+        let invoked = dispatcher.invoke("edit.undo")
+        dispatcher.menuKeyWindow = originalKeyWindow
+        guard invoked else { throw smokeFailure("The user could not undo the API rename.") }
+        try await wait("undo of the API Keep Both rename") { !self.appDelegate.operationPresenter.hasPendingOperations }
+        guard (try? Data(contentsOf: folderA.appendingPathComponent("a.txt"))) == Data("a.txt".utf8),
+              (try? Data(contentsOf: folderB.appendingPathComponent("b.txt"))) == Data("b.txt".utf8),
+              window.attachedSheet == nil else { throw smokeFailure("Undo of the API rename changed the wrong folder.") }
+        print("SMOKE ASSERT PASS: only the user could undo an API rename, and the existing folder stayed intact")
         let homeAlias = output.appendingPathComponent("api-home-alias")
         try FileManager.default.createSymbolicLink(atPath: homeAlias.path,
                                                    withDestinationPath: (ownedHome as NSString).deletingLastPathComponent)

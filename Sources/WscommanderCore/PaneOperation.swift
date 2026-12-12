@@ -189,6 +189,7 @@ public struct PaneOperationItemResult: Sendable, Equatable {
     public let source: PaneEntryReference?
     public let destination: PaneEntryReference?
     public let outcome: PaneOperationOutcome
+    var undoReceipt: UndoReceipt?
     public init(source: PaneEntryReference?, destination: PaneEntryReference?, outcome: PaneOperationOutcome) { self.source = source; self.destination = destination; self.outcome = outcome }
 }
 public struct PaneOperationReport: Sendable, Equatable {
@@ -331,6 +332,7 @@ public struct PaneFileOperations: Sendable {
                     let item = report.items.first
                     results.append(.init(source: source, destination: item?.destination.map(PaneEntryReference.local) ?? .local(target),
                                          outcome: item?.outcome == .skipped ? .skipped : .completed))
+                    results[results.count - 1].undoReceipt = item?.undoReceipt
                 case .remote(let id, let path):
                     let parent = (path as NSString).deletingLastPathComponent
                     let target = Self.join(parent, name)
@@ -720,6 +722,7 @@ public struct PaneFileOperations: Sendable {
                             }
                         }
                         results.append(.init(source: source, destination: target.reference, outcome: .completed))
+                        results[results.count - 1].undoReceipt = target.undoReceipt
                     }
                     if let byteProgress { byteProgress.completeItem() }
                     else { progress(reporter.completed(index: index + 1, path: label(source))) }
@@ -1261,6 +1264,7 @@ public struct PaneFileOperations: Sendable {
         let skipped: Bool
         /// The copy already removed the move source (local-to-local moves).
         var sourceHandled = false
+        var undoReceipt: UndoReceipt?
         /// False when part of the source was not transferred (for example a skipped
         /// conflict inside a merged folder), so a move must keep the source.
         var fullyTransferred = true
@@ -1332,7 +1336,7 @@ public struct PaneFileOperations: Sendable {
             try check(report)
             let reference = report.items.first?.destination.map(PaneEntryReference.local) ?? .local(target)
             return CopyResult(reference: reference, skipped: report.items.first?.outcome == .skipped,
-                              sourceHandled: move)
+                              sourceHandled: move, undoReceipt: report.items.first?.undoReceipt)
         case (.local(let sourceURL), .remote(let id, let path)):
             let target = Self.join(path, sourceURL.lastPathComponent)
             var existing: UploadDecision?

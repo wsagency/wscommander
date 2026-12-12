@@ -681,6 +681,8 @@ public struct BatchRenameExecutor: Sendable {
             return BatchRenameReport(items: plan.pairs.map { FileOperationItemResult(source: $0.source, destination: $0.destination, outcome: .completed) }, validationIssues: [], wasCancelled: false)
         }
 
+        var undoSources: [Int: UndoReceipt.Source] = [:]
+        var receipts: [Int: UndoReceipt] = [:]
         var stagingURLs: [Int: URL] = [:]
         var stagedIndices: [Int] = []
         var committedIndices: [Int] = []
@@ -697,6 +699,7 @@ public struct BatchRenameExecutor: Sendable {
                 progress(BatchRenameProgress(phase: .staging, completedItems: completed, totalItems: changedIndices.count, currentURL: plan.pairs[index].source))
                 try Task.checkCancellation()
                 let pair = plan.pairs[index]
+                if fileSystem is LocalBatchRenameFileSystem { undoSources[index] = UndoReceipt.Source(pair.source) }
                 let identity = try fileSystem.identity(of: pair.source)
                 let temporary = pair.source.deletingLastPathComponent().appendingPathComponent(".wscommander-batch-rename-\(UUID().uuidString)-\(index)")
                 try Task.checkCancellation()
@@ -717,12 +720,22 @@ public struct BatchRenameExecutor: Sendable {
                 guard let temporary = stagingURLs[index] else { throw BatchRenameInternalError.missingStagingURL }
                 try Task.checkCancellation()
                 try fileSystem.renameExclusively(temporary, to: plan.pairs[index].destination)
+                if let before = undoSources[index] {
+                    let pair = plan.pairs[index]
+                    receipts[index] = .capture(.batchRename, from: pair.source, to: pair.destination,
+                                               expected: StagedEntry.identity(at: pair.destination), source: before)
+                }
                 stagingURLs[index] = nil
                 committedIndices.append(index)
                 activeIndex = nil
             }
             progress(BatchRenameProgress(phase: .committing, completedItems: changedIndices.count, totalItems: changedIndices.count, currentURL: nil))
-            return BatchRenameReport(items: plan.pairs.map { FileOperationItemResult(source: $0.source, destination: $0.destination, outcome: .completed) }, validationIssues: [], wasCancelled: false)
+            let items = plan.pairs.enumerated().map { index, pair in
+                var item = FileOperationItemResult(source: pair.source, destination: pair.destination, outcome: .completed)
+                item.undoReceipt = receipts[index]
+                return item
+            }
+            return BatchRenameReport(items: items, validationIssues: [], wasCancelled: false)
         } catch {
             failure = error
             failedIndex = activeIndex

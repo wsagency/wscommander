@@ -18,6 +18,7 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
     private var additionalValidators: [CommandID: AdditionalValidator] = [:]
     // The inactive AppKit smoke supplies the window that would normally be key.
     var menuKeyWindow: () -> NSWindow? = { NSApp.keyWindow }
+    var fileUndoTitle: (() -> String?)?
 
     init(registry: CommandRegistry, settings: SettingsCoordinator,
          availabilityProvider: @escaping AvailabilityProvider) {
@@ -111,6 +112,9 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
         } else {
             return false
         }
+        if id == "edit.undo" {
+            menuItem.title = fileUndoTitle?() ?? String(localized: "Undo")
+        }
         if menuItem.action == #selector(dispatchEditMenuItem(_:)), let editing = FocusedTextEditing(in: menuKeyWindow()) {
             guard let action = TextEditAction(rawValue: id.rawValue) else { return false }
             return editing.canPerform(action)
@@ -159,6 +163,7 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
 }
 
 enum TextEditAction: String, CaseIterable {
+    case undo = "edit.undo"
     case cut = "file.cutClipboard"
     case copy = "file.copyClipboard"
     case paste = "file.pasteClipboard"
@@ -166,6 +171,7 @@ enum TextEditAction: String, CaseIterable {
 
     var title: String {
         switch self {
+        case .undo: String(localized: "Undo")
         case .cut: String(localized: "Cut", comment: "Edit menu action for selected text.")
         case .copy: String(localized: "Copy", comment: "Edit menu action for selected text.")
         case .paste: String(localized: "Paste", comment: "Edit menu action for inserting text from the clipboard.")
@@ -175,6 +181,7 @@ enum TextEditAction: String, CaseIterable {
 
     var key: KeyCode {
         switch self {
+        case .undo: .character("z")
         case .cut: .character("x")
         case .copy: .character("c")
         case .paste: .character("v")
@@ -184,6 +191,7 @@ enum TextEditAction: String, CaseIterable {
 
     var selector: Selector {
         switch self {
+        case .undo: NSSelectorFromString("undo:")
         case .cut: #selector(NSText.cut(_:))
         case .copy: #selector(NSText.copy(_:))
         case .paste: #selector(NSText.paste(_:))
@@ -219,6 +227,7 @@ struct FocusedTextEditing {
     }
 
     func canPerform(_ action: TextEditAction) -> Bool {
+        if action == .undo { return isEditable && target?.undoManager?.canUndo == true }
         guard let target, target.responds(to: action.selector),
               isEditable || (action != .cut && action != .paste) else { return false }
         if let hex = target as? ListerHexTableView, action == .copy { return hex.canCopyRows }
@@ -228,6 +237,7 @@ struct FocusedTextEditing {
 
     func perform(_ action: TextEditAction, sender: Any? = nil) {
         guard canPerform(action) else { return }
+        if action == .undo { target?.undoManager?.undo(); return }
         _ = target?.tryToPerform(action.selector, with: sender)
     }
 

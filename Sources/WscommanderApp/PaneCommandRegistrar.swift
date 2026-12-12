@@ -30,7 +30,11 @@ extension AppDelegate {
         dispatcher.register("userCommandEditor.cancel") { sender in
             (sender as? UserCommandDialogCommandTarget)?.cancelUserCommand()
         }
-        dispatcher.register("edit.undo") { sender in _ = NSApplication.shared.sendAction(NSSelectorFromString("undo:"), to: nil, from: sender) }
+        dispatcher.fileUndoTitle = { [weak self] in self?.fileUndoCandidate?.menuTitle }
+        dispatcher.register("edit.undo", handler: { [weak self] _ in
+            guard let self, let transaction = fileUndoCandidate else { return }
+            undoFileOperation(transaction)
+        }, validator: { [weak self] in self?.fileUndoCandidate != nil })
         dispatcher.register("edit.redo") { sender in _ = NSApplication.shared.sendAction(NSSelectorFromString("redo:"), to: nil, from: sender) }
         dispatcher.register("file.cutClipboard") { [weak self] _ in
             if let self { self.writeClipboard(from: self.activePane, cutting: true) }
@@ -78,5 +82,71 @@ extension AppDelegate {
                             validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
         dispatcher.register("pane.markCurrent") { [weak self] _ in self?.activePane.toggleCurrentMarkAndAdvance() }
         dispatcher.register("pane.invertSelection") { [weak self] _ in self?.activePane.invertSelection() }
+    }
+}
+
+extension OperationUndoJournal.Transaction {
+    var menuTitle: String {
+        let action: String = switch kind {
+        case .copy: String(localized: "Undo Copy")
+        case .move: String(localized: "Undo Move")
+        case .rename: String(localized: "Undo Rename")
+        case .batchRename: String(localized: "Undo Batch Rename")
+        case .trash: String(localized: "Undo Move to Trash")
+        }
+        return count == 1 ? "\(action) “\(name)”" : "\(action) (\(count))"
+    }
+}
+
+@MainActor
+extension AppDelegate {
+    private var fileUndoCandidate: OperationUndoJournal.Transaction? {
+        guard let window, commandDispatcher.menuKeyWindow() === window, window.attachedSheet == nil,
+              FocusedTextEditing(in: window) == nil, !batchRenameRunning,
+              !operationPresenter.hasPendingOperations else { return nil }
+        return undoJournal?.latest
+    }
+
+    func updateUndoJournal(_ update: (inout OperationUndoJournal) throws -> Void) {
+        guard var journal = undoJournal else { return }
+        do {
+            try update(&journal)
+            undoJournal = journal
+        }
+        catch {
+            activePane.setStatus(String(localized: " Undo log could not be saved: \(error.localizedDescription)"))
+        }
+    }
+
+    func undoFileOperation(_ transaction: OperationUndoJournal.Transaction) {
+        guard !operationPresenter.hasPendingOperations, !batchRenameRunning else { return }
+        run(.undo(transaction), presentsSummary: false, onReport: { [weak self] report in
+            guard let self else { return }
+            updateUndoJournal { try $0.finish(transaction, report: report) }
+            let restored = report.items.filter { $0.outcome == .completed }.count
+            let status = String.localizedStringWithFormat(String(localized: "Undo restored %1$lld item(s)."), Int64(restored))
+            activePane.setStatus(status)
+            guard let issue = report.items.first(where: { $0.outcome != .completed }), !report.wasCancelled else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = String(localized: "Couldn’t undo the file operation")
+            let reason = String(localized: "An item changed, a name is taken, or the location is unavailable. Resolve the conflict and retry, or forget this undo.")
+            let paths = [issue.source?.path, issue.destination?.path].compactMap { $0 }.joined(separator: " → ")
+            let detail: String
+            switch issue.outcome {
+            case .partialOutput(let location, let message):
+                detail = [location?.path, message].compactMap { $0 }.joined(separator: "\n")
+            default:
+                detail = reason
+            }
+            alert.informativeText = [paths, detail, status].joined(separator: "\n")
+            alert.addButton(withTitle: String(localized: "Keep"))
+            alert.addButton(withTitle: String(localized: "Forget Undo"))
+            alert.beginSheetModal(for: window) { [weak self] response in
+                if response == .alertSecondButtonReturn {
+                    self?.updateUndoJournal { try $0.forget(transaction) }
+                }
+            }
+        })
     }
 }

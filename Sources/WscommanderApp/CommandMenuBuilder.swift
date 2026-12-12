@@ -128,7 +128,8 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
         let isEditItem = item.action == #selector(CommandDispatcher.dispatchEditMenuItem(_:))
         let useTextBinding = isEditItem && usesTextEditBindings
         let textAction = useTextBinding ? TextEditAction(rawValue: definition.id.rawValue) : nil
-        let title = textAction?.title ?? Self.localizedTitle(definition)
+        let undoTitle = definition.id == "edit.undo" ? dispatcher.fileUndoTitle?() : nil
+        let title = textAction?.title ?? undoTitle ?? Self.localizedTitle(definition)
         if isEditItem { item.title = title }
         let binding = useTextBinding ? textAction.map { KeyBinding(key: $0.key, modifiers: .command, scope: .textEditing) }
             : dispatcher.effectiveBindings(for: definition.id).first { $0.scope == .application || $0.scope == .pane }

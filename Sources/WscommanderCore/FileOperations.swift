@@ -205,6 +205,7 @@ public enum TrashOperationFailure {
 
 
 public enum FileOperation: Sendable {
+    case undo(OperationUndoJournal.Transaction)
     case copy(sources: [URL], destinationDirectory: URL)
     case move(sources: [URL], destinationDirectory: URL)
     case rename(source: URL, destination: URL)
@@ -417,6 +418,8 @@ public struct FileOperationItemResult: Sendable, Equatable {
     public let source: URL?
     public let destination: URL?
     public let outcome: FileOperationOutcome
+    var undoReceipt: UndoReceipt?
+    var restoredStamp: UndoReceipt.Stamp?
 
     public init(source: URL?, destination: URL?, outcome: FileOperationOutcome) {
         self.source = source
@@ -584,6 +587,7 @@ public struct LocalFileOperations: FileOperations {
         resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
         progress: @escaping @Sendable (FileOperationProgress) -> Void
     ) async -> FileOperationReport {
+        if case .undo(let transaction) = operation { return transaction.execute(progress: progress) }
         let items = workItems(for: operation)
         var results: [FileOperationItemResult] = []
         results.reserveCapacity(items.count)
@@ -681,10 +685,14 @@ public struct LocalFileOperations: FileOperations {
         /// Every entry this copy created, as it was created. A copy that is not kept is taken
         /// away entry by entry: what is in its folders and is not on this record stays.
         let contents = StagedEntry.Manifest()
+        let undoVersions: UndoReceipt.CopyVersions?
         /// The automation extraction lease, captured before copying on worker threads.
         let extractionLease = ExpansionBudget.extraction
 
-        init(transfer: CopyProgressThrottle?) { self.transfer = transfer }
+        init(transfer: CopyProgressThrottle?, recordsCopies: Bool = false) {
+            self.transfer = transfer
+            undoVersions = recordsCopies ? UndoReceipt.CopyVersions() : nil
+        }
     }
 
     /// The entry a copy created under its output name, recorded when it is created: cleanup
@@ -839,6 +847,7 @@ public struct LocalFileOperations: FileOperations {
 
     private func workItems(for operation: FileOperation) -> [WorkItem] {
         switch operation {
+        case .undo: return [] // Handled as a single transaction before expanding work items.
         case .copy(let sources, let directory):
             return sources.map { WorkItem(kind: .copy, source: $0, destination: directory.appendingPathComponent($0.lastPathComponent)) }
         case .move(let sources, let directory):
@@ -882,11 +891,18 @@ public struct LocalFileOperations: FileOperations {
                                  askedAgain: askedAgain + (becauseItChanged ? 1 : 0))
         }
         var item = item
-        let streamingBuffer = CopyContext(transfer: transfer)
+        let streamingBuffer = CopyContext(transfer: transfer, recordsCopies: item.kind == .copy)
         var sourceInfo: stat?
         var replacementDestination: URL?
         /// For overwrites: the destination entry the decision was made about.
         var replacedDestinationInfo: stat?
+        var undoReceipt: UndoReceipt?
+        func moved(_ source: URL, _ destination: URL, before: UndoReceipt.Source?) -> FileOperationItemResult {
+            var result = FileOperationItemResult(source: source, destination: destination, outcome: .completed)
+            result.undoReceipt = .capture(item.kind == .rename ? .rename : .move, from: source, to: destination,
+                                          expected: sourceInfo.map(StagedEntry.Identity.init), source: before)
+            return result
+        }
         var isCaseOnlyRename = false
         let interactiveRename = item.kind == .rename ? InteractiveRenameSource.current : nil
         if let source = item.source, let destination = item.destination {
@@ -922,12 +938,13 @@ public struct LocalFileOperations: FileOperations {
                 }
                 if isCaseOnlyRename {
                     do {
+                        let before = UndoReceipt.Source(source)
                         try protectedLocations?.validate(source)
                         try withMoveParents(of: source, to: destination, rename: interactiveRename) { sourceParent, _ in
                             try renameCaseOnly(source, to: destination, in: sourceParent, interactive: interactiveRename)
                         }
                         transfer?.credit(EntryVersion(info: currentSource).transferPayloadSize)
-                        return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
+                        return moved(source, destination, before: before)
                     } catch let failure as PartialCaseRenameFailure {
                         return FileOperationItemResult(source: source, destination: failure.stagingURL, outcome: .partialOutput(failure.stagingURL, failure.localizedDescription))
                     }
@@ -1015,8 +1032,13 @@ public struct LocalFileOperations: FileOperations {
                         } onCancel: {
                             streamingBuffer.cancellation.cancel()
                         }
-                        transfer?.flush()
                     }
+                    if replacementDestination == nil {
+                        undoReceipt = .capture(.copy, from: source, to: output, expected: created.identity,
+                                               created: streamingBuffer.contents,
+                                               versions: usedDirectoryClone ? nil : streamingBuffer.undoVersions)
+                    }
+                    if !usedDirectoryClone { transfer?.flush() }
                     if operationSettings.verifyCopiesWithChecksum {
                         do {
                             guard try copiedContentMatches(source, output) else {
@@ -1072,6 +1094,7 @@ public struct LocalFileOperations: FileOperations {
                     try coordinateUbiquitousRead(at: source, isUbiquitous: sourceIsUbiquitous)
                 }
                 if sourceVolume == destinationVolume {
+                    let before = replacementDestination == nil ? UndoReceipt.Source(source) : nil
                     try protectedLocations?.validate(source)
                     var payloadSize: Int64?
                     // The path must still name the item this operation, and any conflict decision,
@@ -1115,7 +1138,7 @@ public struct LocalFileOperations: FileOperations {
                     }
                     if renameError == 0 {
                         transfer?.credit(payloadSize)
-                        return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
+                        return moved(source, destination, before: before)
                     }
                     if renameError != EXDEV || interactiveRename != nil { throw CorePOSIXError(code: renameError, path: destination.path) }
                 }
@@ -1195,13 +1218,22 @@ public struct LocalFileOperations: FileOperations {
                 try makeDirectory(destination, mode: 0o755)
             case .trash:
                 guard let source = item.source else { throw OperationFailure.invalidRequest }
+                try item.protectedLocations?.validate(source)
+                let before = UndoReceipt.Source(source)
+                let expected = StagedEntry.identity(at: source)
                 try OperationAuthority.current?.requireRemoval()
                 try item.protectedLocations?.validate(source)
                 var resultingURL: NSURL?
                 try FileManager.default.trashItem(at: source, resultingItemURL: &resultingURL)
-                return FileOperationItemResult(source: source, destination: resultingURL as URL?, outcome: .completed)
+                var result = FileOperationItemResult(source: source, destination: resultingURL as URL?, outcome: .completed)
+                if let target = resultingURL as URL? {
+                    result.undoReceipt = .capture(.trash, from: source, to: target, expected: expected, source: before)
+                }
+                return result
             }
-            return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .completed)
+            var result = FileOperationItemResult(source: item.source, destination: item.destination, outcome: .completed)
+            result.undoReceipt = undoReceipt
+            return result
         } catch is CancellationError {
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .cancelled)
         } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
@@ -2088,6 +2120,7 @@ public struct LocalFileOperations: FileOperations {
             let output = try? statAt(destinationParent, name: destinationName,
                                      path: filePath(destinationParentURL, destinationName), into: &outputInfo)
             created.identity = output.map(StagedEntry.Identity.init)
+            if let output { streamingBuffer.undoVersions?.record(output) }
             streamingBuffer.contents.record(created.identity)
             let size = Int64(output?.st_size ?? opened.st_size)
             if isSelectedRoot { streamingBuffer.transfer?.expect(size) }
@@ -2605,7 +2638,9 @@ public struct LocalFileOperations: FileOperations {
         func outputSize() -> Int64 {
             // A source can change length after it is opened. Count what reached the destination.
             var info = stat()
-            let size = Int64(Darwin.fstat(destinationDescriptor, &info) == 0 ? info.st_size : sourceInfo.st_size)
+            let haveInfo = Darwin.fstat(destinationDescriptor, &info) == 0
+            if haveInfo && keepOutput { streamingBuffer.undoVersions?.record(info) }
+            let size = Int64(haveInfo ? info.st_size : sourceInfo.st_size)
             if isSelectedRoot { streamingBuffer.transfer?.expect(size) }
             return size
         }
@@ -2668,6 +2703,10 @@ public struct LocalFileOperations: FileOperations {
             throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
         }
         keepOutput = true
+        if let versions = streamingBuffer.undoVersions {
+            var info = stat()
+            if Darwin.fstat(destinationDescriptor, &info) == 0 { versions.record(info) }
+        }
         streamingBuffer.transfer?.discard(callbackContext.bytesReported - size)
         return size
     }

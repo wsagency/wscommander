@@ -42,6 +42,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     var remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     var operationPresenter = FileOperationPresenter()
+    var undoJournal: OperationUndoJournal?
+    var batchRenameRunning: Bool { batchRenameWindowController?.isRunning == true }
     var directCopyHelper: URL? = Bundle.main.url(forResource: "wsc-direct-copy", withExtension: nil, subdirectory: "bin")
     private(set) var automationController: AutomationController?
     var trashCapabilityProvider: any TrashCapabilityProviding = SystemTrashCapabilityProvider()
@@ -105,6 +107,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wscommander", isDirectory: true)
+        do {
+            undoJournal = try OperationUndoJournal(fileURL: support.appendingPathComponent("operation-undo.json"))
+        } catch {
+            ApplicationLog.record("Cannot read the operation undo journal.", level: .errors)
+        }
         settingsCoordinator = SettingsCoordinator(url: support.appendingPathComponent("settings.json"))
         commandRegistry = try! CommandRegistry(definitions: BuiltInCommands.definitions)
         let settingsLoad: SettingsLoadResult
@@ -268,6 +275,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.setFrame(savedFrame, display: false)
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
+        operationPresenter.onOperationReport = { [weak self] report in
+            self?.updateUndoJournal { journal in
+                switch report {
+                case .file(let result): try journal.record(result)
+                case .pane(let result): try journal.record(result)
+                }
+            }
+        }
         operationPresenter.configurePaneOperations(PaneFileOperations(remote: locationRouter().remote))
         operationPresenter.onActivityChange = { [weak self] in
             guard let self else { return }
@@ -1712,7 +1727,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return
         }
         let controller = BatchRenameWindowController(selection: selection)
-        controller.onDidApply = { [weak self] in
+        controller.onDidApply = { [weak self] report in
+            self?.updateUndoJournal { try $0.record(report) }
             self?.leftPane.refresh()
             self?.rightPane.refresh()
         }
@@ -1725,6 +1741,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         controller.window?.makeKeyAndOrderFront(self)
     }
     @objc func undoLastMultiRename(_ sender: Any?) {
+        if let transaction = undoJournal?.latestBatch {
+            undoFileOperation(transaction)
+            return
+        }
         do {
             let report = try BatchRenameWindowController.undoLast()
             let restored = report.execution?.items.filter { $0.outcome == .completed }.count ?? 0
