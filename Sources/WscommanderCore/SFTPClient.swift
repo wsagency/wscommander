@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -275,7 +276,7 @@ public actor SFTPClient: RemoteFileSystem {
                   original.owner != nil, original.group != nil else {
                 throw RemoteFileSystemError.permissionDenied(path)
             }
-            if let approved = RemoteEditUpload.approvedEntry,
+            if let approved = RemoteEditUpload.active?.approvedEntry,
                Self.entry(name: approved.name, attributes: original) != approved {
                 throw RemoteFileSystemError.conflict(path)
             }
@@ -1149,19 +1150,55 @@ public actor SFTPClient: RemoteFileSystem {
         }
     }
 
-    private func verifyOriginal(_ edit: EditReplacement, at path: String) async throws {
+    /// READ describes an open handle, not necessarily the file still under the name.
+    /// Only a digest of the name is sufficient evidence for removing a displaced file.
+    @discardableResult
+    private func verifyOriginal(_ edit: EditReplacement, at path: String) async throws -> Bool {
         guard try await attributes(path: path, requestType: .lstat) == edit.original,
               try await compareContents(path, equals: edit.before),
               try await attributes(path: path, requestType: .lstat) == edit.original else {
             throw RemoteFileSystemError.conflict(path)
         }
-        // Preserve the digest requirement on servers without posix-rename, including
-        // immediately before deleting the displaced version.
-        if !supportsPosixRename {
-            guard let digest = try await serverDigest(of: path), try digest.matches(edit.before) else {
-                throw RemoteFileSystemError.conflict(path)
-            }
+        if let digest = try await serverDigest(of: path) {
+            guard try digest.matches(edit.before) else { throw RemoteFileSystemError.conflict(path) }
+            return true
         }
+        guard supportsPosixRename else { throw RemoteFileSystemError.replacementUnsupported(path) }
+        return false
+    }
+
+    /// The entry claimed by RENAME can be newer than the approved version. Record
+    /// what was actually displaced, so rollback can return that newer version too.
+    private struct DisplacedEdit: Equatable {
+        let attributes: SFTPFileAttributes
+        let sha256: RemoteContentDigest
+        let serverDigest: RemoteContentDigest?
+    }
+
+    private func displacedEdit(at path: String) async throws -> DisplacedEdit {
+        let start = try await attributes(path: path, requestType: .lstat)
+        guard let mode = start.permissions, mode & UInt32(S_IFMT) == UInt32(S_IFREG),
+              let size = start.size, size <= TextDocumentCodec.maximumEditableFileSize else {
+            throw RemoteFileSystemError.conflict(path)
+        }
+        let handle = try await openFile(path, flags: SFTPOpenFlags.read)
+        // Pipelined replies may arrive out of order. Bound this snapshot by the editor limit.
+        var data = Data(count: Int(size))
+        do {
+            try await readFile(handle: handle, path: path, size: size, progress: { _ in }) { chunk, offset in
+                data.replaceSubrange(Int(offset)..<(Int(offset) + chunk.count), with: chunk)
+            }
+            try await closeHandle(handle)
+        } catch {
+            if Task.isCancelled { await terminateAfterCancellation(handlesToClose: [handle]) }
+            else { await closeHandleAfterFailure(handle) }
+            throw error
+        }
+        guard try await attributes(path: path, requestType: .lstat) == start,
+              let hash = RemoteContentDigest(algorithm: .sha256, bytes: Data(SHA256.hash(data: data))) else {
+            throw RemoteFileSystemError.conflict(path)
+        }
+        return DisplacedEdit(attributes: start, sha256: hash, serverDigest: try await serverDigest(of: path))
     }
 
     private func verifyEditFile(_ edit: EditReplacement, at path: String, mode: UInt32, sentFrom localURL: URL) async throws {
@@ -1198,8 +1235,14 @@ public actor SFTPClient: RemoteFileSystem {
                                        to: unanswered.failure)
         }
 
+        var displaced: DisplacedEdit?
         do {
-            try await verifyOriginal(edit, at: backup)
+            let version = try await displacedEdit(at: backup)
+            displaced = version
+            guard version.attributes == edit.original, try version.sha256.matches(edit.before),
+                  try version.serverDigest?.matches(edit.before) ?? supportsPosixRename else {
+                throw RemoteFileSystemError.conflict(backup)
+            }
             // Change mode only through the exclusive handle, never through a mutable path.
             try await verifyEditHandle(handle, path: stage, edit: edit, mode: 0o600)
             if edit.mode != 0o600 {
@@ -1218,38 +1261,48 @@ public actor SFTPClient: RemoteFileSystem {
             try await renameRemote(stage, to: destination)
             published = true
             try await verifyEditFile(edit, at: destination, mode: edit.mode, sentFrom: localURL)
-            try await verifyOriginal(edit, at: backup)
+            let mayRemove = try await verifyOriginal(edit, at: backup)
             try Task.checkCancellation()
-        } catch {
-            // A confirmed claim may have displaced a newer version. Return that file too,
-            // even if its bytes differ from the approved version. Never overwrite a new
-            // occupant or treat a failed verification as permission to delete the backup.
-            let restored = await Task.detached { [self] in
-                await restoreEdit(backup, to: destination, edit: edit)
-            }.value
-            if !restored {
-                throw ServerRemnant.adding(RemoteFileSystemError.existingFileSetAside(at: backup), to: error)
+            if !mayRemove {
+                // A writer may have kept the displaced inode open across RENAME. Never
+                // unlink it based on a READ, even when size, time and permissions match.
+                guard let upload = RemoteEditUpload.active else {
+                    throw RemoteFileSystemError.conflict(backup)
+                }
+                upload.retainBackup(at: backup)
+                guard try await compareContents(backup, equals: edit.before) else {
+                    throw RemoteFileSystemError.conflict(backup)
+                }
+                return
             }
-            throw error
+        } catch {
+            let restoration = await Task.detached { [self, displaced] in
+                await restoreEdit(backup, to: destination, displaced: displaced)
+            }.value
+            switch restoration {
+            case .restored: throw error
+            case .kept: throw ServerRemnant.adding(RemoteFileSystemError.existingFileSetAside(at: backup), to: error)
+            case .unconfirmed: throw ServerRemnant.adding(RemoteFileSystemError.setAsideFileUnconfirmed(at: backup), to: error)
+            }
         }
         do { try await removeRemoteFile(backup) }
         catch { throw ServerRemnant.adding(RemoteFileSystemError.previousFileKept(at: backup), to: error) }
     }
 
-    private func restoreEdit(_ backup: String, to destination: String, edit: EditReplacement) async -> Bool {
+    private func restoreEdit(_ backup: String, to destination: String, displaced: DisplacedEdit?) async -> SetAsideRestoration {
+        guard let displaced else { return .unconfirmed }
         do {
             try await ensureInitialized()
-            let displaced = try await attributes(path: backup, requestType: .lstat)
-            guard let mode = displaced.permissions, mode & UInt32(S_IFMT) == UInt32(S_IFREG),
-                  displaced.owner == edit.original.owner, displaced.group == edit.original.group else { return false }
             do {
                 _ = try await attributes(path: destination, requestType: .lstat)
-                return false
+                return .kept
             } catch RemoteFileSystemError.notFound {
+                // Owner and mode alone cannot identify a file substituted after the claim.
+                guard try await displacedEdit(at: backup) == displaced else { return .unconfirmed }
                 try await renameRemote(backup, to: destination)
-                return true
+                return .restored
             }
-        } catch { return false }
+        } catch { return .unconfirmed }
     }
 
     /// Publishes the staged upload under `destination`. With `replacingExisting` that replaces a

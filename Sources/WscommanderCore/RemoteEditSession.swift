@@ -210,7 +210,13 @@ public final class RemoteEditUpload: Sendable {
     /// During an edit the protocol clients compare the old bytes again inside their serialized
     /// upload, after sending the new file and before replacing or setting aside the old one.
     @TaskLocal static var replacing: URL?
-    @TaskLocal static var approvedEntry: RemoteEntry?
+    @TaskLocal static var active: RemoteEditUpload?
+    var approvedEntry: RemoteEntry { expected.entry }
+
+    private let recovery = OSAllocatedUnfairLock<(backup: String?, readBackOnly: Bool)>(initialState: (nil, false))
+    public var retainedBackup: String? { recovery.withLock { $0.backup } }
+    public var needsLocalRecovery: Bool { recovery.withLock { $0.readBackOnly || $0.backup != nil } }
+    func retainBackup(at path: String) { recovery.withLock { $0.backup = path } }
 
     func perform(_ operation: PaneOperation, provider: RemotePaneLocationProvider,
                  progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
@@ -236,6 +242,7 @@ public final class RemoteEditUpload: Sendable {
             let before = work.url.appendingPathComponent("before")
             let current = try await RemoteEditSession.download(fs, path: session.path, entry: entry, to: before, in: work)
             let hash = SHA256.hash(data: bytes)
+            var publishedBytes = before
             if hash != current.hash {
                 guard current == expected else {
                     outcome.withLock { $0 = .conflict(current) }
@@ -244,7 +251,8 @@ public final class RemoteEditUpload: Sendable {
                 let saved = work.url.appendingPathComponent("saved")
                 try RemoteEditSession.write(bytes, to: saved, in: work)
                 try Task.checkCancellation()
-                let result = try await Self.$approvedEntry.withValue(current.entry) {
+                publishedBytes = saved
+                let result = try await Self.$active.withValue(self) {
                     try await Self.$replacing.withValue(before) {
                         try await StagedEntry.$delivering.withValue(work) {
                             try await fs.upload(from: saved, to: session.path, conflict: .replace) { update in
@@ -262,6 +270,19 @@ public final class RemoteEditUpload: Sendable {
             guard final.permissions == entry.permissions, final.size == nil || final.size == UInt64(bytes.count) else {
                 throw RemoteFileSystemError.conflict(session.path)
             }
+            // The previous READ could have finished on an unlinked file. Resolve the
+            // name independently after the listing, including when a retry was a no-op.
+            let matches: Bool
+            if let digest = try await fs.contentDigest(of: session.path) {
+                matches = try digest.matches(publishedBytes)
+            } else {
+                recovery.withLock { $0.readBackOnly = true }
+                matches = try await fs.content(of: session.path, equals: publishedBytes)
+            }
+            guard matches, try await RemoteEditSession.metadata(fs, path: session.path) == final else {
+                throw RemoteFileSystemError.conflict(session.path)
+            }
+            try Task.checkCancellation()
             outcome.withLock { $0 = .uploaded(.init(entry: final, hash: hash)) }
             return report(.completed)
         } catch is CancellationError {

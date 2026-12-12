@@ -286,7 +286,7 @@ public enum HelpCatalog {
                         "On FTP and FTPS, press Cmd+S and choose a local destination. The available FTP commands cannot guarantee private staging, preserve permissions, and prevent overwriting another writer’s changes."
                     ],
                     callouts: [
-                        HelpCallout(kind: .note, text: "During an SFTP save, the file name can briefly disappear while WS Commander sets the original aside. The editor checks the original again and verifies the uploaded contents and permissions before removing the backup.")
+                        HelpCallout(kind: .note, text: "During an SFTP save, the file name can briefly disappear while WS Commander sets the original aside. The editor checks the displaced file and verifies the uploaded contents and permissions. SFTP v3 cannot prevent another writer from changing either file after a check.")
                     ]
                 ),
                 HelpSection(
@@ -295,6 +295,8 @@ public enum HelpCatalog {
                     body: "If an upload fails or you remove it from the queue, keep the editor open and press Cmd+S to retry on the same connection. If you disconnected, use Save Copy… to keep your changes locally.",
                     bullets: [
                         "If another file takes the original name during an upload, leave it in place. Check the error for the backup path on the server.",
+                        "If the server cannot provide a current checksum, look for the backup path in the editor title bar. Each replacement keeps a hidden backup on the server. On close, the editor lists the backup paths and keeps a local copy of your latest save.",
+                        "Before removing a backup, compare it with the current file. Another writer may have continued saving to the original after it moved.",
                         "If you close the editor with changes still waiting for upload, note the local copy’s path in the alert. Open that file to recover your text.",
                         "To stop pending uploads when quitting, choose Keep Copies and Quit. The app shows the paths of the verified copies.",
                         "If the app cannot verify a local copy, it keeps your edits in memory and blocks quitting. Free disk space and choose Retry or save a copy from the open editor."

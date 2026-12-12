@@ -388,8 +388,21 @@ enum FileOpenRoutingSmoke {
         try wait("explicit remote overwrite") {
             (try? Data(contentsOf: remoteFile)) == Data("conflicting save".utf8) && window.subtitle.contains("Uploaded")
         }
+        try check(window.subtitle.contains("Remote backup at"), "Missing backup path for a server without digests.")
         editor.close()
         try wait("remote staging cleanup") { !FileManager.default.fileExists(atPath: staging.path) }
+        try wait("remote backup and local recovery notice") { mainWindow.attachedSheet != nil }
+        guard let notice = mainWindow.attachedSheet?.contentView,
+              let info = first(in: notice, matching: { (field: NSTextField) in field.stringValue.contains("Backups kept on the server") }),
+              let localLine = info.stringValue.components(separatedBy: "\n").first,
+              localLine.hasPrefix("Your local copy is at "), localLine.hasSuffix(".") else {
+            throw failure("Missing local and remote recovery paths.")
+        }
+        let localPath = String(localLine.dropFirst("Your local copy is at ".count).dropLast())
+        try check((try? Data(contentsOf: URL(fileURLWithPath: localPath))) == Data("conflicting save".utf8),
+                  "The readback-only server lost the editor recovery bytes.")
+        try check(info.stringValue.contains("/.ws-"), "Missing retained remote backup names.")
+        try dismissRecovery("OK")
         // A missing recovery directory and a substituted working file leave only the
         // in-memory save. Closing must keep it and a confirmed quit must still be vetoed.
         let recovery = directory.appendingPathComponent("unavailable")
