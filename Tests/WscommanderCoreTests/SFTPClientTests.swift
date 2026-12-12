@@ -146,6 +146,107 @@ final class SFTPClientTests: XCTestCase {
         XCTAssertEqual(URL(fileURLWithPath: canonicalDirectory).lastPathComponent, "sub")
     }
 
+    func testRemoteEditChecksDestinationAgainAfterSendingBytes() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (client, _) = try makeClient(root: root)
+        defer { Task { await client.disconnect() } }
+        let before = root.appendingPathComponent("before")
+        let destination = root.appendingPathComponent("document")
+        let saved = root.appendingPathComponent("saved")
+        try Data("original".utf8).write(to: before)
+        try Data("original".utf8).write(to: destination)
+        try Data("mine".utf8).write(to: saved)
+        let other = Data("external".utf8)
+        do {
+            _ = try await RemoteEditUpload.$replacing.withValue(before) {
+                try await client.upload(from: saved, to: destination.path, conflict: .replace) { _ in
+                    try? other.write(to: destination)
+                }
+            }
+            XCTFail("Published over a file changed while the upload was in flight")
+        } catch { }
+        XCTAssertEqual(try Data(contentsOf: destination), other)
+    }
+
+    func testRemoteEditRejectsChangeDuringStagedReadback() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let before = root.appendingPathComponent("before")
+        let destination = root.appendingPathComponent("document")
+        let saved = root.appendingPathComponent("saved")
+        try Data("original".utf8).write(to: before)
+        try Data("original".utf8).write(to: destination)
+        try Data("mine".utf8).write(to: saved)
+        let other = Data("external".utf8)
+        let transport = EditTransport(base: try makeTransport(root: root)) { stage in
+            try other.write(to: destination)
+        }
+        let client = SFTPClient(profile: makeProfile(root: root), transport: transport)
+        defer { Task { await client.disconnect() } }
+        do {
+            _ = try await RemoteEditUpload.$replacing.withValue(before) {
+                try await client.upload(from: saved, to: destination.path, conflict: .replace)
+            }
+            XCTFail("Published over a file changed during staged readback")
+        } catch { }
+        XCTAssertEqual(try Data(contentsOf: destination), other)
+    }
+
+    func testRemoteEditRefusesToSendBytesWithoutHandlePermissions() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appendingPathComponent("document")
+        let saved = root.appendingPathComponent("saved")
+        try Data("original".utf8).write(to: destination)
+        try Data("mine".utf8).write(to: saved)
+        let transport = EditTransport(base: try makeTransport(root: root), omitHandleAttributes: true) { _ in }
+        let client = SFTPClient(profile: makeProfile(root: root), transport: transport)
+        defer { Task { await client.disconnect() } }
+        do {
+            _ = try await RemoteEditUpload.$replacing.withValue(destination) {
+                try await client.upload(from: saved, to: destination.path, conflict: .replace)
+            }
+            XCTFail("Unverified permissions accepted")
+        } catch { }
+        let sent = await transport.sentBytes
+        XCTAssertFalse(sent)
+        XCTAssertEqual(try Data(contentsOf: destination), Data("original".utf8))
+    }
+
+    func testRemoteEditStagesPrivatelyAndPreservesMode() async throws {
+        for mode in [0o600, 0o755] {
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let destination = root.appendingPathComponent("document")
+            try Data("original".utf8).write(to: destination)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: destination.path)
+            let transport = EditTransport(base: try makeTransport(root: root)) { stage in
+                let attributes = try FileManager.default.attributesOfItem(atPath: stage)
+                XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+            }
+            let profile = makeProfile(root: root)
+            let client = SFTPClient(profile: profile, transport: transport)
+            defer { Task { await client.disconnect() } }
+            let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in client }
+            let location = PaneLocation.remote(profileID: profile.id, path: root.path)
+            let listing = try await provider.list(location)
+            let session = try await RemoteEditSession.open(XCTUnwrap(listing.entries.first), in: location,
+                                                           provider: provider, root: root)
+            defer { XCTAssertNil(session.cleanup()) }
+            let upload = RemoteEditUpload(session: session, expected: session.version, bytes: Data("mine".utf8))
+            let report = await PaneFileOperations(remote: provider).perform(upload.operation)
+            XCTAssertTrue(report.succeeded)
+            let backup = try XCTUnwrap(upload.retainedBackup)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: backup)), Data("original".utf8))
+            let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, mode)
+            XCTAssertEqual(try Data(contentsOf: destination), Data("mine".utf8))
+            let checked = await transport.checked
+            XCTAssertTrue(checked)
+        }
+    }
+
     func testPipelinedMultiChunkUploadAndDownloadAreByteIdentical() async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -438,6 +539,50 @@ final class SFTPClientTests: XCTestCase {
     }
 }
 
+
+/// Intercepts the first read OPEN of the file that the injected local server just staged.
+private actor EditTransport: SFTPByteTransport {
+    let base: SFTPProcessTransport
+    let onRead: @Sendable (String) throws -> Void
+    private var stage: String?
+    private let omitHandleAttributes: Bool
+    private var awaitingAttributes = false
+    private(set) var sentBytes = false
+    private(set) var checked = false
+    nonisolated var stderrText: String { base.stderrText }
+
+    init(base: SFTPProcessTransport, omitHandleAttributes: Bool = false,
+         onRead: @escaping @Sendable (String) throws -> Void) {
+        self.base = base
+        self.omitHandleAttributes = omitHandleAttributes
+        self.onRead = onRead
+    }
+
+    func start() async throws { try await base.start() }
+    func close() async { await base.close() }
+    func readPacket() async throws -> SFTPPacket {
+        let answer = try await base.readPacket()
+        if awaitingAttributes {
+            awaitingAttributes = false
+            return SFTPPacket(type: 105, id: answer.id, payload: Data(repeating: 0, count: 4))
+        }
+        return answer
+    }
+    func writePacket(_ packet: Data) async throws {
+        if packet[4] == 8, omitHandleAttributes { awaitingAttributes = true }
+        if packet[4] == 6 { sentBytes = true }
+        if packet[4] == 3 {
+            let length = packet[9..<13].reduce(0) { ($0 << 8) | Int($1) }
+            let path = String(decoding: packet[13..<(13 + length)], as: UTF8.self)
+            if packet[16 + length] & 2 != 0 { stage = path }
+            else if path == stage, !checked {
+                checked = true
+                try onRead(path)
+            }
+        }
+        try await base.writePacket(packet)
+    }
+}
 
 private final class AskpassSocketPathProbe: @unchecked Sendable {
     private let lock = NSLock()

@@ -122,7 +122,7 @@ final class PaneContextMenuLayoutTests: XCTestCase {
         XCTAssertEqual(commands(items(.entries(.singleFolder), .archive, [])), ["pane.open", "file.copy"])
         XCTAssertEqual(commands(items(.entries(.mixed(files: 2, folders: 1)), .archive, [])), ["pane.open", "file.copy"])
         XCTAssertEqual(commands(items(.entries(.singleFile), .remote, remoteCapabilities)), [
-            "pane.open", "file.inspect", "file.copy", "file.move", "file.rename", "file.trash", "file.createFolder"
+            "pane.open", "file.inspect", "file.edit", "file.copy", "file.move", "file.rename", "file.trash", "file.createFolder"
         ])
         XCTAssertEqual(commands(items(.entries(.singleFolder), .remote, remoteCapabilities)), [
             "pane.open", "file.copy", "file.move", "file.rename", "file.trash", "file.createFolder"

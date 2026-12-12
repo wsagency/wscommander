@@ -87,6 +87,24 @@ final class FTPClientTests: XCTestCase {
         XCTAssertEqual(dos[1].name, "file name.txt")
     }
 
+    func testRemoteEditNeverUsesSTORWithUnverifiedPermissions() async throws {
+        let server = try ScriptedFTPServer(files: ["/private": Data("original".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("edited".utf8).write(to: local)
+        defer { try? FileManager.default.removeItem(at: local) }
+        do {
+            _ = try await RemoteEditUpload.$replacing.withValue(local) {
+                try await client.upload(from: local, to: "/private", conflict: .replace)
+            }
+            XCTFail("FTP exposed an edit under server defaults")
+        } catch RemoteFileSystemError.permissionDenied { }
+        XCTAssertTrue(server.commands.isEmpty)
+    }
+
     func testLoginFeatureNegotiationAndMLSD() async throws {
         let server = try ScriptedFTPServer(files: ["/hello.txt": Data("hello".utf8)])
         let port = try await server.start()
