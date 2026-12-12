@@ -13206,6 +13206,39 @@ private func runCancelledFolderSizeSelectionSmoke(home: URL) throws {
         throw smokeError("Cancelling folder sizing left stale marked or visible bytes: \(pane.currentStatusText)")
     }
     print("SMOKE ASSERT PASS: cancelled folder sizing clears both marked and visible totals")
+
+    // Hold a background result that contains the first measurement before it
+    // reaches the pane. Restart and cancel while the displayed map is empty.
+    pane.sort = .locationAscending
+    try waitForSmokeCondition("Location sort did not settle.") { !pane.isPreparingVisibleRows }
+    pane.selectAllVisibleEntries()
+    let prepared = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    defer { release.signal() }
+    pane.prepareBackgroundRows = { input in
+        let rows = PaneVisibleRows.prepare(input)
+        if !input.recursiveSizes.isEmpty {
+            prepared.signal()
+            _ = release.wait(timeout: .now() + 10)
+        }
+        return rows
+    }
+    pane.toggleQuickLook()
+    var ready = false
+    try waitForSmokeCondition("The measured background result was not scheduled.") {
+        if !ready { ready = prepared.wait(timeout: .now()) == .success }
+        return ready
+    }
+    pane.toggleQuickLook()
+    pane.cancelRecursiveSizeCalculation(notifyStatus: true)
+    pane.selectGroup(pattern: "measured", selecting: false)
+    release.signal()
+    try waitForSmokeCondition("Cancelled background sizing did not settle.") { !pane.isPreparingVisibleRows }
+    pane.updateStatus()
+    guard pane.currentStatusText.contains("Selected \(remaining) of \(remaining)") else {
+        throw smokeError("An older background result restored a cancelled size: \(pane.currentStatusText)")
+    }
+    print("SMOKE ASSERT PASS: restarted sizing supersedes pending background measurements")
 }
 
 @MainActor

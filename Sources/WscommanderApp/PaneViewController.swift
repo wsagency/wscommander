@@ -31,6 +31,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var trackedSelectedRows = IndexSet()
     private var visibleRowsRequestID = UUID()
     private var visibleRowsTask: Task<PaneVisibleRowsResult, Never>?
+    var prepareBackgroundRows: @Sendable (PaneVisibleRowsInput) -> PaneVisibleRowsResult = { PaneVisibleRows.prepare($0) }
+    var isPreparingVisibleRows: Bool { visibleRowsTask != nil }
     private let volumeStatusAdapter = PaneVolumeStatusAdapter()
     private var listingModel: PaneListingModel!
     private var listingRequest: PaneListingRequest?
@@ -1297,7 +1299,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
         // Publish invalidated sizes together with the totals that use them. A later
         // mark change must subtract the same size that contributed to its snapshot.
-        if displayedRecursiveSizes != recursiveSizes {
+        // A pending preparation can still contain the previous sizes even
+        // when neither the displayed nor the new snapshot contains them.
+        if visibleRowsTask != nil || displayedRecursiveSizes != recursiveSizes {
             updateVisibleRows(origin: .ambient, showsProgress: false)
         }
         updateStatus()
@@ -2058,7 +2062,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             preserveInputOrder: branchViewAdapter.isActive
         )
         if !branchViewAdapter.isActive && (sourceEntries.count >= 1_000 || PaneVisibleRows.metadataSortColumn(for: sort) != nil) {
-            let task = Task.detached(priority: .userInitiated) { PaneVisibleRows.prepare(input) }
+            let prepare = prepareBackgroundRows
+            let task = Task.detached(priority: .userInitiated) { prepare(input) }
             visibleRowsTask = task
             if showsProgress { displayStatus(String(localized: "Preparing view…")) }
             Task { @MainActor [weak self] in
