@@ -122,6 +122,7 @@ final class RemoteSyncWindowController: NSWindowController, NSWindowDelegate, NS
         stack.addArrangedSubview(scroll)
         stack.addArrangedSubview(status)
         status.lineBreakMode = .byTruncatingMiddle
+        status.isSelectable = true
         status.setAccessibilityLabel(String(localized: "Synchronization summary"))
         status.setAccessibilityIdentifier("remote-sync-status")
         for view in [endpoints, scroll, status] { view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36).isActive = true }
@@ -251,7 +252,12 @@ final class RemoteSyncWindowController: NSWindowController, NSWindowDelegate, NS
             let totals = String.localizedStringWithFormat(String(localized: "Copied %lld of %lld selected · Unchanged or skipped %lld · Filtered %lld"),
                                                           copied, count, other, preview.filtered)
             if report.wasCancelled || copied != count {
-                message(String(localized: "Stopped. Check Operations and preview again.") + " " + totals)
+                let failure = report.items.lazy.compactMap { item -> String? in
+                    if case .failed(let reason) = item.outcome { return reason }
+                    return nil
+                }.first
+                message([failure, String(localized: "Stopped. Check Operations and preview again."), totals]
+                    .compactMap { $0 }.joined(separator: " "))
             } else { message(totals) }
         }
     }

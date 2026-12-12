@@ -279,6 +279,7 @@ public actor SFTPClient: RemoteFileSystem, RemoteSyncListing {
         } catch RemoteFileSystemError.notFound {
             existingAttributes = nil
         }
+        try RemoteSyncUpload.current?.validate()
         if review != nil && existingAttributes == nil { throw RemoteSyncError.changed }
         if let existingAttributes {
             if existingAttributes.isSymlink || existingAttributes.isDirectory {
@@ -1128,7 +1129,7 @@ public actor SFTPClient: RemoteFileSystem, RemoteSyncListing {
     /// What is compared before the staged file gets its name (`publish`):
     ///
     /// - *A name that was unused:* the server's digest of the staged name where it gives one,
-    ///   and nothing where it gives none. Nothing is read back, and nothing is replaced.
+    ///   or a read-back for a reviewed sync addition. Ordinary additions skip that read.
     /// - *A file that is replaced with `posix-rename`:* the server's digest, or, on a server
     ///   without one, the staged file read back and compared. Another client that swaps the
     ///   staged name during that read-back has its file put in the old file's place; that is
@@ -1151,6 +1152,7 @@ public actor SFTPClient: RemoteFileSystem, RemoteSyncListing {
         sentFrom localURL: URL
     ) async throws {
         func requirePermission() throws {
+            try RemoteSyncUpload.current?.validate()
             try OperationAuthority.current?.requireFileChanges()
             if replacingExisting { try OperationAuthority.confirmReplacement(of: destination) }
         }
@@ -1160,7 +1162,8 @@ public actor SFTPClient: RemoteFileSystem, RemoteSyncListing {
         // A reviewed sync always retains the old file, even on a POSIX-rename server.
         guard replacingExisting && (!supportsPosixRename || review != nil) else {
             try await publish(stagingPath, sentFrom: localURL, as: destination, usePosixOverwrite: replacingExisting,
-                              evidence: replacingExisting ? .digestOrReadBack : .digestIfOffered, before: requirePermission)
+                              evidence: replacingExisting || RemoteSyncUpload.current != nil ? .digestOrReadBack : .digestIfOffered,
+                              before: requirePermission)
             return
         }
         // What identifies the old file is recorded before it is renamed: without it the file
@@ -1180,6 +1183,7 @@ public actor SFTPClient: RemoteFileSystem, RemoteSyncListing {
                       setAside == review.digest, try await serverDigest(of: destination) == review.digest,
                       try SyncStamp.read(localURL, requireSingleLink: true) == review.stamp
                 else { throw RemoteSyncError.changed }
+                try requirePermission()
                 try Task.checkCancellation()
                 backupPath = review.backup
                 try await renameRemote(destination, to: backupPath)

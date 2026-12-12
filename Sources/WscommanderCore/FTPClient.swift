@@ -212,6 +212,7 @@ public actor FTPClient: RemoteFileSystem, RemoteSyncListing {
         } catch {
             throw Self.normalized(error, path: remotePath)
         }
+        try RemoteSyncUpload.current?.validate()
         if evidence != .unused {
             switch conflict {
             case .skip:
@@ -278,8 +279,9 @@ public actor FTPClient: RemoteFileSystem, RemoteSyncListing {
             // The staged name is only a name. An upload that was told to replace has the file
             // under it read back and compared now, on a server without digest commands: before
             // the lookups of the final name, so that those are not older than they have to be
-            // when the rename is sent. An upload to a name that must be unused reads nothing back.
-            let proof = try await proveStagedUpload(stagingPath, sentFrom: localURL, replacing: conflict == .replace)
+            // when the rename is sent. Reviewed additions require the same proof.
+            let proof = try await proveStagedUpload(stagingPath, sentFrom: localURL,
+                                                    replacing: conflict == .replace || RemoteSyncUpload.current != nil)
             let current = try await nameEvidence(for: path)
             try Self.requirePermission(replacing: conflict == .replace && current != .unused ? path : nil)
             if conflict != .replace {
@@ -855,6 +857,7 @@ public actor FTPClient: RemoteFileSystem, RemoteSyncListing {
     /// be allowed to change files, and with `key`, the Overwrite answer for the file the
     /// command replaces or removes must still hold when nobody gave it for that file.
     private static func requirePermission(replacing key: String? = nil) throws {
+        try RemoteSyncUpload.current?.validate()
         try OperationAuthority.current?.requireFileChanges()
         if let key { try OperationAuthority.confirmReplacement(of: key) }
     }

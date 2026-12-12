@@ -2974,11 +2974,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     /// `mayStart` (automation API operations) is asked again before the queue starts the operation,
     /// and `authority` before each later change the running operation makes.
     func run(_ operation: PaneOperation, presentsSummary: Bool = true, mayStart: (@Sendable () -> Bool)? = nil,
-             authority: OperationAuthority? = nil,
+             authority: OperationAuthority? = nil, notifyOnRemoval: Bool = false,
              refreshingOrigin: (pane: PaneViewController, tab: UUID, location: PaneLocation, selecting: String)? = nil,
              afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
         let operation = operation.withSettings(settingsCoordinator.settings.operations)
-        operationPresenter.run(operation, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
+        operationPresenter.run(operation, in: window, mayStart: mayStart, authority: authority,
+                               notifyOnRemoval: notifyOnRemoval,
+                               reportsInOperations: !presentsSummary && authority == nil) { [weak self] report in
             self?.finishPaneOperation(report, presentsSummary: presentsSummary, afterAutomationOperation: authority != nil,
                                       refreshingOrigin: refreshingOrigin, afterRefresh: afterRefresh)
         }

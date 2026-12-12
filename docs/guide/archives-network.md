@@ -58,8 +58,8 @@ Open a local folder in one pane and a connected SFTP, FTP, or FTPS folder in the
 
 - Enter a **Profile name** and click **Save profile** to reuse the pair. Open it from **Commands > Saved sync profiles**. Connect the same server profile before each review. The sync profile references the connection by ID. It stores no credentials and supports manual review only.
 - Set **Include**, **Exclude**, **Max bytes**, and **Include subfolders**. Separate patterns with `;`. Use `*.txt` for names, `photos/*.jpg` for paths, and `.git/` for folders.
-- Click **Preview**. Comparing files may read their contents over the network. FTP and FTPS require complete `MLSD` listings. Uploads also require the server to confirm unused names with `MLST` and `MLSD`.
-- Check the files to copy and any new parent folders. Click **Copy selected** and confirm. Use **Operations** to pause or cancel. If the run stops, check the completed items and preview again.
+- Click **Preview**. For downloads, if the server provides no checksum, WS Commander reads each included source file into temporary storage to calculate one. It verifies the copy against the preview before putting it in place. FTP and FTPS require complete `MLSD` listings. Uploads also require the server to confirm unused names with `MLST` and `MLSD`.
+- Check the files to copy and any new parent folders. Click **Copy selected** and confirm. Uploads use a temporary copy of one file at a time and verify the staged bytes on the server. Use **Operations** to pause or cancel. If the run stops, check the completed items and any recovery path shown in the review, then preview again.
 - Keep extra files on the destination. WS Commander skips links, incompatible types and unsupported replacements. Only SFTP servers that can verify both files by checksum support replacing a file on the server.
 
 > **Warning:** Avoid concurrent changes during a transfer. FTP cannot reserve a name between checking it and publishing a file. A replacement keeps the original in the same folder under the hidden name shown in **Previous file**. Press Shift+Cmd+. in Finder to see local backups.

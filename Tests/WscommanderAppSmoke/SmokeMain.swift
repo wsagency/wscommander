@@ -13809,6 +13809,27 @@ private extension AppKitSmoke {
         guard !apply.isEnabled, preview.isEnabled,
               status.stringValue == String(localized: "Connect the saved server profile, then preview again."),
               try SyncServices.store.profiles().isEmpty else { throw smokeFailure("Disconnected remote review must fail closed") }
+
+        // Exercise the same submission closure as Copy selected. A removed row never
+        // starts, so the owner needs an explicit cancellation to unlock the review.
+        let presenter = appDelegate.operationPresenter
+        guard let submit = appDelegate.utilityMenuController.runRemoteSync,
+              application.sendAction(NSSelectorFromString("pauseQueue:"), to: presenter, from: nil)
+        else { throw smokeFailure("Cannot pause remote review queue") }
+        defer { _ = application.sendAction(NSSelectorFromString("resumeQueue:"), to: presenter, from: nil) }
+        let operation = PaneOperation.copy([.remote(profileID: profile.profileID, path: "/offline")], to: .local(leftPath))
+        var responses: [PaneOperationReport] = []
+        submit(operation) { responses.append($0) }
+        guard presenter.automationOperations.contains(where: { $0.id == operation.id && $0.state == .queued })
+        else { throw smokeFailure("Missing queued remote review") }
+        let remove = NSButton()
+        remove.identifier = NSUserInterfaceItemIdentifier(operation.id.uuidString)
+        guard application.sendAction(NSSelectorFromString("removeQueuedOperation:"), to: presenter, from: remove)
+        else { throw smokeFailure("Cannot remove queued remote review") }
+        for _ in 0..<1000 where responses.isEmpty { await Task.yield() }
+        guard responses.count == 1, responses[0].wasCancelled, responses[0].items.isEmpty,
+              !presenter.automationOperations.contains(where: { $0.id == operation.id })
+        else { throw smokeFailure("Removed remote review did not settle once as cancelled") }
     }
 
     private func runSyncScheduleSmoke() async throws {

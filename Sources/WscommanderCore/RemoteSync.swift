@@ -18,6 +18,33 @@ struct RemoteSyncReplacement: Sendable {
     let backup: String
 }
 
+/// Private scratch space for a single preview read or reviewed upload. Never leave
+/// the bytes in the sync roots, or remove a file that took the temporary name.
+func withSyncScratch<T>(_ body: (StagedEntry.Workshop) async throws -> T) async throws -> T {
+    let workshop = try StagedEntry.Workshop(for: FileManager.default.temporaryDirectory.appendingPathComponent("payload"))
+    let result: T
+    do { result = try await body(workshop) }
+    catch { throw workshop.abandon(after: error) }
+    if let error = LocalFileOperations.discardingFolder(workshop.work, after: nil) { throw error }
+    return result
+}
+
+private extension RemoteSyncListing {
+    /// Listing metadata cannot distinguish two versions of equal length. Without a
+    /// server checksum, read the source once during review, retaining only its hash.
+    func sourceFingerprint(_ path: String, size: Int64?) async throws -> String {
+        try await withSyncScratch { workshop in
+            guard try await workshop.producing({
+                try await download(from: path, to: workshop.output, conflict: .fail, progress: { _ in })
+            }) == .completed else { throw RemoteSyncError.changed }
+            try workshop.work.require(workshop.output)
+            guard let stamp = try SyncStamp.read(workshop.output, hash: true, requireSingleLink: true),
+                  stamp.size == size, let digest = stamp.digest else { throw RemoteSyncError.changed }
+            return digest
+        }
+    }
+}
+
 public enum RemoteSyncError: Error, Equatable {
     case disconnected, incompleteListing, invalidProfile, unsafeName, changed
 }
@@ -53,15 +80,22 @@ public struct RemoteSyncProfile: Codable, Equatable, Sendable {
             && value.rangeOfCharacter(from: .controlCharacters) == nil
     }
 
+    static func reserved(_ name: String) -> Bool {
+        let folded = name.lowercased()
+        return folded == DirectorySync.historyName || DirectorySync.isStagingName(folded)
+            || folded.hasPrefix(RemoteSyncDirectory.backupPrefix)
+    }
+
     func validate() throws {
         guard Self.validName(profileID), !profileID.contains("@"), !profileID.contains(":"),
               maximumBytes ?? 0 >= 0,
               [localPath, remotePath].allSatisfy({ path in
                   path == RemotePaneLocationProvider.normalize(path)
                       && path.split(separator: "/").allSatisfy {
-                          Self.validName(String($0)) && $0.lowercased() != DirectorySync.historyName
+                          Self.validName(String($0)) && !Self.reserved(String($0))
                       }
-              }) else { throw RemoteSyncError.invalidProfile }
+              }), !local.resolvingSymlinksInPath().pathComponents.contains(where: Self.reserved)
+        else { throw RemoteSyncError.invalidProfile }
     }
 
     func validateStorage(_ store: SyncProfileStore) throws {
@@ -121,6 +155,7 @@ public struct RemoteSyncRow: Sendable {
     let local: SyncStamp?
     let remote: RemoteEntry?
     let digest: RemoteContentDigest?
+    let sourceFingerprint: String?
 }
 
 public struct RemoteSyncPreview: Sendable {
@@ -192,8 +227,7 @@ extension RemotePaneLocationProvider {
                     catch SyncFailure.hardLinkedTarget { unsupported = true }
                 }
                 let directory = entry?.isDirectory == true || stamp?.identity.directory == true
-                if name.lowercased() == DirectorySync.historyName || name.hasPrefix(RemoteSyncDirectory.backupPrefix)
-                    || DirectorySync.isStagingName(name) || exclude.matches(relative, directory: directory)
+                if RemoteSyncProfile.reserved(name) || exclude.matches(relative, directory: directory)
                     || max(stamp?.size ?? 0, entry?.transferPayloadSize ?? 0) > (profile.maximumBytes ?? .max) {
                     filtered += 1
                     continue
@@ -207,6 +241,7 @@ extension RemotePaneLocationProvider {
                 let targetPresent = upload ? entry != nil : stamp != nil
                 let mismatch = stamp != nil && entry != nil && entry?.isDirectory != stamp?.identity.directory
                 var digest: RemoteContentDigest?
+                var fingerprint: String?
                 let action: RemoteSyncRow.Action
                 if unsupported || mismatch || (!directory && entry != nil && entry?.transferPayloadSize == nil) {
                     action = .unsupported
@@ -219,17 +254,21 @@ extension RemotePaneLocationProvider {
                     try await visit(relative, local: stamp != nil, remote: entry != nil, included: subtree)
                     if !targetPresent && (subtree || rows.count > index) {
                         rows.insert(.init(path: relative, action: .createFolder, previousName: nil,
-                                          local: stamp, remote: entry, digest: nil), at: index)
+                                          local: stamp, remote: entry, digest: nil, sourceFingerprint: nil), at: index)
                     }
                     continue
                 } else {
                     if entry != nil { digest = try await fs.contentDigest(of: profile.remote(relative)) }
+                    if !upload && digest == nil {
+                        fingerprint = try await fs.sourceFingerprint(profile.remote(relative), size: entry?.transferPayloadSize)
+                    }
                     if !targetPresent {
                         action = .add
                     } else {
                         let same: Bool
                         if stamp?.size != entry?.transferPayloadSize { same = false }
                         else if let digest { same = try digest.matches(file) }
+                        else if let fingerprint { same = try FileChecksums.digest(file, algorithm: .blake3) == fingerprint }
                         else { same = try await fs.content(of: profile.remote(relative), equals: file) }
                         if same { action = .identical }
                         else if !upload { action = .replace }
@@ -237,10 +276,14 @@ extension RemotePaneLocationProvider {
                             action = .replace
                         } else { action = .cannotReplace }
                     }
+                    if upload && (action == .add || action == .replace) {
+                        fingerprint = try FileChecksums.digest(file, algorithm: .blake3)
+                        guard try SyncStamp.read(file, requireSingleLink: true) == stamp else { throw RemoteSyncError.changed }
+                    }
                 }
                 let backup = action == .replace ? RemoteSyncDirectory.backupName(for: name) : nil
                 rows.append(.init(path: relative, action: action, previousName: backup,
-                                  local: stamp, remote: entry, digest: digest))
+                                  local: stamp, remote: entry, digest: digest, sourceFingerprint: fingerprint))
             }
         }
         try await RemoteSyncDirectory.validateRoot(profile.remotePath, fs: fs)
