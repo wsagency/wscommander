@@ -121,8 +121,8 @@ public struct SyncRunner: Sendable {
             try authorize()
             let engine = DirectorySync()
             let plan = try engine.preview(profile, store: store)
-            guard plan.rows.allSatisfy({ row in
-                !row.replacesOrRemoves && !DirectorySync.isStagingName((row.path as NSString).lastPathComponent)
+            guard !plan.containsStaging, plan.rows.allSatisfy({ row in
+                !row.replacesOrRemoves
                     && row.category != .conflict && row.category != .incompatible
                     && row.category != .deletedLeft && row.category != .deletedRight && row.renamedFrom == nil
             }) else { throw SyncRunError.needsReview }

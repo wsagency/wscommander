@@ -33,7 +33,9 @@ struct SyncHistory: Sendable {
         }
     }
 
-    mutating func versionPath(folder: String, path: String, on device: dev_t, create: Bool) throws -> URL {
+    /// Only ENOENT below an unchanged base means an old record has already gone.
+    /// A substituted base, symlink, non-directory, other device or read error still aborts.
+    mutating func versionPath(folder: String, path: String, on device: dev_t, create: Bool) throws -> URL? {
         guard DirectorySync.validPath(path), DirectorySync.validPath(folder), !folder.contains("/"),
               UUID(uuidString: String(folder.suffix(36))) != nil else { throw SyncFailure.invalidProfile }
         try validate(on: device)
@@ -41,13 +43,21 @@ struct SyncHistory: Sendable {
             guard mkdir(base.path, 0o700) == 0 else { throw CorePOSIXError(code: errno, path: base.path) }
             identity = try SyncStamp.read(base)?.identity
         }
-        guard identity?.directory == true, identity?.device == device else { throw SyncFailure.unsafeHistory }
+        if !create && identity == nil { return nil }
+        guard var parent = identity, parent.directory, parent.device == device else { throw SyncFailure.unsafeHistory }
         var result = base
         for component in [folder] + path.split(separator: "/").dropLast().map(String.init) {
             result.appendPathComponent(component, isDirectory: true)
             if create && mkdir(result.path, 0o700) != 0 { throw CorePOSIXError(code: errno, path: result.path) }
-            guard let stamp = try SyncStamp.read(result), stamp.identity.directory,
-                  stamp.identity.device == device else { throw SyncFailure.changed(result.path) }
+            guard let stamp = try SyncStamp.read(result) else {
+                guard !create, try SyncStamp.read(result.deletingLastPathComponent())?.identity == parent else {
+                    throw SyncFailure.changed(result.path)
+                }
+                try validate(on: device)
+                return nil
+            }
+            guard stamp.identity.directory, stamp.identity.device == device else { throw SyncFailure.changed(result.path) }
+            parent = stamp.identity
         }
         return result.appendingPathComponent((path as NSString).lastPathComponent)
     }

@@ -462,6 +462,48 @@ final class SyncProfileTests: XCTestCase {
         XCTAssertEqual(try store.checkpoint(profile).versions.count, 2)
     }
 
+    func testMissingHistoryDoesNotBlockPruningButSubstitutionsStillDo() async throws {
+        for custom in [false, true] {
+            let folder = custom ? root.appendingPathComponent("custom") : right.appendingPathComponent(DirectorySync.historyName)
+            if custom { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false) }
+            profile = SyncProfile(name: "Prune", left: left, right: right)
+            profile.mode = .mirrorRight
+            profile.method = .content
+            profile.versionFolder = custom ? folder : nil
+            profile.maximumVersions = 1
+            try store.save(profile)
+            try write("first", "sub/file", in: right)
+            for value in ["second", "third", "fourth"] {
+                try write(value, "sub/file", in: left)
+                try await applyPreview()
+            }
+            let plan = try preview()
+            XCTAssertEqual(plan.expired.count, 2)
+            let missing = folder.appendingPathComponent(plan.expired[0].folder)
+            let parked = root.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.moveItem(at: missing, to: parked)
+            // Even a symlink to the original directory holds the expected file identity.
+            // It must never be treated as an already absent record or followed into Trash.
+            try FileManager.default.createSymbolicLink(at: missing, withDestinationURL: parked)
+            let bin = root.appendingPathComponent(UUID().uuidString)
+            let trash = DirectorySync { try FileManager.default.moveItem(at: $0, to: bin) }
+            do { try await trash.apply(plan, selecting: [], prune: true); XCTFail("followed a side-loaded history") }
+            catch SyncFailure.unsupported {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: bin.path))
+            XCTAssertEqual(try read("sub/file", in: parked), "second")
+            XCTAssertEqual(try store.checkpoint(profile).versions.count, 3)
+            try FileManager.default.removeItem(at: missing)
+            try await trash.apply(preview(), selecting: [], prune: true)
+            XCTAssertEqual(try String(contentsOf: bin, encoding: .utf8), "first")
+            XCTAssertEqual(try read("sub/file", in: parked), "second")
+            let remaining = try preview()
+            XCTAssertEqual(remaining.expiredVersions, 0)
+            XCTAssertEqual(remaining.state.versions.count, 1)
+            let kept = try XCTUnwrap(remaining.state.versions.first)
+            XCTAssertEqual(try read(kept.folder + "/sub/file", in: folder), "third")
+        }
+    }
+
     func testDestructivePoliciesRejectHardLinksAndChangedTargetsBeforeAnyWrite() async throws {
         profile.mode = .mirrorRight
         let guarded = DirectorySync { _ in XCTFail("trashed an unverified target") }
@@ -588,6 +630,42 @@ final class SyncProfileTests: XCTestCase {
             XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "old")
         }
         XCTAssertEqual(try read("file", in: right), "edited after swap")
+        for mode in SyncMode.allCases {
+            profile.mode = mode
+            try store.save(profile)
+            let plan = try preview()
+            XCTAssertEqual(plan.rows.map(\.path), ["file"], mode.rawValue)
+            XCTAssertTrue(plan.containsStaging)
+        }
+        profile.mode = .updateLeft
+        try store.save(profile)
+        try write("ordinary", "addition", in: right)
+        let result = await SyncRunner(store: store).run(name: profile.name)
+        XCTAssertEqual(result, .failure(.needsReview))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: left.path), ["file"])
+        let manual = try preview()
+        try await trash.apply(manual, selecting: Set(manual.rows.filter { !$0.replacesOrRemoves }.map(\.path)))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: left.path).sorted(), ["addition", "file"])
+    }
+
+    func testStagingProtectsAncestorsOnEitherSideAndLeavesSimilarNamesSelectable() async throws {
+        for (index, side) in [left, right].enumerated() {
+            let parent = "nested-\(index)"
+            let staged = parent + "/sub/.wsc-sync-" + UUID().uuidString
+            try write("private", staged + "/recovery", in: side)
+            try write("normal", ".wsc-sync-user-\(index).txt", in: side)
+            profile.mode = index == 0 ? .mirrorLeft : .mirrorRight
+            let plan = try preview()
+            XCTAssertTrue(plan.containsStaging)
+            XCTAssertFalse(plan.rows.contains { $0.path.hasPrefix(staged) })
+            for path in [parent, parent + "/sub"] {
+                XCTAssertEqual(plan.rows.first { $0.path == path }?.action, .skip)
+            }
+            XCTAssertTrue(plan.rows.contains { $0.path == ".wsc-sync-user-\(index).txt" })
+            let inside = SyncProfile(name: "Inside", left: side.appendingPathComponent(staged),
+                                     right: index == 0 ? right : left)
+            XCTAssertThrowsError(try engine.preview(inside, store: store))
+        }
     }
 
     func testPermanentOnlyRemovesConfirmedUnchangedTargets() async throws {

@@ -131,7 +131,9 @@ extension DirectorySync {
                 let versioning = old != nil && profile.recoveryPolicy == .versioning
                 let temporary = parent.appendingPathComponent(Self.stagingPrefix + UUID().uuidString)
                 if versioning {
-                    stage = try histories[side].versionPath(folder: folder, path: row.path, on: device, create: true)
+                    guard let path = try histories[side].versionPath(folder: folder, path: row.path, on: device, create: true)
+                    else { throw SyncFailure.unsafeHistory }
+                    stage = path
                 } else if old != nil {
                     // Preserve the leaf name in the Trash, even when replacing a file.
                     guard mkdir(temporary.path, 0o700) == 0 else { throw CorePOSIXError(code: errno, path: temporary.path) }
@@ -144,8 +146,8 @@ extension DirectorySync {
                       parentID.device == device else { throw SyncFailure.changed(stageParent.path) }
                 func checkStageParent() throws {
                     guard try SyncStamp.read(stageParent)?.identity == parentID else { throw SyncFailure.changed(stageParent.path) }
-                    if versioning {
-                        _ = try histories[side].versionPath(folder: folder, path: row.path, on: device, create: false)
+                    if versioning, try histories[side].versionPath(folder: folder, path: row.path, on: device, create: false) != stage {
+                        throw SyncFailure.changed(stage.path)
                     }
                 }
                 var stagedIdentity: StagedEntry.Identity?
@@ -254,9 +256,9 @@ extension DirectorySync {
                 let side = record.left ? 0 : 1
                 guard try SyncStamp.read(roots[side])?.identity == plan.roots[side],
                       !record.stamp.identity.directory else { throw SyncFailure.unsafeRoots }
-                let file = try histories[side].versionPath(folder: record.folder, path: record.path,
-                                                           on: plan.roots[side].device, create: false)
-                if let current = try SyncStamp.read(file) {
+                if let file = try histories[side].versionPath(folder: record.folder, path: record.path,
+                                                               on: plan.roots[side].device, create: false),
+                   let current = try SyncStamp.read(file) {
                     guard current == record.stamp else { throw SyncFailure.changed(file.path) }
                     try await trash(file, expected: record.stamp)
                 }

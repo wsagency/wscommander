@@ -64,6 +64,7 @@ public struct SyncPreview: Sendable {
 
     public var expiredVersions: Int { expired.count }
     let store: SyncProfileStore
+    let containsStaging: Bool
     let savedProfile: SyncStamp?
     let state: SyncCheckpoint
     let roots: [SyncIdentity]
@@ -101,12 +102,17 @@ private struct SyncPatterns {
 extension DirectorySync {
     static let historyName = ".wscommander-versions"
 
+    private static func isReserved(_ name: String) -> Bool {
+        let folded = name.lowercased()
+        return folded == historyName || isStagingName(folded)
+    }
+
     public func preview(_ profile: SyncProfile, store: SyncProfileStore) throws -> SyncPreview {
         try Task.checkCancellation()
         try profile.validate()
         guard !store.overlapsRoots(profile) else { throw SyncFailure.unsafeRoots }
         let roots = try [profile.left, profile.right].map { url -> SyncIdentity in
-            guard !url.resolvingSymlinksInPath().pathComponents.contains(where: { $0.lowercased() == Self.historyName }),
+            guard !url.resolvingSymlinksInPath().pathComponents.contains(where: Self.isReserved),
                   ProtectedLocations().refusal(for: url.path) == nil,
                   let stamp = try SyncStamp.read(url), stamp.identity.directory else { throw SyncFailure.unsafeRoots }
             return stamp.identity
@@ -117,6 +123,7 @@ extension DirectorySync {
         let savedProfile = try store.checkSavedDestinations(profile, roots: roots, history: histories[0].customFolder)
         let include = SyncPatterns(profile.include), exclude = SyncPatterns(profile.exclude)
         var entries: [String: SyncPair] = [:]
+        var containsStaging = false
         var ignored = Set<String>()
         var protectedFolders = Set<String>()
         var spellings: [String: String] = [:]
@@ -134,7 +141,13 @@ extension DirectorySync {
             for url in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
                 try Task.checkCancellation()
                 let path = prefix + url.lastPathComponent
-                if url.lastPathComponent.lowercased() == Self.historyName { protectAncestors(path); continue }
+                // A failed rollback can leave the only copy of a displaced file here.
+                // Neither side may propagate the subtree or remove a containing directory.
+                if Self.isReserved(url.lastPathComponent) {
+                    if url.lastPathComponent.lowercased() != Self.historyName { containsStaging = true }
+                    protectAncestors(path)
+                    continue
+                }
                 if let old = spellings[path.lowercased()], !old.utf8.elementsEqual(path.utf8) {
                     throw SyncFailure.unsupported(path)
                 }
@@ -265,7 +278,8 @@ extension DirectorySync {
         let vanished = try Set(state.common.keys.filter { path in
             try Task.checkCancellation()
             guard entries[path] == nil, !ignored.contains(path), !contestedNames.contains(path),
-                  Self.validPath(path) else { return false }
+                  Self.validPath(path), !path.split(separator: "/").contains(where: { Self.isReserved(String($0)) })
+            else { return false }
             return try [profile.left, profile.right].allSatisfy { root in
                 var ancestor = root
                 for part in path.split(separator: "/") {
@@ -279,8 +293,8 @@ extension DirectorySync {
         let records = state.versions.filter {
             profile.recoveryPolicy == .versioning && $0.customFolder == histories[$0.left ? 0 : 1].customFolder
         }
-        return SyncPreview(profile: profile, rows: rows, store: store, savedProfile: savedProfile, state: state, roots: roots,
-                           histories: histories, entries: entries,
+        return SyncPreview(profile: profile, rows: rows, store: store, containsStaging: containsStaging,
+                           savedProfile: savedProfile, state: state, roots: roots, histories: histories, entries: entries,
                            expired: SyncVersion.expired(records, profile: profile, now: Date()), vanished: vanished)
     }
 
