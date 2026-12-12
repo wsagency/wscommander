@@ -302,6 +302,26 @@ final class APFSClonePlanTests: XCTestCase {
         }
     }
 
+    func testRetainedOriginalHasRecoveryPathAndNeutralInstructions() throws {
+        let original = try info(second)
+        let plan = try APFSClonePlan(groups: DuplicateFinder.find(in: [root]).groups, selected: [first, second],
+                                     recoveryMessage: "Inspect both versions")
+        var changed = false
+        let report = plan.perform(trash: trash, finalReadCheckpoint: {
+            guard !changed else { return }
+            changed = true
+            do { try Data("edited clone".utf8).write(to: self.second) }
+            catch { XCTFail("Could not edit the clone") }
+        }, progress: { _ in })
+        guard case .partialOutput(let url?, let message) = report.items.first?.outcome else {
+            return XCTFail("Missing retained original")
+        }
+        XCTAssertEqual(message, "Inspect both versions")
+        XCTAssertEqual(try info(url).st_ino, original.st_ino)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        XCTAssertEqual(try Data(contentsOf: second), Data("edited clone".utf8))
+    }
+
     func testUnavailableTrashFailsWithoutReplacingTheOriginal() throws {
         let original = try info(second)
         try FileManager.default.removeItem(at: trash.directory)

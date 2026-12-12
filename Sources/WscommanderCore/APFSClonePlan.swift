@@ -47,7 +47,11 @@ public struct APFSClonePlan: Sendable {
     public let pairs: [Pair]
     public var estimatedBytes: UInt64 { pairs.reduce(0) { $0 + $1.estimatedBytes } }
 
-    public init(groups: [DuplicateGroup], selected: Set<URL>) throws {
+    private let recoveryMessage: String
+
+    public init(groups: [DuplicateGroup], selected: Set<URL>,
+                recoveryMessage: String = "Check the item at the recovery path for changes before removing it.") throws {
+        self.recoveryMessage = recoveryMessage
         var planned: [Pair] = []
         var seen = Set<StagedEntry.Identity>()
         for group in groups {
@@ -425,7 +429,7 @@ public struct APFSClonePlan: Sendable {
             } catch is CancellationError {
                 outcome = .cancelled
             } catch let error as Retained {
-                outcome = .partialOutput(error.url, StagedEntry.kept(at: error.url.path))
+                outcome = .partialOutput(error.url, recoveryMessage)
             } catch {
                 outcome = .failed(error.localizedDescription)
             }

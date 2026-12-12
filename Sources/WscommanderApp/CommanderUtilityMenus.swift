@@ -1006,7 +1006,10 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
         summary.setAccessibilityIdentifier("utility-duplicate-summary")
         setBusy(true)
         summary.stringValue = String(localized: "Checking APFS files…")
-        let task = Task.detached(priority: .userInitiated) { try APFSClonePlan(groups: groups, selected: selection) }
+        let recoveryMessage = String(localized: "Check the item at the recovery path for changes before removing it.")
+        let task = Task.detached(priority: .userInitiated) {
+            try APFSClonePlan(groups: groups, selected: selection, recoveryMessage: recoveryMessage)
+        }
         preview = task
         Task { [weak self] in
             let plan = try? await task.value
