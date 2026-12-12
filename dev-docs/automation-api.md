@@ -110,6 +110,7 @@ Every command that can create, change, move, rename, link, trash, or delete anyt
 |---|---|
 | `file.copy` | `operation.copy` (`copy`) |
 | `file.move` | `operation.move` (`move`) |
+| `file.getInfo` | `file.info` (`get_file_info`) for read-only inspection. The inspector can rename items and change flags. |
 | `file.rename`, `file.renameInPlace` | `operation.rename` (`rename`) |
 | `file.createFolder` | `operation.mkdir` (`create_directory`) |
 | `archive.pack` | `operation.pack` (`pack`) |

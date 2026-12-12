@@ -132,7 +132,7 @@ final class LocalizationCatalogTests: XCTestCase {
             .standardizedFileURL
         let files = [
             "SettingsWindowController.swift", "KeyboardSettingsWindowController.swift", "CommandPaletteWindowController.swift",
-            "SearchWindowController.swift", "FileInspectorWindowController.swift", "BatchRenameWindowController.swift",
+            "SearchWindowController.swift", "FileInspectorWindowController.swift", "GetInfoWindowController.swift", "BatchRenameWindowController.swift",
             "CommanderUtilityMenus.swift", "HotlistControllers.swift", "NetworkConnectionWindowController.swift",
             "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift", "CommandLineBarViewController.swift",
             "UserCommandBarViewController.swift", "ExternalOpenHandling.swift", "TextEditorWindowController.swift",
@@ -236,7 +236,7 @@ final class LocalizationCatalogTests: XCTestCase {
         let coreDirectory = testDirectory.appendingPathComponent("../../Sources/WscommanderCore").standardizedFileURL
         let appFiles = [
             "SettingsWindowController.swift", "KeyboardSettingsWindowController.swift", "CommandPaletteWindowController.swift",
-            "CommandDispatcher.swift", "CommandMenuBuilder.swift", "SearchWindowController.swift", "FileInspectorWindowController.swift",
+            "CommandDispatcher.swift", "CommandMenuBuilder.swift", "SearchWindowController.swift", "FileInspectorWindowController.swift", "GetInfoWindowController.swift",
             "BatchRenameWindowController.swift", "CommanderUtilityMenus.swift", "HotlistControllers.swift",
             "NetworkConnectionWindowController.swift", "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift",
             "CommandLineBarViewController.swift", "UserCommandBarViewController.swift", "ExternalOpenHandling.swift",

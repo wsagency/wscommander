@@ -392,7 +392,7 @@ public enum AutomationCommandPolicy: String, Sendable {
     static let fileChangingCommands: Set<String> = Set(dedicatedTools.keys).union([
         "file.downloadNow", "file.removeDownload", "file.newTextFile",
         "file.cutClipboard", "file.copyClipboard", "file.pasteClipboard", "file.pasteMove",
-        "file.batchRename", "file.undoLastBatchRename",
+        "file.getInfo", "file.batchRename", "file.undoLastBatchRename",
         "utility.splitFile", "utility.combineFiles", "utility.encodeFile", "utility.decodeFile",
         "utility.createChecksums", "utility.verifyChecksums", "utility.compareContent",
         "utility.changeAttributes", "utility.createSymbolicLink", "utility.createHardLink",

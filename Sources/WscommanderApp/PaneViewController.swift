@@ -458,6 +458,17 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         cachedLocalVolumeNames = names
     }
 
+    func infoLocation(for entry: PaneEntry) -> String {
+        let location = locationDisplay(for: entry).text
+        switch entry.reference {
+        case .local(let url):
+            if MountedVolume.containing(url, among: cachedMountedVolumes)?.isLocal == false { return location }
+            return String(localized: "Local") + " · " + location
+        case .archive: return String(localized: "Archive") + " · " + location
+        case .remote: return location
+        }
+    }
+
     private func locationDisplay(for entry: PaneEntry) -> PaneEntryLocationDisplay {
         let remoteProfile: RemoteConnectionProfile?
         if case .remote(let profileID, _) = entry.reference {

@@ -13,6 +13,7 @@ extension AppDelegate {
         dispatcher.register("file.renameInPlace") { [weak self] _ in self?.renameSelection() }
         dispatcher.register("file.batchRename") { [weak self] sender in self?.batchRenameSelection(sender) }
         dispatcher.register("file.undoLastBatchRename") { [weak self] _ in self?.undoLastMultiRename(nil) }
+        dispatcher.register("file.getInfo") { [weak self] _ in self?.showGetInfo() }
         dispatcher.register("file.inspect") { [weak self] _ in self?.inspectSelectedFile(nil) }
         dispatcher.register("file.downloadNow") { [weak self] _ in self?.downloadSelectedUbiquitousItems() }
         dispatcher.register("file.removeDownload") { [weak self] _ in self?.removeSelectedUbiquitousDownloads() }

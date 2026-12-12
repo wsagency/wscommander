@@ -230,6 +230,17 @@ public enum HelpCatalog {
                     ]
                 ),
                 HelpSection(
+                    heading: "Inspect files and folders",
+                    anchor: "inspect-files-and-folders",
+                    body: "Select one or more items and press Cmd+I, or right-click the selection and choose Get Info. The window shows the selection as it was when you opened it.",
+                    bullets: [
+                        "For local folders, wait for the total size and item count. Close the window to stop counting.",
+                        "For one local file, choose SHA-256, BLAKE3, or CRC-32 and click Calculate.",
+                        "To rename a writable local item, edit its name and click Rename. The Locked and Hidden checkboxes change the item immediately.",
+                        "For archive and remote entries, you can inspect the listing details without downloading the files."
+                    ]
+                ),
+                HelpSection(
                     heading: "Size folders and open Branch View or Quick View",
                     anchor: "size-folders-and-open-branch-view-or-quick-view",
                     body: "Select local folders, with or without files, and press Space to calculate their total sizes in parallel. A progress spinner and the bytes counted so far appear in the Size column and in the status bar.",
@@ -490,6 +501,7 @@ public enum HelpCatalog {
                     anchor: "default-shortcuts",
                     body: "These shortcuts are the defaults of the Total Commander preset. Your own bindings can differ if you chose another preset or recorded custom shortcuts.",
                     bullets: [
+                        "Cmd+I opens File > Get Info for one or more items.",
                         "F3 inspects the selected file in Lister, and F4 edits it.",
                         "F5 copies the selection to the other pane, and F6 moves it.",
                         "F7 creates a folder, and F8 moves the selection to the Trash.",

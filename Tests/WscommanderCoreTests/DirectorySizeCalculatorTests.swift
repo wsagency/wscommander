@@ -54,6 +54,17 @@ final class DirectorySizeCalculatorTests: XCTestCase {
             withDestinationURL: outsideFile
         )
 
+        let summary = try XCTUnwrap(DirectorySizeCalculator.recursiveSummary(of: root))
+        XCTAssertEqual(summary.bytes, 425)
+        XCTAssertEqual(summary.itemCount, 6)
+        XCTAssertFalse(summary.incomplete)
+        var fileA = stat(), fileB = stat()
+        XCTAssertEqual(lstat(root.appendingPathComponent("a.bin").path, &fileA), 0)
+        XCTAssertEqual(lstat(sub.appendingPathComponent("b.bin").path, &fileB), 0)
+        XCTAssertEqual(summary.allocated, (fileA.st_blocks + fileB.st_blocks) * 512)
+        XCTAssertNil(DirectorySizeCalculator.recursiveSummary(of: root, isCancelled: { true }))
+        XCTAssertTrue(DirectorySizeCalculator.recursiveSummary(of: root.appendingPathComponent("loop-link"))?.incomplete == true)
+
         var reported: [Int64] = []
         let totalWithFileLink = DirectorySizeCalculator.recursiveSize(
             of: root,

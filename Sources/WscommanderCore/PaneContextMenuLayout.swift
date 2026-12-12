@@ -67,7 +67,7 @@ public enum PaneContextMenuTitle: Equatable, Sendable {
 public enum PaneContextMenuLayout {
     static let entryItems: [PaneContextMenuItem] = [
         .command("pane.open"), .openWith, .separator,
-        .command("file.inspect"), .command("file.edit"), .command("view.quickLook"), .separator,
+        .command("file.getInfo"), .command("file.inspect"), .command("file.edit"), .command("view.quickLook"), .separator,
         .command("file.copy"), .command("file.move"), .command("file.rename"), .command("file.batchRename"),
         .command("file.trash"), .separator,
         .command("archive.pack"), .separator,

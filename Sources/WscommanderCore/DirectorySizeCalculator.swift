@@ -37,6 +37,25 @@ public enum DirectorySizeCalculator {
         progressIntervalNanoseconds: UInt64 = 150_000_000,
         onProgress: ((Int64) -> Void)? = nil
     ) -> Int64? {
+        scan(url, includeAllocation: false, isCancelled: isCancelled,
+             progressIntervalNanoseconds: progressIntervalNanoseconds, onProgress: onProgress)?.bytes
+    }
+
+    public struct Summary: Sendable {
+        public fileprivate(set) var bytes: Int64 = 0
+        public fileprivate(set) var allocated: Int64 = 0
+        public fileprivate(set) var itemCount = 0
+        public fileprivate(set) var incomplete = false
+    }
+
+    /// The inspector needs allocation and descendant count in the same pass. Keep the
+    /// pane's Space shortcut on the cheaper data-length-only request.
+    public static func recursiveSummary(of url: URL, isCancelled: () -> Bool = { false }) -> Summary? {
+        scan(url, includeAllocation: true, isCancelled: isCancelled, progressIntervalNanoseconds: 0, onProgress: nil)
+    }
+
+    private static func scan(_ url: URL, includeAllocation: Bool, isCancelled: () -> Bool,
+                             progressIntervalNanoseconds: UInt64, onProgress: ((Int64) -> Void)?) -> Summary? {
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bulkBufferSize, alignment: 16)
         defer { buffer.deallocate() }
 
@@ -48,8 +67,10 @@ public enum DirectorySizeCalculator {
             | UInt32(ATTR_CMN_ERROR)
         attributes.fileattr = UInt32(ATTR_FILE_DATALENGTH)
 
+        if includeAllocation { attributes.fileattr |= UInt32(ATTR_FILE_ALLOCSIZE) }
+
         var stack: [(path: String, isRoot: Bool)] = [(url.standardizedFileURL.path, true)]
-        var total: Int64 = 0
+        var result = Summary()
         var lastReportedTotal: Int64 = -1
         var lastReportTime = DispatchTime.now().uptimeNanoseconds
 
@@ -65,12 +86,10 @@ public enum DirectorySizeCalculator {
 
         while let current = stack.popLast() {
             if isCancelled() { return nil }
-            let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (current.isRoot ? 0 : O_NOFOLLOW)
+            let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (current.isRoot && !includeAllocation ? 0 : O_NOFOLLOW)
             let fd = current.path.withCString { Darwin.open($0, flags) }
             if fd < 0 {
-                if current.isRoot {
-                    return isCancelled() ? nil : 0
-                }
+                result.incomplete = true
                 continue
             }
 
@@ -88,6 +107,8 @@ public enum DirectorySizeCalculator {
                     if err == EINTR { continue }
                     if firstBatch && (err == ENOTSUP || err == EINVAL || err == EOPNOTSUPP) {
                         needsFallback = true
+                    } else {
+                        result.incomplete = true
                     }
                     break drainLoop
                 }
@@ -103,6 +124,7 @@ public enum DirectorySizeCalculator {
                     let recordLength = Int(cursor.loadUnaligned(as: UInt32.self))
                     guard recordLength >= MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size,
                           recordLength <= bulkBufferSize else {
+                        result.incomplete = true
                         break drainLoop
                     }
                     let recordEnd = cursor.advanced(by: recordLength)
@@ -120,6 +142,7 @@ public enum DirectorySizeCalculator {
                         let nameStart = field.advanced(by: Int(reference.attr_dataoffset))
                         let nameLength = Int(reference.attr_length)
                         guard nameLength > 0, nameStart >= field, nameStart.advanced(by: nameLength) <= recordEnd else {
+                            result.incomplete = true
                             break drainLoop
                         }
                         let bytes = UnsafeBufferPointer(
@@ -137,12 +160,16 @@ public enum DirectorySizeCalculator {
                         entryError = field.loadUnaligned(as: Int32.self)
                         field = field.advanced(by: MemoryLayout<Int32>.size)
                     }
+                    let hasAllocation = returned.fileattr & UInt32(ATTR_FILE_ALLOCSIZE) != 0
+                    let allocation = hasAllocation ? field.loadUnaligned(as: off_t.self) : 0
+                    if hasAllocation { field = field.advanced(by: MemoryLayout<off_t>.size) }
                     let hasSize = (returned.fileattr & UInt32(ATTR_FILE_DATALENGTH)) != 0
                     if hasSize {
                         size = field.loadUnaligned(as: off_t.self)
                         field = field.advanced(by: MemoryLayout<off_t>.size)
                     }
                     guard field <= recordEnd, let name = entryName else {
+                        result.incomplete = true
                         break drainLoop
                     }
                     if name == "." || name == ".." {
@@ -150,39 +177,26 @@ public enum DirectorySizeCalculator {
                         continue
                     }
 
+                    result.itemCount += 1
                     let childPath = current.path == "/" ? "/\(name)" : "\(current.path)/\(name)"
-                    if entryError != 0 || (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) == 0 {
+                    if entryError != 0 || (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) == 0
+                        || (objectType == VREG.rawValue && (!hasSize || (includeAllocation && !hasAllocation))) {
                         var st = stat()
-                        if childPath.withCString({ Darwin.lstat($0, &st) }) == 0 {
-                            let mode = st.st_mode & S_IFMT
-                            if mode == S_IFDIR {
-                                stack.append((childPath, false))
-                            } else if mode == S_IFREG {
-                                addSaturated(Int64(clamping: st.st_size), to: &total)
-                                reportProgress(total)
-                            }
-                        }
-                    } else {
-                        switch objectType {
-                        case VLNK.rawValue:
-                            break
-                        case VDIR.rawValue:
+                        if Darwin.lstat(childPath, &st) != 0 {
+                            result.incomplete = true
+                        } else if st.st_mode & S_IFMT == S_IFDIR {
                             stack.append((childPath, false))
-                        case VREG.rawValue:
-                            if hasSize {
-                                addSaturated(size, to: &total)
-                                reportProgress(total)
-                            } else {
-                                var st = stat()
-                                if childPath.withCString({ Darwin.lstat($0, &st) }) == 0,
-                                   (st.st_mode & S_IFMT) == S_IFREG {
-                                    addSaturated(Int64(clamping: st.st_size), to: &total)
-                                    reportProgress(total)
-                                }
-                            }
-                        default:
-                            break
+                        } else if st.st_mode & S_IFMT == S_IFREG {
+                            addSaturated(st.st_size, to: &result.bytes)
+                            addSaturated(st.st_blocks * 512, to: &result.allocated)
+                            reportProgress(result.bytes)
                         }
+                    } else if objectType == VDIR.rawValue {
+                        stack.append((childPath, false))
+                    } else if objectType == VREG.rawValue {
+                        addSaturated(size, to: &result.bytes)
+                        addSaturated(allocation, to: &result.allocated)
+                        reportProgress(result.bytes)
                     }
                     cursor = recordEnd
                 }
@@ -193,7 +207,8 @@ public enum DirectorySizeCalculator {
             if needsFallback {
                 guard enumerateSubtreeFallback(
                     at: URL(fileURLWithPath: current.path, isDirectory: true),
-                    total: &total,
+                    result: &result,
+                    includeAllocation: includeAllocation,
                     isCancelled: isCancelled,
                     reportProgress: reportProgress
                 ) else {
@@ -202,7 +217,7 @@ public enum DirectorySizeCalculator {
             }
         }
 
-        return isCancelled() ? nil : total
+        return isCancelled() ? nil : result
     }
 
     private static func addSaturated(_ bytes: Int64, to total: inout Int64) {
@@ -213,28 +228,38 @@ public enum DirectorySizeCalculator {
 
     private static func enumerateSubtreeFallback(
         at url: URL,
-        total: inout Int64,
+        result: inout Summary,
+        includeAllocation: Bool,
         isCancelled: () -> Bool,
         reportProgress: (Int64) -> Void
     ) -> Bool {
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        var keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        if includeAllocation { keys.insert(.totalFileAllocatedSizeKey) }
+        var incomplete = false
+        defer { if incomplete { result.incomplete = true } }
         guard let enumerator = FileManager.default.enumerator(
             at: url,
             includingPropertiesForKeys: Array(keys),
-            options: []
+            options: [], errorHandler: { _, _ in incomplete = true; return true }
         ) else {
+            incomplete = true
             return !isCancelled()
         }
         while let item = enumerator.nextObject() as? URL {
             if isCancelled() { return false }
-            guard let values = try? item.resourceValues(forKeys: keys) else { continue }
+            result.itemCount += 1
+            guard let values = try? item.resourceValues(forKeys: keys) else { incomplete = true; continue }
             if values.isSymbolicLink == true {
                 enumerator.skipDescendants()
                 continue
             }
             guard values.isDirectory != true else { continue }
-            addSaturated(Int64(values.fileSize ?? 0), to: &total)
-            reportProgress(total)
+            addSaturated(Int64(values.fileSize ?? 0), to: &result.bytes)
+            if includeAllocation {
+                addSaturated(Int64(values.totalFileAllocatedSize ?? 0), to: &result.allocated)
+                if values.fileSize == nil || values.totalFileAllocatedSize == nil { incomplete = true }
+            }
+            reportProgress(result.bytes)
         }
         return !isCancelled()
     }

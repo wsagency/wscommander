@@ -66,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private weak var networkVolumesPane: PaneViewController?
     private var isWorkspaceClosed = false
     var networkUnmountInProgress = false
+    var getInfoWindowController: GetInfoWindowController?
     var fileInspectorWindowController: FileInspectorWindowController?
     private var inspectorStagingURL: URL?
     private var inspectorStagingRoots: Set<URL> = []
@@ -416,6 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === window else { return }
+        getInfoWindowController?.close()
         closeNetworkWindows()
         persistWorkspace()
     }
@@ -2679,7 +2681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func finishInteractiveRename(_ report: PaneOperationReport, tab: UUID, location: PaneLocation) {
+    func finishInteractiveRename(_ report: PaneOperationReport, tab: UUID, location: PaneLocation) {
         guard let item = report.items.first else { return }
         let panes = [leftPane, rightPane].compactMap { $0 }
         let origin = panes.first { $0.showsRenameOrigin(tab: tab, location: location) }

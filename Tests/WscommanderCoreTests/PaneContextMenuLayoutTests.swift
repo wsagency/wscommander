@@ -32,7 +32,7 @@ final class PaneContextMenuLayoutTests: XCTestCase {
         XCTAssertEqual(menu[1], .openWith)
         XCTAssertTrue(menu.contains(.share))
         XCTAssertEqual(commands(menu), [
-            "pane.open", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
+            "pane.open", "file.getInfo", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
             "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"
         ])
     }
@@ -68,7 +68,7 @@ final class PaneContextMenuLayoutTests: XCTestCase {
     func testSingleFolderHidesViewEditAndOpenWithButKeepsRename() {
         XCTAssertEqual(items(.entries(.singleFolder), .local, .localWritable), [
             .command("pane.open"), .separator,
-            .command("view.quickLook"), .separator,
+            .command("file.getInfo"), .command("view.quickLook"), .separator,
             .command("file.copy"), .command("file.move"), .command("file.rename"), .command("file.trash"), .separator,
             .command("archive.pack"), .separator,
             .command("mark.copyPaths"), .command("file.revealFinder"), .share, .separator,
@@ -81,7 +81,7 @@ final class PaneContextMenuLayoutTests: XCTestCase {
         XCTAssertEqual(menu[1], .openWith)
         XCTAssertTrue(menu.contains(.share))
         XCTAssertEqual(commands(menu), [
-            "pane.open", "view.quickLook", "file.copy", "file.move", "file.batchRename", "file.trash",
+            "pane.open", "file.getInfo", "view.quickLook", "file.copy", "file.move", "file.batchRename", "file.trash",
             "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"
         ])
     }
@@ -92,7 +92,7 @@ final class PaneContextMenuLayoutTests: XCTestCase {
             XCTAssertFalse(menu.contains(.openWith), "\(selection)")
             XCTAssertTrue(menu.contains(.share), "\(selection)")
             XCTAssertEqual(commands(menu), [
-                "pane.open", "view.quickLook", "file.copy", "file.move", "file.batchRename", "file.trash",
+                "pane.open", "file.getInfo", "view.quickLook", "file.copy", "file.move", "file.batchRename", "file.trash",
                 "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"
             ], "\(selection)")
         }
@@ -119,18 +119,18 @@ final class PaneContextMenuLayoutTests: XCTestCase {
     }
 
     func testArchiveAndRemoteMenusPerSelection() {
-        XCTAssertEqual(commands(items(.entries(.singleFolder), .archive, [])), ["pane.open", "file.copy"])
-        XCTAssertEqual(commands(items(.entries(.mixed(files: 2, folders: 1)), .archive, [])), ["pane.open", "file.copy"])
+        XCTAssertEqual(commands(items(.entries(.singleFolder), .archive, [])), ["pane.open", "file.getInfo", "file.copy"])
+        XCTAssertEqual(commands(items(.entries(.mixed(files: 2, folders: 1)), .archive, [])), ["pane.open", "file.getInfo", "file.copy"])
         XCTAssertEqual(commands(items(.entries(.singleFile), .remote, remoteCapabilities)), [
-            "pane.open", "file.inspect", "file.copy", "file.move", "file.rename", "file.trash", "file.createFolder"
+            "pane.open", "file.getInfo", "file.inspect", "file.copy", "file.move", "file.rename", "file.trash", "file.createFolder"
         ])
         XCTAssertEqual(commands(items(.entries(.singleFolder), .remote, remoteCapabilities)), [
-            "pane.open", "file.copy", "file.move", "file.rename", "file.trash", "file.createFolder"
+            "pane.open", "file.getInfo", "file.copy", "file.move", "file.rename", "file.trash", "file.createFolder"
         ])
         // Batch Rename is local-only, so a remote multi-selection offers no rename at all.
         for selection in [PaneContextMenuSelection.files(3), .folders(2), .mixed(files: 2, folders: 1)] {
             XCTAssertEqual(commands(items(.entries(selection), .remote, remoteCapabilities)), [
-                "pane.open", "file.copy", "file.move", "file.trash", "file.createFolder"
+                "pane.open", "file.getInfo", "file.copy", "file.move", "file.trash", "file.createFolder"
             ], "\(selection)")
         }
     }
@@ -153,7 +153,7 @@ final class PaneContextMenuLayoutTests: XCTestCase {
         let menu = items(.entries(.singleFile), .archive, [])
         XCTAssertFalse(menu.contains(.openWith))
         XCTAssertFalse(menu.contains(.share))
-        XCTAssertEqual(commands(menu), ["pane.open", "file.inspect", "file.copy"])
+        XCTAssertEqual(commands(menu), ["pane.open", "file.getInfo", "file.inspect", "file.copy"])
     }
 
     func testWritableArchiveKeepsMoveAndMutatingCommands() {

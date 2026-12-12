@@ -1336,7 +1336,7 @@ public struct LocalFileOperations: FileOperations {
     /// A local entry as it was when a question about it was asked: identity, size, and
     /// modification and change times.
     struct EntryVersion: @unchecked Sendable {
-        fileprivate let info: stat
+        let info: stat
         var isRegularFile: Bool { info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) }
         var transferPayloadSize: Int64? {
             if isRegularFile {

@@ -860,7 +860,7 @@ final class AutomationDispatcherTests: XCTestCase {
                            definition.id.rawValue)
         }
         for id in ["pane.open", "file.trash", "file.deletePermanently", "commandLine.execute", "commandPalette.execute",
-                   "application.quit", "file.openTerminal", "file.edit", "file.inspect", "userCommandEditor.save",
+                   "application.quit", "file.openTerminal", "file.edit", "file.inspect", "file.getInfo", "userCommandEditor.save",
                    "remote.connect", "window.close"] {
             XCTAssertEqual(AutomationCommandPolicy.policy(for: CommandID(id)), .denied, id)
         }
@@ -922,7 +922,7 @@ final class AutomationDispatcherTests: XCTestCase {
     /// outside the operation queue. With every switch on, each is refused and not invoked.
     func testTheUtilitiesThatWriteFilesThemselvesAreRefusedThroughRunCommand() async throws {
         let utilities = ["utility.splitFile", "utility.combineFiles", "utility.encodeFile", "utility.decodeFile",
-                         "file.batchRename", "file.undoLastBatchRename"]
+                         "file.getInfo", "file.batchRename", "file.undoLastBatchRename"]
         let registered = Set(BuiltInCommands.definitions.map(\.id.rawValue))
         permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
         host.commandIDs += utilities

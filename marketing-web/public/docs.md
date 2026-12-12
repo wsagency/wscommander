@@ -121,6 +121,15 @@ Marked files stay marked while you move the cursor with the arrow keys. Press In
 - Press Cmd+= or Keypad + to select a group by wildcard, and Cmd+- or Keypad - to unselect a group.
 - Press Keypad * to invert the selection, and Shift+Cmd+A to deselect all.
 
+#### Inspect files and folders
+
+Select one or more items and press Cmd+I, or right-click the selection and choose **Get Info**. The window shows the selection as it was when you opened it.
+
+- For local folders, wait for the total size and item count. Close the window to stop counting.
+- For one local file, choose SHA-256, BLAKE3, or CRC-32 and click **Calculate**.
+- To rename a writable local item, edit its name and click **Rename**. The **Locked** and **Hidden** checkboxes change the item immediately.
+- For archive and remote entries, you can inspect the listing details without downloading the files.
+
 #### Size folders and open Branch View or Quick View
 
 Select local folders, with or without files, and press Space to calculate their total sizes in parallel. A progress spinner and the bytes counted so far appear in the **Size** column and in the status bar.
@@ -296,6 +305,7 @@ Open **Settings > Keyboard** to choose the **Total Commander** or **macOS Standa
 
 These shortcuts are the defaults of the Total Commander preset. Your own bindings can differ if you chose another preset or recorded custom shortcuts.
 
+- Cmd+I opens **File > Get Info** for one or more items.
 - F3 inspects the selected file in Lister, and F4 edits it.
 - F5 copies the selection to the other pane, and F6 moves it.
 - F7 creates a folder, and F8 moves the selection to the Trash.

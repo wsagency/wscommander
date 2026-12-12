@@ -234,6 +234,7 @@ public enum BuiltInCommands {
         command("file.renameInPlace", "Rename in Place…", .file, app, menu: ["File"], tc: [key(.function(6), [.shift])], availability: .requiresPaneCapabilities([.rename])),
         command("file.batchRename", "Batch Rename…", .file, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("m"), [.command, .shift])], mac: [key(.character("m"), [.command, .shift])], availability: .localSelection(minimumCount: 1), symbolName: "pencil"),
         command("file.undoLastBatchRename", "Undo Last Multi-Rename", .file, app, menu: ["File"], availability: .localPane),
+        command("file.getInfo", "Get Info", .file, app, menu: ["File"], tc: [key(.character("i"), [.command])], availability: .selection(minimumCount: 1)),
         command("file.inspect", "Inspect Selected File…", .file, fbar, menu: ["File"], tc: [key(.function(3))], availability: .selection(minimumCount: 1), functionBarIdentifier: "f3"),
         command("file.createFolder", "New Folder…", .file, fbar, menu: ["File"], tc: [key(.function(7))], availability: .requiresPaneCapabilities([.create]), functionBarIdentifier: "f7"),
         command("file.trash", "Delete Selection", .file, fbar, menu: ["File"], tc: [key(.function(8)), key(.deleteBackward, [.command])], mac: [key(.character("\u{7f}"), [.command])], availability: .requiresPaneCapabilities([.delete]), functionBarIdentifier: "f8"),

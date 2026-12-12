@@ -40,6 +40,7 @@ Open **Settings > Keyboard** to choose the **Total Commander** or **macOS Standa
 
 These shortcuts are the defaults of the Total Commander preset. Your own bindings can differ if you chose another preset or recorded custom shortcuts.
 
+- Cmd+I opens **File > Get Info** for one or more items.
 - F3 inspects the selected file in Lister, and F4 edits it.
 - F5 copies the selection to the other pane, and F6 moves it.
 - F7 creates a folder, and F8 moves the selection to the Trash.

@@ -117,6 +117,7 @@ final class KeyBindingTests: XCTestCase {
     func testMainWindowKeyboardCommandsAreAvailableAndConflictFreeInBothPresets() throws {
         let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
         let expected: [(CommandID, KeyBinding)] = [
+            ("file.getInfo", KeyBinding(key: .character("i"), modifiers: [.command], scope: .pane)),
             ("pane.focusTabs", KeyBinding(key: .character("t"), modifiers: [.control, .shift], scope: .pane)),
             ("commandLine.focus", KeyBinding(key: .character("l"), modifiers: [.control], scope: .pane)),
             ("window.showOperations", KeyBinding(key: .character("o"), modifiers: [.command, .shift], scope: .pane)),

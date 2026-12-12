@@ -295,18 +295,39 @@ public enum FileAttributesEditing {
         skipped: inout [String]
     ) {
         guard changes.hidden != nil || changes.locked != nil else { return }
-        var flags = info.st_flags
-        if let hidden = changes.hidden {
-            if hidden { flags |= UInt32(UF_HIDDEN) } else { flags &= ~UInt32(UF_HIDDEN) }
-        }
-        if let locked = changes.locked {
-            if locked { flags |= UInt32(UF_IMMUTABLE) } else { flags &= ~UInt32(UF_IMMUTABLE) }
-        }
+        let flags = updatedFlags(info.st_flags, hidden: changes.hidden, locked: changes.locked)
         let status = follows ? chflags(url.path, flags) : lchflags(url.path, flags)
         guard status != 0 else { return }
         let message = CorePOSIXError(errno).localizedDescription
         if !follows { skipped.append(String(localized: "Symbolic-link flags are unsupported: \(message)", bundle: .main, comment: "File attribute editing note.")) }
         else { errors.append(message) }
+    }
+
+    private static func updatedFlags(_ current: UInt32, hidden: Bool?, locked: Bool?) -> UInt32 {
+        var flags = current
+        if let hidden {
+            if hidden { flags |= UInt32(UF_HIDDEN) } else { flags &= ~UInt32(UF_HIDDEN) }
+        }
+        if let locked {
+            if locked { flags |= UInt32(UF_IMMUTABLE) } else { flags &= ~UInt32(UF_IMMUTABLE) }
+        }
+        return flags
+    }
+
+    /// Keep a flag edit bound to the exact version displayed before the user clicked.
+    /// Even a path replacement after fstat cannot redirect fchflags to a different file.
+    static func changeFlags(at url: URL, expected: LocalFileOperations.EntryVersion,
+                            hidden: Bool?, locked: Bool?) throws {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw CorePOSIXError(errno) }
+        defer { close(fd) }
+        var current = stat()
+        guard fstat(fd, &current) == 0 else { throw CorePOSIXError(errno) }
+        guard expected.matches(.init(info: current)),
+              [S_IFREG, S_IFDIR].contains(current.st_mode & S_IFMT) else { throw CorePOSIXError(ESTALE) }
+        let flags = updatedFlags(current.st_flags, hidden: hidden, locked: locked)
+        try Task.checkCancellation()
+        guard fchflags(fd, flags) == 0 else { throw CorePOSIXError(errno) }
     }
 
     private static func applyDate(

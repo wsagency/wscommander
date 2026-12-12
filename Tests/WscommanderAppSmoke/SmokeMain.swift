@@ -4356,6 +4356,7 @@ private final class AppKitSmoke {
         _ = try await value("pane.activate", ["pane": "left"])
         _ = try await value("pane.select", ["pane": "left", "mode": "replace", "names": ["a.txt"]])
         // The user opens the Lister (F3); a client cannot.
+        try await refusal("command.run", ["id": "file.getInfo"], .commandUnavailable)
         try await refusal("command.run", ["id": "file.inspect"], .commandUnavailable)
         guard appDelegate.commandDispatcher.invoke("file.inspect"), let lister = appDelegate.fileInspectorWindowController,
               let listerContent = lister.window?.contentView,
@@ -13345,6 +13346,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     let folderName = "delta-folder"
     try FileManager.default.createDirectory(at: root.appendingPathComponent(folderName, isDirectory: true),
                                             withIntermediateDirectories: true)
+    try Data("inside".utf8).write(to: root.appendingPathComponent(folderName).appendingPathComponent("nested.txt"))
     let previousLocation = pane.navigation.location
     let previousMode = pane.viewMode
     if previousMode != .full { pane.setViewMode(.full) }
@@ -13390,12 +13392,12 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     }
     rowMenu.update()
     // Several entries: View File, Edit, and single-item Rename give way to Batch Rename.
-    let multipleCommands = ["pane.open", "view.quickLook", "file.copy", "file.move", "file.batchRename",
+    let multipleCommands = ["pane.open", "file.getInfo", "view.quickLook", "file.copy", "file.move", "file.batchRename",
                             "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
     guard commandIDs(rowMenu) == multipleCommands else {
         throw smokeError("The multi-file context menu has unexpected commands: \(commandIDs(rowMenu)).")
     }
-    guard ["pane.open", "file.copy", "file.batchRename", "file.trash", "mark.copyPaths", "file.revealFinder"].allSatisfy({ item($0, in: rowMenu)?.isEnabled == true }) else {
+    guard ["pane.open", "file.getInfo", "file.copy", "file.batchRename", "file.trash", "mark.copyPaths", "file.revealFinder"].allSatisfy({ item($0, in: rowMenu)?.isEnabled == true }) else {
         throw smokeError("Row context menu items did not validate as enabled for a local selection.")
     }
     guard let openWith = rowMenu.items.first(where: { $0.identifier?.rawValue == "pane.context.openWith" }),
@@ -13438,7 +13440,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     guard pane.selectedEntries.map(\.name) == ["gamma.txt"], pane.cursorEntry?.name == "gamma.txt" else {
         throw smokeError("Right-clicking an unmarked row did not move the cursor and selection to it: \(pane.selectedEntries.map(\.name)).")
     }
-    let singleFileCommands = ["pane.open", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
+    let singleFileCommands = ["pane.open", "file.getInfo", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
                               "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
     guard let fileMenu, commandIDs(fileMenu) == singleFileCommands, hasOpenWith(fileMenu) else {
         throw smokeError("The single-file context menu has unexpected items: \(fileMenu.map(commandIDs) ?? []).")
@@ -13450,7 +13452,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
         throw smokeError("Right-clicking a folder row did not select it: \(pane.selectedEntries.map(\.name)).")
     }
     folderMenu.update()
-    let folderCommands = ["pane.open", "view.quickLook", "file.copy", "file.move", "file.rename",
+    let folderCommands = ["pane.open", "file.getInfo", "view.quickLook", "file.copy", "file.move", "file.rename",
                           "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
     guard commandIDs(folderMenu) == folderCommands, !hasOpenWith(folderMenu),
           item("file.rename", in: folderMenu)?.isEnabled == true else {
@@ -13485,7 +13487,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
         }
         return nil
     }
-    for id in ["view.quickLook", "file.inspect", "file.edit", "file.rename", "file.trash"] {
+    for id in ["file.getInfo", "view.quickLook", "file.inspect", "file.edit", "file.rename", "file.trash"] {
         guard let main = mainMenuItem(id, in: NSApp.mainMenu), let context = item(id, in: fileMenu),
               context.keyEquivalent == main.keyEquivalent,
               context.keyEquivalentModifierMask == main.keyEquivalentModifierMask else {
@@ -13497,9 +13499,98 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
           item("file.batchRename", in: mixedMenu)?.keyEquivalentModifierMask == mainBatchRename.keyEquivalentModifierMask else {
         throw smokeError("The context menu shortcut for Batch Rename does not match the main menu's active binding.")
     }
+    guard let infoIndex = mixedMenu.items.firstIndex(where: { ($0.representedObject as? String) == "file.getInfo" }) else {
+        throw smokeError("Mixed selection has no Get Info action.")
+    }
+    mixedMenu.performActionForItem(at: infoIndex)
+    guard let mixed = appDelegate.getInfoWindowController, let summary = mixed.window?.contentView else {
+        throw smokeError("Get Info did not open from the context menu.")
+    }
+    func value(_ key: String, in view: NSView) -> String? {
+        (findSmokeView("info-" + key, in: view) as? NSTextField)?.stringValue
+    }
+    try waitForSmokeCondition("Get Info did not count the marked file and nested contents.") {
+        value("size", in: summary) == "15 B" && value("contents", in: summary) == "1"
+            && value("files", in: summary) == "1" && value("folders", in: summary) == "1"
+            && value("permissions", in: summary)?.contains("r") == true
+            && findSmokeView("info-rename", in: summary) == nil
+    }
+    mixed.close()
+    _ = pane.selectEntries(named: [folderName])
+    guard appDelegate.commandDispatcher.invoke("file.getInfo"),
+          let folderInfo = appDelegate.getInfoWindowController,
+          let folderView = folderInfo.window?.contentView else { throw smokeError("Folder Get Info did not open.") }
+    try waitForSmokeCondition("Folder Get Info has the wrong size or count.") {
+        value("size", in: folderView) == "6 B" && value("contents", in: folderView) == "1"
+            && findSmokeView("info-calculate", in: folderView) == nil
+    }
+    folderInfo.close()
+    _ = pane.selectEntries(named: ["gamma.txt"])
+    window.makeKeyAndOrderFront(nil)
+    pane.focusTable()
+    sendTransferSmokeKey(34, "i", to: window, modifiers: .command)
+    guard let inspector = appDelegate.getInfoWindowController, let file = inspector.window?.contentView,
+          let calculate = findSmokeView("info-calculate", in: file) as? NSButton,
+          let rename = findSmokeView("info-rename", in: file) as? NSButton,
+          let field = findSmokeView("info-name", in: file) as? NSTextField,
+          let copy = findSmokeView("info-copy", in: file) as? NSButton else {
+        throw smokeError("Cmd+I did not open the local file inspector.")
+    }
+    try waitForSmokeCondition("The local file inspector did not finish loading.") {
+        calculate.isEnabled && rename.isEnabled && field.isEditable && field.stringValue == "gamma.txt"
+            && value("size", in: file) == "9 B" && value("allocated", in: file) != "—"
+    }
+    _ = pane.selectEntries(named: ["beta.txt"])
+    copy.performClick(nil)
+    let gamma = root.appendingPathComponent("gamma.txt")
+    guard pasteboard.string(forType: .string) == gamma.path else { throw smokeError("Get Info lost the captured selection.") }
+    calculate.performClick(nil)
+    let expectedDigest = try FileChecksums.digest(gamma, algorithm: .sha256)
+    try waitForSmokeCondition("Get Info computed the wrong checksum.") { value("digest", in: file) == expectedDigest }
+    guard let hide = findSmokeView("info-hidden", in: file) as? NSButton, hide.isEnabled else {
+        throw smokeError("Get Info did not enable the hidden flag for the owned fixture.")
+    }
+    for expected in [true, false] {
+        hide.performClick(nil)
+        try waitForSmokeCondition("Get Info did not apply the hidden flag to its captured item.") {
+            hide.isEnabled && (try? FileAttributesEditing.read(gamma).isHidden) == expected
+                && !pane.isListingInProgress && rename.isEnabled
+        }
+    }
+    field.stringValue = "../invalid.txt"
+    rename.performClick(nil)
+    guard inspector.window?.isVisible == true, value("status", in: file)?.isEmpty == false else {
+        throw smokeError("Get Info accepted an invalid filename.")
+    }
+    field.stringValue = "renamed.txt"
+    rename.performClick(nil)
+    try waitForSmokeCondition("Get Info did not rename the captured file.") {
+        (try? Data(contentsOf: root.appendingPathComponent("renamed.txt"))) == Data("gamma.txt".utf8)
+            && FileManager.default.fileExists(atPath: root.appendingPathComponent("beta.txt").path)
+            && !pane.isListingInProgress && pane.displayedEntries.contains { $0.name == "renamed.txt" }
+    }
+    if let sheet = window.attachedSheet { window.endSheet(sheet) }
+    let archiveURL = root.appendingPathComponent("a.zip")
+    let providers: [(PaneEntryID, PaneEntryReference)] = [
+        (.remote("test", "/dir/example"), .remote(profileID: "test", path: "/dir/example")),
+        (.archive(archiveURL.path, "dir/example"), .archive(archiveURL: archiveURL, path: "dir/example"))
+    ]
+    for (id, reference) in providers {
+        let entry = PaneEntry(id: id, reference: reference, name: "example",
+                              kind: .file, size: 12, modifiedAt: nil, attributes: "644")
+        let remote = GetInfoWindowController(entries: [entry], location: "test")
+        guard let view = remote.window?.contentView, value("size", in: view) == "12 B",
+              value("path", in: view)?.hasSuffix("/dir/example") == true,
+              value("attributes", in: view) == "644",
+              ["rename", "locked", "hidden", "calculate", "tags"].allSatisfy({ findSmokeView("info-" + $0, in: view) == nil }) else {
+            throw smokeError("Get Info exposed local controls for an archive or remote item.")
+        }
+        remote.close()
+    }
+    print("SMOKE_GET_INFO context menu, Cmd+I, recursive totals, checksum, captured rename and provider controls passed")
     print("SMOKE_CONTEXT_MENU selection-aware single-file=\(commandIDs(fileMenu).count) folder=\(commandIDs(folderMenu).count) mixed=\(commandIDs(mixedMenu).count)")
     // Leave alpha.txt unmarked so the Brief-mode right-click below moves the selection to it.
-    _ = pane.selectEntries(named: ["gamma.txt"])
+    _ = pane.selectEntries(named: ["renamed.txt"])
 
     guard let emptyMenu = pane.contextMenu(forRow: nil) else { throw smokeError("Empty-area context menu was not created.") }
     emptyMenu.update()
@@ -14187,6 +14278,10 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         UtilityChecksumResultsWindowController(
             ChecksumVerification(entries: [ChecksumEntryResult(name: fixture.lastPathComponent, status: .ok)], malformedLines: [])
         ),
+        GetInfoWindowController(entries: [
+            PaneEntry(id: .local(fixture.path), reference: .local(fixture), name: fixture.lastPathComponent,
+                      kind: .file, size: nil, modifiedAt: nil)
+        ], location: "Local", allowingRename: true),
         HelpWindowController(commandRegistry: registry, bindingsProvider: { dispatcher.effectiveBindings(for: $0) }, onOpenURL: { _ in })
     ]
     for controller in controllers { controller.showWindow(nil) }
