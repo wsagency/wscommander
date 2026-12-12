@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// A serialized FTP or FTPS client backed by URLSessionStreamTask.
-public actor FTPClient: RemoteFileSystem {
+public actor FTPClient: RemoteFileSystem, RemoteSyncListing {
     private let profile: RemoteConnectionProfile
     private let credentials: any RemoteCredentialStore
     private let session: URLSession
@@ -56,6 +56,21 @@ public actor FTPClient: RemoteFileSystem {
         } catch {
             throw Self.normalized(error, path: directory)
         }
+    }
+
+    func replaceForSync(_ replacement: RemoteSyncReplacement,
+                        progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws {
+        throw RemoteFileSystemError.replacementUnsupported(replacement.target)
+    }
+
+    /// LIST is suitable for display only. A partial reply cannot establish a sync plan.
+    func syncListing(path: String) async throws -> [RemoteEntry] {
+        try await acquireDirectoryOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        let bytes = try await receiveData(command: "MLSD " + Self.safeArgument(path))
+        return try FTPListingParser.syncListing(bytes)
     }
 
     /// Downloads a file to a local URL without overwriting unless requested.
@@ -1410,22 +1425,31 @@ public enum FTPListingParser {
         return (records, unparsed)
     }
 
+    static func syncListing(_ bytes: Data) throws -> [RemoteEntry] {
+        guard let text = String(data: bytes, encoding: .utf8) else { throw RemoteSyncError.incompleteListing }
+        let parsed = parseMLSDRecords(text)
+        guard parsed.unparsedLineCount == 0, parsed.records.allSatisfy({ $0.kind != .unknown })
+        else { throw RemoteSyncError.incompleteListing }
+        return parsed.records.map(entry)
+    }
+
     /// MLSD entries plus the number of lines that did not name an entry of the listed folder
     /// (see `parseMLSDRecords`). Only valid records become entries.
     static func parseMLSDListing(_ listing: String) -> (entries: [RemoteEntry], unparsedLineCount: Int) {
         let parsed = parseMLSDRecords(listing)
-        let entries = parsed.records.map { record in
-            let type = record.type ?? "file"
-            return RemoteEntry(
-                name: record.name,
-                isDirectory: type == "dir",
-                isSymlink: type.contains("slink") || type == "symlink",
-                size: record.facts["size"].flatMap(UInt64.init),
-                modified: record.facts["modify"].flatMap(parseMLSDDate),
-                permissions: record.facts["perm"]
-            )
-        }
-        return (entries, parsed.unparsedLineCount)
+        return (parsed.records.map(entry), parsed.unparsedLineCount)
+    }
+
+    private static func entry(_ record: MLSDRecord) -> RemoteEntry {
+        let type = record.type ?? "file"
+        return RemoteEntry(
+            name: record.name,
+            isDirectory: type == "dir",
+            isSymlink: type.contains("slink") || type == "symlink",
+            size: record.facts["size"].flatMap(UInt64.init),
+            modified: record.facts["modify"].flatMap(parseMLSDDate),
+            permissions: record.facts["perm"]
+        )
     }
 
     /// Parses Unix `ls -l` and DOS/IIS LIST records for display, ignoring unrecognized lines.

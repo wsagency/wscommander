@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// SFTP version 3 client using SSH subsystem pipes or an injected byte transport.
-public actor SFTPClient: RemoteFileSystem {
+public actor SFTPClient: RemoteFileSystem, RemoteSyncListing {
     private let profile: RemoteConnectionProfile
     private let transport: any SFTPByteTransport
     private var initialized = false
@@ -82,6 +82,14 @@ public actor SFTPClient: RemoteFileSystem {
 
     /// Lists entries using OPENDIR and READDIR.
     public func list(path: String) async throws -> [RemoteEntry] {
+        try await list(path: path, strict: false)
+    }
+
+    func syncListing(path: String) async throws -> [RemoteEntry] {
+        try await list(path: path, strict: true)
+    }
+
+    private func list(path: String, strict: Bool) async throws -> [RemoteEntry] {
         try await acquireDirectoryOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
@@ -117,6 +125,12 @@ public actor SFTPClient: RemoteFileSystem {
                     let attributes = try Self.readAttributes(from: &reader)
                     if name == "." || name == ".." {
                         continue
+                    }
+                    if strict {
+                        let type = (attributes.permissions ?? 0) & UInt32(S_IFMT)
+                        guard name.utf8.elementsEqual(nameData),
+                              [UInt32(S_IFREG), UInt32(S_IFDIR), UInt32(S_IFLNK)].contains(type)
+                        else { throw RemoteSyncError.incompleteListing }
                     }
                     entries.append(Self.entry(name: name, attributes: attributes))
                 }
@@ -233,6 +247,18 @@ public actor SFTPClient: RemoteFileSystem {
         conflict: RemoteConflictPolicy = .fail,
         progress: @escaping @Sendable (RemoteTransferProgress) -> Void = { _ in }
     ) async throws -> RemoteTransferOutcome {
+        try await upload(from: localURL, to: remotePath, conflict: conflict, review: nil, progress: progress)
+    }
+
+    func replaceForSync(_ replacement: RemoteSyncReplacement,
+                        progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws {
+        guard try await upload(from: replacement.source, to: replacement.target, conflict: .replace,
+                               review: replacement, progress: progress) == .completed else { throw RemoteSyncError.changed }
+    }
+
+    private func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                        review: RemoteSyncReplacement?,
+                        progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
         await acquireOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
@@ -253,6 +279,7 @@ public actor SFTPClient: RemoteFileSystem {
         } catch RemoteFileSystemError.notFound {
             existingAttributes = nil
         }
+        if review != nil && existingAttributes == nil { throw RemoteSyncError.changed }
         if let existingAttributes {
             if existingAttributes.isSymlink || existingAttributes.isDirectory {
                 throw RemoteFileSystemError.conflict(path)
@@ -290,7 +317,7 @@ public actor SFTPClient: RemoteFileSystem {
             try await commitUploadedFile(
                 stagingPath: stagingPath,
                 destination: path,
-                replacingExisting: existingAttributes != nil,
+                replacingExisting: existingAttributes != nil, review: review,
                 sentFrom: localURL
             )
             if size == 0 { progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: 0)) }
@@ -1120,7 +1147,7 @@ public actor SFTPClient: RemoteFileSystem {
     private func commitUploadedFile(
         stagingPath: String,
         destination: String,
-        replacingExisting: Bool,
+        replacingExisting: Bool, review: RemoteSyncReplacement?,
         sentFrom localURL: URL
     ) async throws {
         func requirePermission() throws {
@@ -1130,7 +1157,8 @@ public actor SFTPClient: RemoteFileSystem {
         // The data has arrived; an automation API operation asks before it publishes the file,
         // and before an existing file goes.
         try requirePermission()
-        guard replacingExisting && !supportsPosixRename else {
+        // A reviewed sync always retains the old file, even on a POSIX-rename server.
+        guard replacingExisting && (!supportsPosixRename || review != nil) else {
             try await publish(stagingPath, sentFrom: localURL, as: destination, usePosixOverwrite: replacingExisting,
                               evidence: replacingExisting ? .digestOrReadBack : .digestIfOffered, before: requirePermission)
             return
@@ -1145,13 +1173,29 @@ public actor SFTPClient: RemoteFileSystem {
         // (`UnansweredRename`): its answer may never arrive.
         let backupPath: String
         do {
-            backupPath = try await exclusively(replacing: destination, before: requirePermission) { candidate in
-                try await self.renameRemote(destination, to: candidate)
-            }.path
+            if let review {
+                let current = try await attributes(path: destination, requestType: .lstat)
+                guard current.permissions.map({ $0 & UInt32(S_IFMT) }) == UInt32(S_IFREG),
+                      Self.entry(name: review.previous.name, attributes: current) == review.previous,
+                      setAside == review.digest, try await serverDigest(of: destination) == review.digest,
+                      try SyncStamp.read(localURL, requireSingleLink: true) == review.stamp
+                else { throw RemoteSyncError.changed }
+                try Task.checkCancellation()
+                backupPath = review.backup
+                try await renameRemote(destination, to: backupPath)
+            } else {
+                backupPath = try await exclusively(replacing: destination, before: requirePermission) { candidate in
+                    try await self.renameRemote(destination, to: candidate)
+                }.path
+            }
         } catch let unanswered as UnansweredRename {
             throw await afterRestoring(unanswered.destination, to: destination, setAside: setAside, answered: false, error: unanswered.failure)
         }
         do {
+            if review != nil {
+                guard try await serverDigest(of: backupPath) == setAside else { throw RemoteSyncError.changed }
+                try Task.checkCancellation()
+            }
             // Compared again, now that the old file has been set aside, with the server's
             // digest. What took the staged name while that request was answered is not
             // published; the old file then gets its name back where its backup name still
@@ -1160,6 +1204,7 @@ public actor SFTPClient: RemoteFileSystem {
         } catch {
             throw await afterRestoring(backupPath, to: destination, setAside: setAside, answered: true, error: error)
         }
+        if review != nil { return }
         // The replacement is in place. Its old version goes while the answer still holds and
         // the backup name still holds it; otherwise it stays, and the error names it.
         // The lookup first: the permission is asked after it, directly before the removal.

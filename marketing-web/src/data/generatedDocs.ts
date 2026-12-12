@@ -493,7 +493,9 @@ export const GUIDE_TOPICS: GuideTopic[] = [
       "connect to server",
       "network volumes",
       "keychain",
-      "posix-rename"
+      "posix-rename",
+      "remote sync",
+      "saved sync profiles"
     ],
     "summary": "Browse and change ZIP and TAR archives like folders, pack and unpack with Option+F5 and Option+F9, and connect to SMB, AFP, NFS, WebDAV, SFTP, and FTP servers with Keychain-stored credentials.",
     "anchor": "guide-archives-network",
@@ -543,9 +545,38 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         ],
         "code": null,
         "codeLanguage": null
+      },
+      {
+        "heading": "Review a sync with a connected server",
+        "anchor": "review-a-sync-with-a-connected-server",
+        "body": "Open a local folder in one pane and a connected SFTP, FTP, or FTPS folder in the other. Choose Commands > Synchronize Directories…. Check the paths and choose Download to Mac or Upload to server. The arrow points to the destination.",
+        "bodyHtml": "Open a local folder in one pane and a connected SFTP, FTP, or FTPS folder in the other. Choose <strong>Commands &gt; Synchronize Directories…</strong>. Check the paths and choose <strong>Download to Mac</strong> or <strong>Upload to server</strong>. The arrow points to the destination.",
+        "bullets": [
+          "Enter a Profile name and click Save profile to reuse the pair. Open it from Commands > Saved sync profiles. Connect the same server profile before each review. The sync profile references the connection by ID. It stores no credentials and supports manual review only.",
+          "Set Include, Exclude, Max bytes, and Include subfolders. Separate patterns with ;. Use *.txt for names, photos/*.jpg for paths, and .git/ for folders.",
+          "Click Preview. Comparing files may read their contents over the network. FTP and FTPS require complete MLSD listings. Uploads also require the server to confirm unused names with MLST and MLSD.",
+          "Check the files to copy and any new parent folders. Click Copy selected and confirm. Use Operations to pause or cancel. If the run stops, check the completed items and preview again.",
+          "Keep extra files on the destination. WS Commander skips links, incompatible types and unsupported replacements. Only SFTP servers that can verify both files by checksum support replacing a file on the server."
+        ],
+        "bulletsHtml": [
+          "Enter a <strong>Profile name</strong> and click <strong>Save profile</strong> to reuse the pair. Open it from <strong>Commands &gt; Saved sync profiles</strong>. Connect the same server profile before each review. The sync profile references the connection by ID. It stores no credentials and supports manual review only.",
+          "Set <strong>Include</strong>, <strong>Exclude</strong>, <strong>Max bytes</strong>, and <strong>Include subfolders</strong>. Separate patterns with <code>;</code>. Use <code>*.txt</code> for names, <code>photos/*.jpg</code> for paths, and <code>.git/</code> for folders.",
+          "Click <strong>Preview</strong>. Comparing files may read their contents over the network. FTP and FTPS require complete <code>MLSD</code> listings. Uploads also require the server to confirm unused names with <code>MLST</code> and <code>MLSD</code>.",
+          "Check the files to copy and any new parent folders. Click <strong>Copy selected</strong> and confirm. Use <strong>Operations</strong> to pause or cancel. If the run stops, check the completed items and preview again.",
+          "Keep extra files on the destination. WS Commander skips links, incompatible types and unsupported replacements. Only SFTP servers that can verify both files by checksum support replacing a file on the server."
+        ],
+        "callouts": [
+          {
+            "kind": "warning",
+            "text": "Avoid concurrent changes during a transfer. FTP cannot reserve a name between checking it and publishing a file. A replacement keeps the original in the same folder under the hidden name shown in Previous file. Press Shift+Cmd+. in Finder to see local backups.",
+            "html": "Avoid concurrent changes during a transfer. FTP cannot reserve a name between checking it and publishing a file. A replacement keeps the original in the same folder under the hidden name shown in <strong>Previous file</strong>. Press Shift+Cmd+. in Finder to see local backups."
+          }
+        ],
+        "code": null,
+        "codeLanguage": null
       }
     ],
-    "plainText": "Browse and change archives\nPress Return on a supported archive to open it in the pane like a folder. WS Commander writes changes to ZIP and TAR-family archives in place, so you do not unpack them first.\n- Press Option+F5 to pack the selected local items into the other pane, and Option+F9 to unpack the selected archives.\n- Find Files (Cmd+F) can search inside ZIP, TAR, TAR.GZ, and 7z archives, and reads up to 16 MiB of text per entry.\n\nConnect to servers and network volumes\nChoose File > Connect to Server… (Ctrl+K) to mount SMB, AFP, NFS, and WebDAV shares. To see active mounts and the servers found with Bonjour, choose Network Volumes… from the location menu of either pane.\n- Press Ctrl+F to open a one-time SFTP or FTP connection, or Ctrl+N to connect with a saved profile.\n- Passwords are stored in the macOS Keychain, never in the workspace JSON file.\n- SFTP transfers use the posix-rename@openssh.com extension and the server checksum extensions when the server offers them.\nNote: WS Commander warns you when an FTP server does not support MLST or MLSD, which it relies on to transfer files safely."
+    "plainText": "Browse and change archives\nPress Return on a supported archive to open it in the pane like a folder. WS Commander writes changes to ZIP and TAR-family archives in place, so you do not unpack them first.\n- Press Option+F5 to pack the selected local items into the other pane, and Option+F9 to unpack the selected archives.\n- Find Files (Cmd+F) can search inside ZIP, TAR, TAR.GZ, and 7z archives, and reads up to 16 MiB of text per entry.\n\nConnect to servers and network volumes\nChoose File > Connect to Server… (Ctrl+K) to mount SMB, AFP, NFS, and WebDAV shares. To see active mounts and the servers found with Bonjour, choose Network Volumes… from the location menu of either pane.\n- Press Ctrl+F to open a one-time SFTP or FTP connection, or Ctrl+N to connect with a saved profile.\n- Passwords are stored in the macOS Keychain, never in the workspace JSON file.\n- SFTP transfers use the posix-rename@openssh.com extension and the server checksum extensions when the server offers them.\nNote: WS Commander warns you when an FTP server does not support MLST or MLSD, which it relies on to transfer files safely.\n\nReview a sync with a connected server\nOpen a local folder in one pane and a connected SFTP, FTP, or FTPS folder in the other. Choose Commands > Synchronize Directories…. Check the paths and choose Download to Mac or Upload to server. The arrow points to the destination.\n- Enter a Profile name and click Save profile to reuse the pair. Open it from Commands > Saved sync profiles. Connect the same server profile before each review. The sync profile references the connection by ID. It stores no credentials and supports manual review only.\n- Set Include, Exclude, Max bytes, and Include subfolders. Separate patterns with ;. Use *.txt for names, photos/*.jpg for paths, and .git/ for folders.\n- Click Preview. Comparing files may read their contents over the network. FTP and FTPS require complete MLSD listings. Uploads also require the server to confirm unused names with MLST and MLSD.\n- Check the files to copy and any new parent folders. Click Copy selected and confirm. Use Operations to pause or cancel. If the run stops, check the completed items and preview again.\n- Keep extra files on the destination. WS Commander skips links, incompatible types and unsupported replacements. Only SFTP servers that can verify both files by checksum support replacing a file on the server.\nWarning: Avoid concurrent changes during a transfer. FTP cannot reserve a name between checking it and publishing a file. A replacement keeps the original in the same folder under the hidden name shown in Previous file. Press Shift+Cmd+. in Finder to see local backups."
   },
   {
     "id": "search-utilities",

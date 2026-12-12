@@ -250,6 +250,7 @@ enum AdmittedOperation: Sendable {
                 return Scope(sources.map(PaneLocation.local))
             }
         case .pane(let operation):
+            if let selection = operation.remoteSync { return Scope(selection.roots) }
             var archiveWrites: Set<URL> = []
             var localTransferOutputs: [URL] = []
             var locations = operation.sources.flatMap { source -> [PaneLocation] in

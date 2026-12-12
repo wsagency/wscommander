@@ -622,7 +622,7 @@ public actor RemotePaneSessionRegistry {
 /// session across an await (a conflict sheet, a queued step, the next file of a transfer) could otherwise
 /// reconnect a profile the user disconnected. After `invalidate()` every call fails with
 /// "Remote location disconnected."; calls already running finish before the transport is closed.
-final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
+final class RemotePaneSession: RemoteFileSystem, RemoteSyncListing, @unchecked Sendable {
     let generationID = UUID()
     let profile: RemoteConnectionProfile
     private let fileSystem: any RemoteFileSystem
@@ -639,6 +639,15 @@ final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
 
     func list(path: String) async throws -> [RemoteEntry] {
         try await admitted { try await self.fileSystem.list(path: path) }
+    }
+    func syncListing(path: String) async throws -> [RemoteEntry] {
+        guard let provider = fileSystem as? any RemoteSyncListing else { throw RemoteSyncError.incompleteListing }
+        return try await admitted { try await provider.syncListing(path: path) }
+    }
+    func replaceForSync(_ replacement: RemoteSyncReplacement,
+                        progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws {
+        guard let provider = fileSystem as? any RemoteSyncListing else { throw RemoteSyncError.incompleteListing }
+        try await admitted { try await provider.replaceForSync(replacement, progress: progress) }
     }
     func listForPane(path: String) async throws -> [RemoteEntry] {
         let entries = try await list(path: path)

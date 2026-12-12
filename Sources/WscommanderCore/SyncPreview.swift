@@ -71,7 +71,7 @@ public struct SyncPreview: Sendable {
     let vanished: Set<String>
 }
 
-private struct SyncPatterns {
+struct SyncPatterns {
     struct Pattern {
         let directoryOnly: Bool
         let fullPath: Bool

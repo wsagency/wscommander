@@ -322,7 +322,7 @@ public enum HelpCatalog {
             keywords: [
                 "zip", "tar", "tar.gz", "7z", "rar", "pack", "unpack", "alt+f5", "alt+f9", "sftp",
                 "ftp", "ftps", "smb", "afp", "nfs", "webdav", "bonjour", "connect to server",
-                "network volumes", "keychain", "posix-rename"
+                "network volumes", "keychain", "posix-rename", "remote sync", "saved sync profiles"
             ],
             sections: [
                 HelpSection(
@@ -345,6 +345,21 @@ public enum HelpCatalog {
                     ],
                     callouts: [
                         HelpCallout(kind: .note, text: "WS Commander warns you when an FTP server does not support MLST or MLSD, which it relies on to transfer files safely.")
+                    ]
+                ),
+                HelpSection(
+                    heading: "Review a sync with a connected server",
+                    anchor: "review-a-sync-with-a-connected-server",
+                    body: "Open a local folder in one pane and a connected SFTP, FTP, or FTPS folder in the other. Choose Commands > Synchronize Directories…. Check the paths and choose Download to Mac or Upload to server. The arrow points to the destination.",
+                    bullets: [
+                        "Enter a Profile name and click Save profile to reuse the pair. Open it from Commands > Saved sync profiles. Connect the same server profile before each review. The sync profile references the connection by ID. It stores no credentials and supports manual review only.",
+                        "Set Include, Exclude, Max bytes, and Include subfolders. Separate patterns with ;. Use *.txt for names, photos/*.jpg for paths, and .git/ for folders.",
+                        "Click Preview. Comparing files may read their contents over the network. FTP and FTPS require complete MLSD listings. Uploads also require the server to confirm unused names with MLST and MLSD.",
+                        "Check the files to copy and any new parent folders. Click Copy selected and confirm. Use Operations to pause or cancel. If the run stops, check the completed items and preview again.",
+                        "Keep extra files on the destination. WS Commander skips links, incompatible types and unsupported replacements. Only SFTP servers that can verify both files by checksum support replacing a file on the server."
+                    ],
+                    callouts: [
+                        HelpCallout(kind: .warning, text: "Avoid concurrent changes during a transfer. FTP cannot reserve a name between checking it and publishing a file. A replacement keeps the original in the same folder under the hidden name shown in Previous file. Press Shift+Cmd+. in Finder to see local backups.")
                     ]
                 )
             ]

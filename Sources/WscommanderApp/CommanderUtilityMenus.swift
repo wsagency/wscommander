@@ -9,6 +9,7 @@ final class CommanderUtilityMenus: NSObject {
     private let leftPane: () -> PaneViewController
     private let rightPane: () -> PaneViewController
     private let trashURLs: ([URL], @escaping () -> Void) -> Void
+    var runRemoteSync: RemoteSyncWindowController.Submit?
     private let applicationLauncher: any ExternalApplicationLaunching
     private init(activePane: @escaping () -> PaneViewController, otherPane: @escaping () -> PaneViewController,
                  leftPane: @escaping () -> PaneViewController, rightPane: @escaping () -> PaneViewController,
@@ -91,10 +92,14 @@ final class CommanderUtilityMenus: NSObject {
         if commandID == "utility.uninstallApplication" || commandID == "utility.safeCleaner" {
             return true
         }
+        if commandID == "utility.synchronizeDirectories" {
+            switch (leftPane().navigation.location, rightPane().navigation.location) {
+            case (.local, .local), (.local, .remote), (.remote, .local): return true
+            default: return false
+            }
+        }
         guard localDirectory != nil else { return false }
         switch commandID {
-        case "utility.synchronizeDirectories":
-            return localDirectory(for: leftPane()) != nil && localDirectory(for: rightPane()) != nil
         case "utility.splitFile", "utility.combineFiles", "utility.createSymbolicLink",
              "utility.createHardLink", "utility.encodeFile", "utility.decodeFile":
             return localDirectory(for: otherPane()) != nil
@@ -248,11 +253,50 @@ final class CommanderUtilityMenus: NSObject {
         }
     }
     @objc private func synchronize(_ sender: Any?) {
-        guard let left = localDirectory(for: leftPane()), let right = localDirectory(for: rightPane()) else { return }
-        SyncWindowController.open(left: left, right: right, store: SyncServices.store, profileID: sender as? UUID) { [weak self] in
+        let store = SyncServices.store
+        let left: URL, right: URL
+        if let id = sender as? UUID {
+            guard let saved = try? store.profiles().first(where: { $0.id == id }) else {
+                alert(String(localized: "Synchronize Directories"), String(localized: "The profile changed. Open it again."))
+                return
+            }
+            if let a = localDirectory(for: leftPane()), let b = localDirectory(for: rightPane()) {
+                left = a
+                right = b
+            } else {
+                left = saved.left
+                right = saved.right
+            }
+        } else if let saved = sender as? RemoteSyncProfile {
+            guard (try? store.remoteProfiles().contains(saved)) == true else {
+                alert(String(localized: "Synchronize Directories"), String(localized: "The profile changed. Open it again."))
+                return
+            }
+            openRemoteSync(saved)
+            return
+        } else {
+            switch (leftPane().navigation.location, rightPane().navigation.location) {
+            case (.local(let a), .local(let b)):
+                left = a
+                right = b
+            case (.local(let url), .remote(let id, let path)), (.remote(let id, let path), .local(let url)):
+                openRemoteSync(.init(name: "", local: url, profileID: id, remotePath: path,
+                                     direction: localDirectory == nil ? .download : .upload))
+                return
+            default: return
+            }
+        }
+        SyncWindowController.open(left: left, right: right, store: store, profileID: sender as? UUID) { [weak self] in
             self?.leftPane().refresh()
             self?.rightPane().refresh()
         }
+    }
+
+    private func openRemoteSync(_ profile: RemoteSyncProfile) {
+        guard let runRemoteSync else { return }
+        let pane = leftPane()
+        RemoteSyncWindowController.open(profile: profile, store: SyncServices.store,
+                                        router: { pane.router }, submit: runRemoteSync)
     }
 
     @objc private func findDuplicates(_ sender: Any?) {

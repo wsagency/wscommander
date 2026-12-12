@@ -16,5 +16,8 @@ extension AppDelegate {
             },
             applicationLauncher: applicationLauncher
         )
+        utilityMenuController?.runRemoteSync = { [weak self] operation, completion in
+            self?.run(operation, presentsSummary: false, afterRefresh: completion)
+        }
     }
 }

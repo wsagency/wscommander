@@ -48,7 +48,9 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
         if let sync = menuItem(for: "utility.synchronizeDirectories"), sync.menu === menu {
             let identifier = NSUserInterfaceItemIdentifier("sync-profiles")
             menu.items.filter { $0.identifier == identifier }.forEach { menu.removeItem($0) }
-            if let profiles = try? SyncServices.store.profiles(), !profiles.isEmpty {
+            let profiles = (try? SyncServices.store.profiles()) ?? []
+            let remotes = (try? SyncServices.store.remoteProfiles()) ?? []
+            if !profiles.isEmpty || !remotes.isEmpty {
                 let title = String(localized: "Saved sync profiles")
                 let group = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 group.identifier = identifier
@@ -59,6 +61,15 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
                     item.target = dispatcher
                     item.toolTip = String(localized: "Left") + " " + profile.left.path + "\n" + String(localized: "Right") + " " + profile.right.path
                     item.representedObject = CommandMenuInvocation(commandID: "utility.synchronizeDirectories", payload: profile.id)
+                }
+                if !profiles.isEmpty && !remotes.isEmpty { submenu.addItem(.separator()) }
+                for profile in remotes {
+                    let item = submenu.addItem(withTitle: String(localized: "Remote") + " · " + profile.name,
+                                               action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
+                    item.target = dispatcher
+                    let direction = profile.direction == .upload ? String(localized: "Upload to server") : String(localized: "Download to Mac")
+                    item.toolTip = direction + "\n" + String(localized: "Mac") + " " + profile.localPath + "\n" + String(localized: "Remote") + " " + profile.remotePath
+                    item.representedObject = CommandMenuInvocation(commandID: "utility.synchronizeDirectories", payload: profile)
                 }
                 menu.insertItem(group, at: menu.index(of: sync) + 1)
             }

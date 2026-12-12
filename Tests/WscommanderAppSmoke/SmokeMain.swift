@@ -20,6 +20,7 @@ private enum SmokePhase: String {
     case paneColumns = "pane-columns"
     case appIntents = "app-intents"
     case helpSystem = "help-system"
+    case remoteSync = "remote-sync"
     case syncSchedule = "sync-schedule"
     case settings = "settings"
     case listerSearch = "lister-search"
@@ -167,7 +168,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|pane-columns|transfer-controls|transfer-destination|transfer-handoff|transfer-sheets|interactive-rename|search|utility-dialogs|app-intents|help-system|sync-schedule|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|pane-columns|transfer-controls|transfer-destination|transfer-handoff|transfer-sheets|interactive-rename|search|utility-dialogs|app-intents|help-system|remote-sync|sync-schedule|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -5158,7 +5159,7 @@ private final class AppKitSmoke {
             }
             return
         }
-        if let phase = requestedPhase, phase == .helpSystem || phase == .syncSchedule {
+        if let phase = requestedPhase, phase == .helpSystem || phase == .syncSchedule || phase == .remoteSync {
             recordSmokePhase(phase.rawValue)
             guard !isRunningHelpSystemSmoke,
                   appDelegate.leftPane != nil, appDelegate.rightPane != nil,
@@ -5170,7 +5171,8 @@ private final class AppKitSmoke {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
-                    if phase == .syncSchedule { try await runSyncScheduleSmoke() }
+                    if phase == .remoteSync { try await runRemoteSyncSmoke() }
+                    else if phase == .syncSchedule { try await runSyncScheduleSmoke() }
                     else { try runHelpSystemSmoke() }
                     finishSmokePhase()
                     succeeded = true
@@ -13778,6 +13780,35 @@ private extension AppKitSmoke {
                 fail("App Intents smoke failed: \(error.localizedDescription)", timer: timer)
             }
         }
+    }
+
+    private func runRemoteSyncSmoke() async throws {
+        let profile = RemoteSyncProfile(name: "Offline", local: leftPath, profileID: "offline-fixture",
+                                        remotePath: "/archive", direction: .upload)
+        try SyncServices.store.saveRemote(profile)
+        guard let menu = application.mainMenu?.items.compactMap(\.submenu).first(where: {
+            $0.items.contains { ($0.representedObject as? String) == "utility.synchronizeDirectories" }
+        }) else { throw smokeFailure("Missing Commands menu") }
+        menu.delegate?.menuNeedsUpdate?(menu)
+        guard let item = menu.items.first(where: { $0.identifier?.rawValue == "sync-profiles" })?.submenu?.items.first(where: {
+            ($0.representedObject as? CommandMenuInvocation)?.payload as? RemoteSyncProfile == profile
+        }) else { throw smokeFailure("Missing remote profile") }
+        appDelegate.commandDispatcher.dispatchMenuItem(item)
+        guard let controller = application.windows.compactMap({ $0.windowController as? RemoteSyncWindowController }).first,
+              let content = controller.window?.contentView,
+              let direction = findSmokeView("remote-sync-direction", in: content) as? NSPopUpButton,
+              let preview = findSmokeView("remote-sync-preview", in: content) as? NSButton,
+              let status = findSmokeView("remote-sync-status", in: content) as? NSTextField,
+              let apply = findSmokeView("remote-sync-apply", in: content) as? NSButton,
+              direction.indexOfSelectedItem == 1, direction.accessibilityLabel() != nil,
+              findSmokeView("sync-schedule", in: content) == nil,
+              !apply.isEnabled else { throw smokeFailure("Remote review controls or accessibility") }
+        defer { controller.close() }
+        preview.performClick(nil)
+        for _ in 0..<1000 where !preview.isEnabled { await Task.yield() }
+        guard !apply.isEnabled, preview.isEnabled,
+              status.stringValue == String(localized: "Connect the saved server profile, then preview again."),
+              try SyncServices.store.profiles().isEmpty else { throw smokeFailure("Disconnected remote review must fail closed") }
     }
 
     private func runSyncScheduleSmoke() async throws {
