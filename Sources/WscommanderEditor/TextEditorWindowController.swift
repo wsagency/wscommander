@@ -1,19 +1,40 @@
 import AppKit
 import WscommanderCore
+import WscommanderViewerUI
 
 /// Owns the built-in editor windows: one per file. Editors are tracked by identity and looked up by
 /// their current resolved file URL, so Save As never drops an editor from unsaved-change review.
 @MainActor
-final class TextEditorCoordinator {
-    struct Actions {
-        var fontSize: () -> CGFloat
-        var wordWrap: () -> Bool
-        var markdownImagePolicy: () -> MarkdownImagePolicy = { .all }
-        var syntaxHighlightingEnabled: () -> Bool = { true }
-        var externalEditorConfigured: () -> Bool
-        var viewInLister: (URL, _ hex: Bool) -> Void
-        var openExternally: (URL) -> Void
-        var openWithDefaultApplication: (URL) -> Void
+public final class TextEditorCoordinator {
+    public struct Actions {
+        let fontSize: () -> CGFloat
+        let wordWrap: () -> Bool
+        let markdownImagePolicy: () -> MarkdownImagePolicy
+        let syntaxHighlightingEnabled: () -> Bool
+        let externalEditorConfigured: () -> Bool
+        let viewInLister: (URL, _ hex: Bool) -> Void
+        let openExternally: (URL) -> Void
+        let openWithDefaultApplication: (URL) -> Void
+        let performTextKeyEquivalent: (NSWindow?, NSEvent) -> Bool
+
+        public init(fontSize: @escaping () -> CGFloat, wordWrap: @escaping () -> Bool,
+                    markdownImagePolicy: @escaping () -> MarkdownImagePolicy = { .all },
+                    syntaxHighlightingEnabled: @escaping () -> Bool = { true },
+                    externalEditorConfigured: @escaping () -> Bool,
+                    viewInLister: @escaping (URL, Bool) -> Void,
+                    openExternally: @escaping (URL) -> Void,
+                    openWithDefaultApplication: @escaping (URL) -> Void,
+                    performTextKeyEquivalent: @escaping (NSWindow?, NSEvent) -> Bool = { _, _ in false }) {
+            self.fontSize = fontSize
+            self.wordWrap = wordWrap
+            self.markdownImagePolicy = markdownImagePolicy
+            self.syntaxHighlightingEnabled = syntaxHighlightingEnabled
+            self.externalEditorConfigured = externalEditorConfigured
+            self.viewInLister = viewInLister
+            self.openExternally = openExternally
+            self.openWithDefaultApplication = openWithDefaultApplication
+            self.performTextKeyEquivalent = performTextKeyEquivalent
+        }
     }
 
     private struct OpenRequest {
@@ -28,29 +49,29 @@ final class TextEditorCoordinator {
 
     private let actions: Actions
     private let loadDocument: @Sendable (URL) throws -> LoadedTextDocument
-    private(set) var controllers: [TextEditorWindowController] = [] {
+    package private(set) var controllers: [TextEditorWindowController] = [] {
         didSet { updateKeyMonitor() }
     }
     private var pendingOpens: [URL: OpenRequest] = [:]
     private var keyMonitor: Any?
-    init(actions: Actions,
-         loadDocument: @escaping @Sendable (URL) throws -> LoadedTextDocument = { try TextDocumentFile.load(from: $0) }) {
+    public init(actions: Actions,
+                loadDocument: @escaping @Sendable (URL) throws -> LoadedTextDocument = { try TextDocumentFile.load(from: $0) }) {
         self.actions = actions
         self.loadDocument = loadDocument
     }
 
-    var hasUnsavedChanges: Bool { controllers.contains { $0.hasUnsavedChanges } }
-    func controller(for url: URL) -> TextEditorWindowController? {
+    public var hasUnsavedChanges: Bool { controllers.contains { $0.hasUnsavedChanges } }
+    public func controller(for url: URL) -> TextEditorWindowController? {
         let key = Self.key(for: url)
         return controllers.first { Self.key(for: $0.fileURL) == key }
     }
-    var isOpening: Bool { !pendingOpens.isEmpty }
+    package var isOpening: Bool { !pendingOpens.isEmpty }
 
     /// The callback may handle a binary, undecodable, or oversized file and return true to
     /// suppress the default sheet. Other read failures are reported through `status`.
-    func open(_ url: URL, parent: NSWindow?, mayPresent: @escaping () -> Bool = { true },
-              onOpenFailure: ((URL, TextDocumentError) -> Bool)? = nil,
-              status: @escaping (String) -> Void) {
+    public func open(_ url: URL, parent: NSWindow?, mayPresent: @escaping () -> Bool = { true },
+                     onOpenFailure: ((URL, TextDocumentError) -> Bool)? = nil,
+                     status: @escaping (String) -> Void) {
         let key = Self.key(for: url)
         if let existing = controller(for: key) {
             existing.present()
@@ -96,7 +117,7 @@ final class TextEditorCoordinator {
     }
 
     @discardableResult
-    func present(_ loaded: LoadedTextDocument, parent: NSWindow?, remote: Bool = false) -> TextEditorWindowController {
+    package func present(_ loaded: LoadedTextDocument, parent: NSWindow?, remote: Bool = false) -> TextEditorWindowController {
         let controller = TextEditorWindowController(
             loaded: loaded,
             fontSize: actions.fontSize(),
@@ -104,6 +125,7 @@ final class TextEditorCoordinator {
             markdownImagePolicy: remote ? .none : actions.markdownImagePolicy(),
             syntaxHighlightingEnabled: actions.syntaxHighlightingEnabled()
         )
+        controller.performTextKeyEquivalent = actions.performTextKeyEquivalent
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.controllers.removeAll { $0 === controller }
@@ -158,7 +180,7 @@ final class TextEditorCoordinator {
 
     /// Asks about each editor with unsaved changes in turn. Completes with false when the user
     /// cancels or a save fails; editors that were saved or discarded are closed.
-    func reviewUnsavedChanges(completion: @escaping (Bool) -> Void) {
+    public func reviewUnsavedChanges(completion: @escaping (Bool) -> Void) {
         guard let next = controllers.first(where: { $0.hasUnsavedChanges }) else {
             completion(true)
             return
@@ -169,17 +191,17 @@ final class TextEditorCoordinator {
         }
     }
 
-    func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
+    public func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
         for controller in controllers {
             controller.applyViewerSettings(markdownImagePolicy: controller.onRemoteSave == nil ? markdownImagePolicy : .none,
                                            syntaxHighlightingEnabled: syntaxHighlightingEnabled)
         }
     }
 
-    static func key(for url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
+    package static func key(for url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
 
     /// Shows the editor's Find bar when its window is key.
-    func showFind(in window: NSWindow?) -> Bool {
+    public func showFind(in window: NSWindow?) -> Bool {
         guard let controller = window?.windowController as? TextEditorWindowController,
               controllers.contains(where: { $0 === controller }) else { return false }
         controller.runTextFinder(.showFindInterface)
@@ -206,17 +228,17 @@ final class TextEditorCoordinator {
 }
 
 /// The built-in editor's window type; its key events are routed by `TextEditorCoordinator`.
-final class TextEditorWindow: NSWindow {}
+package final class TextEditorWindow: NSWindow {}
 
 @MainActor
-final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NSTextViewDelegate, NSMenuItemValidation {
-    private(set) var fileURL: URL
-    private(set) var format: TextDocumentFormat
+public final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NSTextViewDelegate, NSMenuItemValidation {
+    public private(set) var fileURL: URL
+    package private(set) var format: TextDocumentFormat
     private var savedEncoding: InspectorTextEncoding
     private var changeTracker: TextFileChangeTracker
     /// The file used several line-ending kinds; the first save asks before converting them all.
-    private(set) var hasMixedLineEndings: Bool
-    private(set) var hasUnsavedChanges = false {
+    package private(set) var hasMixedLineEndings: Bool
+    public private(set) var hasUnsavedChanges = false {
         didSet { window?.isDocumentEdited = hasUnsavedChanges }
     }
     private var isClosingConfirmed = false
@@ -226,7 +248,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private var syntaxHighlightingEnabled: Bool
     private var cachedPosition: TextLinePosition.Position?
 
-    let textView: NSTextView
+    package let textView: NSTextView
     private let scrollView: NSScrollView
     private let splitView = NSSplitView()
     private let markdownScrollView = NSScrollView()
@@ -241,9 +263,10 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private let wrapCheckbox = NSButton(checkboxWithTitle: String(localized: "Soft Wrap", comment: "Editor status-bar toggle for wrapping long lines."), target: nil, action: nil)
     private let actionsPopup = NSPopUpButton(frame: .zero, pullsDown: true)
 
-    var onClose: (() -> Void)?
-    var remoteSession: RemoteEditSession?
-    var onRemoteSave: ((URL, Data, TextFileSnapshot) -> Void)?
+    fileprivate var performTextKeyEquivalent: ((NSWindow?, NSEvent) -> Bool)?
+    package var onClose: (() -> Void)?
+    package var remoteSession: RemoteEditSession?
+    package var onRemoteSave: ((URL, Data, TextFileSnapshot) -> Void)?
     /// Returns another open editor already editing `url`, if any; Save As refuses such targets.
     var otherEditor: ((URL) -> TextEditorWindowController?)?
 
@@ -274,7 +297,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         updateFormatControls()
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+    public required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     // MARK: Interface
 
@@ -403,6 +426,12 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         ])
         applyWrap()
         window.initialFirstResponder = textView
+        textView.nextKeyView = markdownPreviewButton
+        markdownPreviewButton.nextKeyView = wrapCheckbox
+        wrapCheckbox.nextKeyView = lineEndingPopup
+        lineEndingPopup.nextKeyView = encodingPopup
+        encodingPopup.nextKeyView = actionsPopup
+        actionsPopup.nextKeyView = textView
     }
 
     private func menuItem(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
@@ -460,7 +489,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         updateMarkdownPreview(immediate: true)
     }
 
-    func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
+    fileprivate func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
         let imagePolicyChanged = self.markdownImagePolicy != markdownImagePolicy
         let syntaxChanged = self.syntaxHighlightingEnabled != syntaxHighlightingEnabled
         self.markdownImagePolicy = markdownImagePolicy
@@ -578,7 +607,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         }
     }
 
-    func present() {
+    public func present() {
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(textView)
@@ -588,7 +617,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     func handleKeyEquivalent(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown else { return false }
-        if FocusedTextEditing(in: window)?.performKeyEquivalent(event) == true { return true }
+        if performTextKeyEquivalent?(window, event) == true { return true }
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let characters = event.charactersIgnoringModifiers ?? ""
         // Function keys are pane commands in the main menu (F5 copy, F8 delete…); never let them
@@ -626,7 +655,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     // MARK: Text view delegate
 
-    func textDidChange(_ notification: Notification) {
+    public func textDidChange(_ notification: Notification) {
         cachedPosition = nil
         hasUnsavedChanges = true
         updatePosition()
@@ -634,7 +663,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         updateMarkdownPreview()
     }
 
-    func textViewDidChangeSelection(_ notification: Notification) { updatePosition() }
+    public func textViewDidChangeSelection(_ notification: Notification) { updatePosition() }
 
     // MARK: Format changes
 
@@ -673,7 +702,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         applyWrap()
     }
 
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(toggleByteOrderMark(_:)):
             menuItem.state = format.includesByteOrderMark ? .on : .off
@@ -690,7 +719,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     // MARK: Saving
 
-    @objc func saveDocument(_ sender: Any?) { save(completion: nil) }
+    @objc package func saveDocument(_ sender: Any?) { save(completion: nil) }
 
     /// Saves to the current URL, confirming first when the file on disk is not the version this
     /// window loaded or last saved (including changes the user chose to keep editing over).
@@ -715,7 +744,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         write(to: fileURL, completion: completion)
     }
 
-    @objc func saveDocumentAs(_ sender: Any?) { chooseSaveDestination(completion: nil) }
+    @objc package func saveDocumentAs(_ sender: Any?) { chooseSaveDestination(completion: nil) }
 
     private func chooseSaveDestination(completion: ((Bool) -> Void)?) {
         guard let window else { completion?(false); return }
@@ -733,7 +762,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     /// Saves under `url` and continues editing that file. A file already open in another editor
     /// window is refused, since writing it would leave that window's text out of date and two
     /// windows editing one file; the user closes the other window first.
-    func saveAs(to url: URL, completion: ((Bool) -> Void)?) {
+    package func saveAs(to url: URL, completion: ((Bool) -> Void)?) {
         let destination = TextEditorCoordinator.key(for: url)
         if let other = otherEditor?(destination) {
             let alert = NSAlert()
@@ -828,7 +857,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     }
 
     /// Rereads the file from disk, keeping the cursor line when possible.
-    func reload(encoding: InspectorTextEncoding? = nil) {
+    package func reload(encoding: InspectorTextEncoding? = nil) {
         do {
             let loaded = try TextDocumentFile.load(from: fileURL, encoding: encoding)
             let line = TextLinePosition.position(at: textView.selectedRange().location, in: textView.string as NSString).line
@@ -882,14 +911,14 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     // MARK: Closing and external changes
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard hasUnsavedChanges, !isClosingConfirmed else { return true }
         reviewUnsavedChanges { _ in }
         return false
     }
 
     /// Asks whether to save unsaved changes, then closes the window unless the user cancels.
-    func reviewUnsavedChanges(completion: @escaping (Bool) -> Void) {
+    fileprivate func reviewUnsavedChanges(completion: @escaping (Bool) -> Void) {
         guard hasUnsavedChanges else { closeConfirmed(); completion(true); return }
         present()
         let alert = NSAlert()
@@ -923,7 +952,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         close()
     }
 
-    func windowWillClose(_ notification: Notification) {
+    public func windowWillClose(_ notification: Notification) {
         syntaxHighlightTask?.cancel()
         syntaxHighlightTask = nil
         hideMarkdownPreview()
@@ -931,11 +960,11 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         onClose = nil
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { checkForExternalChanges() }
+    public func windowDidBecomeKey(_ notification: Notification) { checkForExternalChanges() }
 
     /// Offers to reload when the file changed on disk since it was opened or saved and the user has
     /// not already been told about that change.
-    func checkForExternalChanges() {
+    package func checkForExternalChanges() {
         guard !isCheckingDisk, window?.attachedSheet == nil else { return }
         let current = TextFileSnapshot.current(at: fileURL)
         guard changeTracker.shouldNotify(current) else { return }

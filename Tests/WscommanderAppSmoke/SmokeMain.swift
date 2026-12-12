@@ -5,6 +5,8 @@ import QuickLookUI
 import WebKit
 import Foundation
 import WscommanderCore
+import WscommanderEditor
+import WscommanderLister
 import PDFKit
 
 private let directCopySmokeButtonID = UUID(uuidString: "0A84EA4D-B802-46CE-A2B3-909F05EC3C63")!
@@ -10634,9 +10636,9 @@ private extension AppKitSmoke {
                                                        commandDispatcher: dispatcher)
         dispatcher.register("lister.toggleWrap") { [weak controller] _ in controller?.toggleInspectorWordWrap() }
         dispatcher.register("lister.nextFile") { [weak controller] _ in controller?.moveToNextFile() }
-        dispatcher.register("lister.modeHex") { [weak controller] _ in controller?.setInspectorMode(1) }
-        dispatcher.register("lister.modeImage") { [weak controller] _ in controller?.setInspectorMode(2) }
-        dispatcher.register("lister.modePreview") { [weak controller] _ in controller?.setInspectorMode(3) }
+        dispatcher.register("lister.modeHex") { [weak controller] _ in controller?.setInspectorMode(.hex) }
+        dispatcher.register("lister.modeImage") { [weak controller] _ in controller?.setInspectorMode(.image) }
+        dispatcher.register("lister.modePreview") { [weak controller] _ in controller?.setInspectorMode(.preview) }
         dispatcher.register("lister.close") { [weak controller] _ in controller?.closeInspector() }
         controller.showWindow(self)
         guard let window = controller.window else { throw NSError(domain: "Lister smoke", code: 2) }
@@ -14152,6 +14154,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     let settings = SettingsCoordinator(url: auditRoot.appendingPathComponent("settings.json"))
     let dispatcher = CommandDispatcher(registry: registry, settings: settings) { CommandAvailabilityContext() }
     let launcher = RecordingApplicationLauncher()
+    let editor = appDelegate.textEditors.present(try TextDocumentFile.load(from: fixture), parent: appDelegate.window)
     let controllers: [NSWindowController] = [
         SettingsWindowController(settings: settings, registry: registry),
         CommandPaletteWindowController(registry: registry, dispatcher: dispatcher, settings: settings),
@@ -14187,6 +14190,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         UtilityChecksumResultsWindowController(
             ChecksumVerification(entries: [ChecksumEntryResult(name: fixture.lastPathComponent, status: .ok)], malformedLines: [])
         ),
+        editor,
         HelpWindowController(commandRegistry: registry, bindingsProvider: { dispatcher.effectiveBindings(for: $0) }, onOpenURL: { _ in })
     ]
     for controller in controllers { controller.showWindow(nil) }
@@ -14432,7 +14436,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
                !(node.identifier?.rawValue.contains("NSOutlineViewDisclosureButton") ?? false) {
                 focusable.append(control)
             } else if node is NSTextView,
-                      ["inspector-text-view", "command-output-text"].contains(node.identifier?.rawValue ?? ""),
+                      node === editor.textView || ["inspector-text-view", "command-output-text"].contains(node.identifier?.rawValue ?? ""),
                       node.acceptsFirstResponder, !isEffectivelyHidden(node) {
                 focusable.append(node)
             }
@@ -14861,7 +14865,7 @@ private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: U
     guard waitFor({ matchStatus(at: 0) && textView.selectedRange().length == 1 }) else {
         throw smokeError("Lister Find Previous did not return to byte 0.")
     }
-    controller.setInspectorMode(1)
+    controller.setInspectorMode(.hex)
     guard let hexTable = findListerView("inspector-hex-table", in: content) as? NSTableView else {
         throw smokeError("Lister search smoke could not find the hexadecimal view.")
     }
@@ -15045,7 +15049,7 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     let previousWeb = findView("inspector-web-view", in: content) as? WKWebView
     print("SMOKE ASSERT PASS: .html opens in Web mode with WKWebView")
 
-    controller.setInspectorMode(0)
+    controller.setInspectorMode(.text)
     try waitFor("HTML source after switching from Web to Text") {
         mode.selectedSegment == 0 && textView.string.contains("<h1>Local HTML fixture</h1>")
     }

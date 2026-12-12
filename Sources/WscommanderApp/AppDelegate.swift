@@ -2,6 +2,9 @@ import AppKit
 import QuickLookUI
 import UniformTypeIdentifiers
 import WscommanderCore
+import WscommanderEditor
+import WscommanderLister
+import WscommanderViewerUI
 import Darwin
 
 @MainActor
@@ -1981,6 +1984,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             self.openFile(url, in: application, request: request) { message in
                 if let message { request.pane.setStatus(message) }
             }
+        },
+        performTextKeyEquivalent: { window, event in
+            FocusedTextEditing(in: window)?.performKeyEquivalent(event) == true
         }
     ))
 

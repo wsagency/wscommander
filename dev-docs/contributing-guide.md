@@ -74,6 +74,8 @@ Maintainer checkouts name the public repository `github` and also carry an inter
 |---|---|---|
 | `Sources/WscommanderCore/` | The headless engine, built as `WscommanderCore.framework`: listings, file operations, archives, `SFTPClient` and `FTPClient`, search, checksums, the command and key-binding catalogs, the automation API and MCP server (`AutomationMethods.swift`, `AutomationDispatcher.swift`, `AutomationMCP.swift`), `HelpCatalog` (generated from `docs/guide/`). | Foundation and Darwin only. It never imports `AppKit` or `Cocoa`; CI fails the pull request if it does. |
 | `Sources/WscommanderApp/` | The AppKit application: `AppDelegate`, `CommandDispatcher` and the `*CommandRegistrar.swift` files, `PaneViewController` with its pane adapters, window controllers, `AutomationController`, `Localizable.xcstrings`. | Every user-facing string goes through `String(localized:)` and has Croatian (`hr`) and German (`de`) entries in the catalog (see [`TRANSLATING.md`](../TRANSLATING.md)). |
+| `Sources/WscommanderLister/` and `Sources/WscommanderEditor/` | The F3 inspection and F4 editing frameworks. | Keep host commands, pane selection and remote queue orchestration in the app. Both frameworks use the app's string catalog. |
+| `Sources/WscommanderViewerUI/` | AppKit helpers shared by Lister and Editor, including Markdown, syntax styling and image decoding. | Use Core for parsing and file I/O. |
 | `Sources/wsc/wsc` | The `wsc` terminal launcher, a POSIX `/bin/sh` script copied into the app bundle. It also embeds the `wsc guard` payloads. | The embedded payloads stay byte-identical to the files in `Scripts/agent-guard/`. |
 | `Sources/wsc-mcp/` | The `wsc-mcp` helper: a stdio-to-Unix-socket MCP bridge. `main.swift` only calls `AutomationBridge.run()`; the logic is in Core. | Keep it a thin entry point. |
 | `Scripts/agent-guard/` | The canonical AI agent guard templates: `force-wscommander.js`, `claude-settings.json`, `codex-wscommander.rules`, `agent-policy-snippet.md`. | Edit here first, then mirror into `Sources/wsc/wsc`. |
@@ -91,7 +93,7 @@ Two rules about Core deserve detail:
 
 Where new files go:
 
-- `Sources/WscommanderCore/` and `Tests/WscommanderCoreTests/` are synchronized folders. A new `.swift` file there is part of its target as soon as it exists.
+- `Sources/WscommanderCore/`, `Tests/WscommanderCoreTests/` and the three Lister, Editor and ViewerUI framework folders are synchronized folders. A new `.swift` file there is part of its target as soon as it exists.
 - `Sources/WscommanderApp/` uses explicit file references (only its `NetworkVolumes/` subfolder is synchronized). Add a new file to **both** the `Wscommander` app target and the `WscommanderAppSmoke` target, because the smoke compiles the production AppKit sources.
 
 ## 3. Reuse before you add

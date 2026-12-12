@@ -44,9 +44,9 @@ enum SyntaxHighlightPalette {
 }
 
 @MainActor
-enum SyntaxHighlightStyler {
+package enum SyntaxHighlightStyler {
     /// Builds an attributed string with monospaced `font` and syntax-colored foreground ranges.
-    static func attributedString(for text: String, language: SyntaxLanguage?, font: NSFont) -> NSAttributedString {
+    package static func attributedString(for text: String, language: SyntaxLanguage?, font: NSFont) -> NSAttributedString {
         let baseAttributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: NSColor.textColor
@@ -65,7 +65,7 @@ enum SyntaxHighlightStyler {
     }
 
     /// Applies syntax colors via layout/rendering attributes so plain-text `textStorage`, undo history, and `string` remain untouched.
-    static func applyTokens(_ tokens: [SyntaxToken], expectedUTF16Length: Int, to textView: NSTextView) {
+    package static func applyTokens(_ tokens: [SyntaxToken], expectedUTF16Length: Int, to textView: NSTextView) {
         guard (textView.string as NSString).length == expectedUTF16Length else { return }
 
         if let textLayoutManager = textView.textLayoutManager,
@@ -114,7 +114,7 @@ enum SyntaxHighlightStyler {
         }
     }
 
-    static func clearTemporaryHighlighting(in textView: NSTextView) {
+    package static func clearTemporaryHighlighting(in textView: NSTextView) {
         let length = (textView.string as NSString).length
         if let textLayoutManager = textView.textLayoutManager,
            let contentStorage = textLayoutManager.textContentManager as? NSTextContentStorage {
@@ -196,19 +196,19 @@ private final class MarkdownRedirectGuard: NSObject, URLSessionTaskDelegate, Sen
     }
 }
 
-actor NativeMarkdownPreview {
-    static let shared = NativeMarkdownPreview()
-    static let maximumBytes = 1024 * 1024
+package actor NativeMarkdownPreview {
+    package static let shared = NativeMarkdownPreview()
+    package static let maximumBytes = 1024 * 1024
     static let maximumImageBytes = 16 * 1024 * 1024
     static let maximumImagePreviewSide = 2_048
     static let maximumImagesPerDocument = 32
     static let maximumCachedImages = 64
 
-    enum PreviewError: LocalizedError {
+    package enum PreviewError: LocalizedError {
         case tooLarge
         case cannotRender
 
-        var errorDescription: String? {
+        package var errorDescription: String? {
             switch self {
             case .tooLarge:
                 String(localized: "This document is too large to render as Markdown.", comment: "Status for a Markdown preview above its rendering limit.")
@@ -241,7 +241,7 @@ actor NativeMarkdownPreview {
         return URLSession(configuration: config, delegate: redirectGuard, delegateQueue: nil)
     }()
 
-    func parse(_ source: String) throws -> AttributedString {
+    package func parse(_ source: String) throws -> AttributedString {
         guard source.utf8.count <= Self.maximumBytes else { throw PreviewError.tooLarge }
         try Task.checkCancellation()
         let markdown = try AttributedString(markdown: source, options: .init(
@@ -327,7 +327,7 @@ actor NativeMarkdownPreview {
     }
 
     @MainActor
-    static func makeTextView() -> NSTextView {
+    package static func makeTextView() -> NSTextView {
         let view = NSTextView()
         view.isEditable = false
         view.isSelectable = true
@@ -343,7 +343,7 @@ actor NativeMarkdownPreview {
     }
 
     @MainActor
-    static func cancelRender(in view: NSTextView) {
+    package static func cancelRender(in view: NSTextView) {
         viewRenderGenerations.setObject(NSUUID(), forKey: view)
     }
 
@@ -383,7 +383,7 @@ actor NativeMarkdownPreview {
     /// Renders Markdown into `view` immediately with cached images, and returns an async task loading any missing local/remote raster images.
     @MainActor
     @discardableResult
-    static func render(_ markdown: AttributedString,
+    package static func render(_ markdown: AttributedString,
                        in view: NSTextView,
                        fontSize: CGFloat,
                        documentURL: URL?,

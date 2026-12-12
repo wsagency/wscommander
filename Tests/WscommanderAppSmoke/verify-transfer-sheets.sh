@@ -21,7 +21,9 @@ for language in en hr; do
   contents="$scratch/$language.app/Contents"
   mkdir -p "$contents/MacOS" "$contents/Resources"
   cp "$smoke_binary" "$contents/MacOS/WscommanderAppSmoke"
-  ln -s "$(dirname "$smoke_binary")/WscommanderCore.framework" "$contents/MacOS/"
+  for framework in WscommanderCore WscommanderViewerUI WscommanderLister WscommanderEditor; do
+    ln -s "$(dirname "$smoke_binary")/$framework.framework" "$contents/MacOS/"
+  done
   if [[ -d "$app_resources/$language.lproj" ]]; then
     ln -s "$app_resources/$language.lproj" "$contents/Resources/"
   fi

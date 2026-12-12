@@ -125,6 +125,18 @@ final class LocalizationCatalogTests: XCTestCase {
         }
     }
 
+    // The feature frameworks use the app's catalog. Include new sources in their synchronized
+    // folders automatically in both the raw UI literal and catalog coverage checks.
+    private let viewerModules = ["WscommanderLister", "WscommanderEditor", "WscommanderViewerUI"]
+
+    private func viewerSources(beside appDirectory: URL) throws -> [URL] {
+        try viewerModules.flatMap { module in
+            let directory = appDirectory.deletingLastPathComponent().appendingPathComponent(module)
+            return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "swift" }
+        }
+    }
+
     func testOwnedWindowUIConstructorsDoNotContainRawStringLiterals() throws {
         let appDirectory = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -132,10 +144,10 @@ final class LocalizationCatalogTests: XCTestCase {
             .standardizedFileURL
         let files = [
             "SettingsWindowController.swift", "KeyboardSettingsWindowController.swift", "CommandPaletteWindowController.swift",
-            "SearchWindowController.swift", "FileInspectorWindowController.swift", "BatchRenameWindowController.swift",
+            "SearchWindowController.swift", "BatchRenameWindowController.swift",
             "CommanderUtilityMenus.swift", "HotlistControllers.swift", "NetworkConnectionWindowController.swift",
             "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift", "CommandLineBarViewController.swift",
-            "UserCommandBarViewController.swift", "ExternalOpenHandling.swift", "TextEditorWindowController.swift",
+            "UserCommandBarViewController.swift", "ExternalOpenHandling.swift",
             "AutomationSettingsViewController.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "UpdateWindowController.swift", "WorkspaceTheme.swift", "FontPickerControl.swift", "HelpWindowController.swift"
         ]
         let patterns = [
@@ -148,8 +160,10 @@ final class LocalizationCatalogTests: XCTestCase {
             #"addButton\(withTitle:\s*\"[^\"]+\""#
         ]
         let regexes = try patterns.map { try NSRegularExpression(pattern: $0) }
-        for file in files {
-            let contents = try String(contentsOf: appDirectory.appendingPathComponent(file), encoding: .utf8)
+        let sources = files.map { appDirectory.appendingPathComponent($0) } + (try viewerSources(beside: appDirectory))
+        for url in sources {
+            let file = url.lastPathComponent
+            let contents = try String(contentsOf: url, encoding: .utf8)
             for (number, line) in contents.components(separatedBy: .newlines).enumerated() {
                 // These fixed numeric/date input examples are formats, not translatable prose.
                 if file == "SettingsWindowController.swift", line.contains(#"field.placeholderString = "\(Int(min))–\(Int(max))""#) { continue }
@@ -236,7 +250,7 @@ final class LocalizationCatalogTests: XCTestCase {
         let coreDirectory = testDirectory.appendingPathComponent("../../Sources/WscommanderCore").standardizedFileURL
         let appFiles = [
             "SettingsWindowController.swift", "KeyboardSettingsWindowController.swift", "CommandPaletteWindowController.swift",
-            "CommandDispatcher.swift", "CommandMenuBuilder.swift", "SearchWindowController.swift", "FileInspectorWindowController.swift",
+            "CommandDispatcher.swift", "CommandMenuBuilder.swift", "SearchWindowController.swift",
             "BatchRenameWindowController.swift", "CommanderUtilityMenus.swift", "HotlistControllers.swift",
             "NetworkConnectionWindowController.swift", "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift",
             "CommandLineBarViewController.swift", "UserCommandBarViewController.swift", "ExternalOpenHandling.swift",
@@ -247,7 +261,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "FullPanePresentationAdapter.swift", "CollectionPanePresentationAdapter.swift", "PaneBranchViewAdapter.swift",
             "PaneDragDropAdapter.swift", "PaneLocationMenuAdapter.swift", "PaneQuickLookPreviewAdapter.swift",
             "PaneTabStripAdapter.swift", "PaneVolumeStatusAdapter.swift", "PaneMetadataLoader.swift",
-            "CommanderTableView.swift", "OperationPresentationCoordinator.swift", "PaneContextMenuController.swift", "TextEditorWindowController.swift",
+            "CommanderTableView.swift", "OperationPresentationCoordinator.swift", "PaneContextMenuController.swift",
             "TransferDestinationSheet.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "UpdateWindowController.swift", "WorkspaceTheme.swift", "FontPickerControl.swift"
         ]
         let coreFiles = [
@@ -267,18 +281,20 @@ final class LocalizationCatalogTests: XCTestCase {
             XCTAssertTrue(keys.contains(command.titleKey), "Missing catalog key for command title: \(command.titleKey)")
         }
         let regex = try NSRegularExpression(pattern: #"String\(localized:\s*"((?:\\.|[^"\\])*)""#)
-        for (directory, files) in [(appDirectory, appFiles), (coreDirectory, coreFiles)] {
-            for file in files {
-                let source = try String(contentsOf: directory.appendingPathComponent(file), encoding: .utf8)
-                for (lineNumber, line) in source.components(separatedBy: .newlines).enumerated() {
-                    let range = NSRange(line.startIndex..<line.endIndex, in: line)
-                    for match in regex.matches(in: line, range: range) {
-                        guard let captureRange = Range(match.range(at: 1), in: line) else { continue }
-                        let key = String(line[captureRange])
-                        // Interpolated and escaped literals compile to formatted keys; these use the shared format-specifier test.
-                        guard !key.contains(#"\("#), !key.contains("\\") else { continue }
-                        XCTAssertTrue(keys.contains(key), "\(file):\(lineNumber + 1) localization key missing from Localizable.xcstrings: \(key)")
-                    }
+        let sources = appFiles.map { appDirectory.appendingPathComponent($0) }
+            + coreFiles.map { coreDirectory.appendingPathComponent($0) }
+            + (try viewerSources(beside: appDirectory))
+        for url in sources {
+            let file = url.lastPathComponent
+            let source = try String(contentsOf: url, encoding: .utf8)
+            for (lineNumber, line) in source.components(separatedBy: .newlines).enumerated() {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                for match in regex.matches(in: line, range: range) {
+                    guard let captureRange = Range(match.range(at: 1), in: line) else { continue }
+                    let key = String(line[captureRange])
+                    // Interpolated and escaped literals compile to formatted keys; these use the shared format-specifier test.
+                    guard !key.contains(#"\("#), !key.contains("\\") else { continue }
+                    XCTAssertTrue(keys.contains(key), "\(file):\(lineNumber + 1) localization key missing from Localizable.xcstrings: \(key)")
                 }
             }
         }
@@ -301,7 +317,7 @@ final class LocalizationCatalogTests: XCTestCase {
         let keys = Array((catalog["strings"] as! [String: Any]).keys)
         let specifier = #"%(?:hh|h|ll|l|q|z|t|j)?[@dDiuUxXoOfFeEgGaAcCsSp]"#
         var checked = 0
-        for directory in ["WscommanderApp", "WscommanderCore"] {
+        for directory in ["WscommanderApp", "WscommanderCore"] + viewerModules {
             let directoryURL = sources.appendingPathComponent(directory)
             for file in try FileManager.default.contentsOfDirectory(atPath: directoryURL.path) where file.hasSuffix(".swift") {
                 let source = Array(try String(contentsOf: directoryURL.appendingPathComponent(file), encoding: .utf8))

@@ -2,16 +2,16 @@ import AppKit
 import ImageIO
 import WscommanderCore
 
-struct ListerDecodedImage: Sendable {
-    let pixels: CGImage
-    let width: Int
-    let height: Int
+package struct ListerDecodedImage: Sendable {
+    package let pixels: CGImage
+    package let width: Int
+    package let height: Int
 }
 
 /// Only one ImageIO decode can be active. A cancelled decode that has already entered ImageIO
 /// can finish, but new requests cannot stack decoder allocations while it runs.
-actor ListerImageDecoder {
-    static let shared = ListerImageDecoder()
+package actor ListerImageDecoder {
+    package static let shared = ListerImageDecoder()
     private static let maximumFileSize = 64 * 1024 * 1024
     private static let maximumSourcePixels = 64_000_000
     private static let maximumSourceSide = 32_768
@@ -26,11 +26,11 @@ actor ListerImageDecoder {
         "public.pbm", "com.microsoft.dds"
     ]
 
-    enum DecodeError: LocalizedError {
+    package enum DecodeError: LocalizedError {
         case tooLarge
         case unreadable
 
-        var errorDescription: String? {
+        package var errorDescription: String? {
             switch self {
             case .tooLarge:
                 String(localized: "This image exceeds the preview size limit.", comment: "Lister status when image dimensions or encoded size exceed the preview limit.")
@@ -40,7 +40,7 @@ actor ListerImageDecoder {
         }
     }
 
-    func decode(_ reader: PagedFileReader) throws -> ListerDecodedImage {
+    package func decode(_ reader: PagedFileReader) throws -> ListerDecodedImage {
         try Task.checkCancellation()
         guard reader.fileSize <= Self.maximumFileSize else { throw DecodeError.tooLarge }
         let data = try reader.read(offset: 0, count: Int(reader.fileSize))
@@ -81,57 +81,5 @@ actor ListerImageDecoder {
         let orientation = properties[kCGImagePropertyOrientation] as? UInt32 ?? 1
         let rotated = (5...8).contains(orientation)
         return ListerDecodedImage(pixels: pixels, width: rotated ? height : width, height: rotated ? width : height)
-    }
-}
-
-@MainActor
-final class ListerImageView: NSImageView {
-    private var sourceSize: NSSize?
-    // AppKit's NSImage representations can include the screen backing scale.
-    private(set) var decodedPixelSize: NSSize?
-    var zoom: CGFloat?
-
-    func display(_ decoded: ListerDecodedImage, in viewport: NSSize) {
-        let size = NSSize(width: decoded.width, height: decoded.height)
-        sourceSize = size
-        decodedPixelSize = NSSize(width: decoded.pixels.width, height: decoded.pixels.height)
-        let bitmap = NSImage(cgImage: decoded.pixels, size: .zero)
-        bitmap.cacheMode = .never
-        imageScaling = .scaleNone
-        imageAlignment = .alignCenter
-        image = bitmap
-        layout(toFit: viewport)
-    }
-
-    func clear() {
-        image = nil
-        sourceSize = nil
-        decodedPixelSize = nil
-        zoom = nil
-    }
-
-    func fitScale(in viewport: NSSize) -> CGFloat? {
-        guard let sourceSize, viewport.width > 0, viewport.height > 0 else { return nil }
-        return min(viewport.width / sourceSize.width, viewport.height / sourceSize.height)
-    }
-
-    func layout(toFit viewport: NSSize) {
-        guard let image, let sourceSize, let scale = zoom ?? fitScale(in: viewport) else { return }
-        let displaySize = NSSize(width: sourceSize.width * scale, height: sourceSize.height * scale)
-        if image.size != displaySize {
-            image.size = displaySize
-            needsDisplay = true
-        }
-        let documentSize = NSSize(width: max(viewport.width, ceil(displaySize.width)),
-                                  height: max(viewport.height, ceil(displaySize.height)))
-        if frame.size != documentSize { setFrameSize(documentSize) }
-    }
-}
-
-@MainActor
-final class ListerContentScrollView: NSScrollView {
-    override func layout() {
-        super.layout()
-        (documentView as? ListerImageView)?.layout(toFit: contentSize)
     }
 }

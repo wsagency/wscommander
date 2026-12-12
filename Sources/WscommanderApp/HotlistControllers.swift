@@ -1,5 +1,6 @@
 import AppKit
 import WscommanderCore
+import WscommanderViewerUI
 
 @MainActor
 public final class HotlistMenuController: NSObject, NSMenuDelegate {

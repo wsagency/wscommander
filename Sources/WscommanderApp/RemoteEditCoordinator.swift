@@ -1,5 +1,6 @@
 import AppKit
 import WscommanderCore
+import WscommanderEditor
 
 /// Only a successful write by the built-in editor can start a remote save. In particular,
 /// changes made by another app to the working file are never uploaded by a watcher.

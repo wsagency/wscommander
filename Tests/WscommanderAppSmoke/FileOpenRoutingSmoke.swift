@@ -1,5 +1,7 @@
 import AppKit
 import WscommanderCore
+import WscommanderEditor
+import WscommanderLister
 
 @MainActor
 enum FileOpenRoutingSmoke {
@@ -346,6 +348,10 @@ enum FileOpenRoutingSmoke {
             try navigate(left, location)
             try select(name)
             let before = recording.requests.count
+            for command: CommandID in ["file.openAsText", "file.forceEditAsText"] {
+                try check(!dispatcher.isAvailable(command) && !dispatcher.invoke(command),
+                          "A local-only text command ran on a staged file.")
+            }
             if case .archive = location { try check(!dispatcher.isAvailable("file.edit"), "Editing was available in an archive.") }
             _ = dispatcher.invoke("file.inspect")
             try expectLister(name, mode: 0)

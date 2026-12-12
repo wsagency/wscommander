@@ -1,5 +1,7 @@
 import AppKit
 import WscommanderCore
+import WscommanderEditor
+import WscommanderLister
 
 struct CommandMenuInvocation {
     let commandID: CommandID
@@ -156,6 +158,10 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
         }
         return false
     }
+}
+
+extension CommandDispatcher: ListerCommandRouting {
+    func routeListerKey(_ event: NSEvent) -> Bool { route(event, scope: .lister) }
 }
 
 enum TextEditAction: String, CaseIterable {

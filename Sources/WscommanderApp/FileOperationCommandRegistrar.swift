@@ -1,5 +1,6 @@
 import AppKit
 import WscommanderCore
+import WscommanderLister
 
 @MainActor
 extension AppDelegate {
@@ -51,15 +52,15 @@ extension AppDelegate {
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
         dispatcher.register("lister.pageUp", handler: { [weak self] _ in self?.fileInspectorWindowController?.loadPreviousInspectorPage() },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modeText", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(0) },
+        dispatcher.register("lister.modeText", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(.text) },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modeHex", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(1) },
+        dispatcher.register("lister.modeHex", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(.hex) },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modeImage", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(2) },
+        dispatcher.register("lister.modeImage", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(.image) },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modePreview", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(3) },
+        dispatcher.register("lister.modePreview", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(.preview) },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modeWeb", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(4) },
+        dispatcher.register("lister.modeWeb", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(.web) },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
         dispatcher.register("lister.imageActualSize", handler: { [weak self] _ in self?.fileInspectorWindowController?.showImageActualSize() },
                             validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })

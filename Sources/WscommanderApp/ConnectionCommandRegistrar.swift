@@ -1,5 +1,6 @@
 import AppKit
 import WscommanderCore
+import WscommanderEditor
 
 @MainActor
 extension AppDelegate {

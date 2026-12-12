@@ -2,23 +2,38 @@ import AppKit
 import QuickLookUI
 import WebKit
 import WscommanderCore
+import WscommanderViewerUI
+
+private extension ListerFormat {
+    var listerTitle: String {
+        switch self {
+        case .text: String(localized: "Text", comment: "Lister display mode for text.")
+        case .hex: String(localized: "Hex", comment: "Lister display mode for hexadecimal bytes.")
+        case .image: String(localized: "Image", comment: "Lister display mode for images.")
+        case .preview: String(localized: "Preview", comment: "Lister display mode using Quick Look.")
+        case .web: String(localized: "Web", comment: "Lister display mode for HTML pages.")
+        case .markdown: String(localized: "Markdown", comment: "Lister display mode for rendered Markdown.")
+        }
+    }
+}
+
+/// The host resolves shortcuts and identifies client-driven commands in the invoking turn.
+@MainActor
+public protocol ListerCommandRouting: AnyObject {
+    var isInvokingForAutomation: Bool { get }
+    func routeListerKey(_ event: NSEvent) -> Bool
+}
 
 @MainActor
-final class FileInspectorWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, WKNavigationDelegate {
+public final class FileInspectorWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, WKNavigationDelegate {
     private static let formats: [ListerFormat] = [.text, .hex, .image, .preview, .web, .markdown]
 
-    private let commandDispatcher: CommandDispatcher
+    private let commandDispatcher: any ListerCommandRouting
     private var url: URL
     private var orderedFileURLs: [URL]
     private var siblingIndex: Int
-    private let modeChoice = NSSegmentedControl(labels: [
-        String(localized: "Text", comment: "Lister display mode for text."),
-        String(localized: "Hex", comment: "Lister display mode for hexadecimal bytes."),
-        String(localized: "Image", comment: "Lister display mode for images."),
-        String(localized: "Preview", comment: "Lister display mode using Quick Look."),
-        String(localized: "Web", comment: "Lister display mode for HTML pages."),
-        String(localized: "Markdown", comment: "Lister display mode for rendered Markdown.")
-    ], trackingMode: .selectOne, target: nil, action: nil)
+    private let modeChoice = NSSegmentedControl(labels: FileInspectorWindowController.formats.map(\.listerTitle),
+                                                trackingMode: .selectOne, target: nil, action: nil)
     private let prefixChoice = NSPopUpButton()
     private let fallbackChoice = NSPopUpButton()
     private let fileInfo = NSTextField(wrappingLabelWithString: String(localized: "Reading a bounded file prefix…", comment: "Lister status while reading the start of a file."))
@@ -75,26 +90,26 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     /// text, hex, an image, or Markdown, never by WebKit or Quick Look, which run a page's scripts or
     /// request what it refers to. This holds until the user opens a file, moves to one, or
     /// chooses Web or Preview: those are the user's decisions.
-    private(set) var showsAutomationChosenFile = false
+    public private(set) var showsAutomationChosenFile = false
     private var displayedFormat: ListerFormat? {
         Self.formats.indices.contains(modeChoice.selectedSegment) ? Self.formats[modeChoice.selectedSegment] : nil
     }
     private var automationIsChoosingFile: Bool {
         commandDispatcher.isInvokingForAutomation || ViewChangeTurn.origin(ofPendingWork: .user) == .automation
     }
-    var isImageMode: Bool { displayedFormat == .image }
-    var canAdjustInspectorFont: Bool { displayedFormat == .text || displayedFormat == .hex }
+    public var isImageMode: Bool { displayedFormat == .image }
+    public var canAdjustInspectorFont: Bool { displayedFormat == .text || displayedFormat == .hex }
 
     /// An initial format can force Text or Hex for this file. In automatic mode, returning true
     /// from the failure callback hands fallback to the caller and dismisses this inspection.
-    init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher,
-         wordWrap: Bool = true, fontSize: CGFloat = 12,
-         markdownImagePolicy: MarkdownImagePolicy = .all,
-         syntaxHighlightingEnabled: Bool = true,
-         prefersText: ((URL) -> Bool)? = nil,
-         initialFormat: ListerFormat? = nil, selectionIsFromAutomation: Bool = false,
-         onAutomaticRenderFailure: ((URL) -> Bool)? = nil,
-         onViewSettingsChanged: ((Bool, CGFloat) -> Void)? = nil) {
+    public init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: any ListerCommandRouting,
+                wordWrap: Bool = true, fontSize: CGFloat = 12,
+                markdownImagePolicy: MarkdownImagePolicy = .all,
+                syntaxHighlightingEnabled: Bool = true,
+                prefersText: ((URL) -> Bool)? = nil,
+                initialFormat: ListerFormat? = nil, selectionIsFromAutomation: Bool = false,
+                onAutomaticRenderFailure: ((URL) -> Bool)? = nil,
+                onViewSettingsChanged: ((Bool, CGFloat) -> Void)? = nil) {
         self.url = url.standardizedFileURL
         self.commandDispatcher = commandDispatcher
         self.prefersText = prefersText
@@ -117,7 +132,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 self.fileInfo.stringValue = String(localized: "Search cancelled.", comment: "Lister status when the current search is cancelled.")
                 return true
             }
-            return self?.commandDispatcher.route(event, scope: .lister) ?? false
+            return self?.commandDispatcher.routeListerKey(event) ?? false
         }
         window.previewClipboardTarget = { [weak self] in self?.focusedClipboardPreview() }
         window.delegate = self
@@ -126,13 +141,13 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                          onAutomaticRenderFailure: onAutomaticRenderFailure)
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-    var onWillClose: (() -> Void)?
-    var onViewSettingsChanged: ((Bool, CGFloat) -> Void)?
+    public required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+    public var onWillClose: (() -> Void)?
+    public var onViewSettingsChanged: ((Bool, CGFloat) -> Void)?
 
-    func inspect(_ url: URL, initialFormat: ListerFormat? = nil,
-                 selectionIsFromAutomation: Bool = false,
-                 onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
+    public func inspect(_ url: URL, initialFormat: ListerFormat? = nil,
+                        selectionIsFromAutomation: Bool = false,
+                        onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
         let standardized = url.standardizedFileURL
         if let index = orderedFileURLs.firstIndex(of: standardized) {
             siblingIndex = index
@@ -152,9 +167,9 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         showWindow(self)
         window?.makeKeyAndOrderFront(self)
     }
-    func inspect(_ url: URL, orderedFileURLs: [URL], initialFormat: ListerFormat? = nil,
-                 selectionIsFromAutomation: Bool = false,
-                 onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
+    public func inspect(_ url: URL, orderedFileURLs: [URL], initialFormat: ListerFormat? = nil,
+                        selectionIsFromAutomation: Bool = false,
+                        onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
         self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
         inspect(url, initialFormat: initialFormat, selectionIsFromAutomation: selectionIsFromAutomation,
                 onAutomaticRenderFailure: onAutomaticRenderFailure)
@@ -172,7 +187,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         loadPreview()
     }
 
-    func windowWillClose(_ notification: Notification) {
+    public func windowWillClose(_ notification: Notification) {
         inspectionGeneration = UUID()
         inspectionTask?.cancel()
         inspectionTask = nil
@@ -184,7 +199,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private func buildInterface() {
-        modeChoice.selectedSegment = 0
+        selectFormat(.text)
         modeChoice.target = self
         modeChoice.action = #selector(modeChanged(_:))
         modeChoice.setAccessibilityIdentifier("inspector-mode")
@@ -322,7 +337,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         return group
     }
 
-    override func showWindow(_ sender: Any?) {
+    public override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
         if inspection != nil, displayedFormat == .preview, quickLookView?.previewItem == nil { mountQuickLook() }
     }
@@ -340,9 +355,13 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         // A Markdown document always uses the native renderer or a raw view, even when it
         // contains inline HTML or a generator would recognize it as another format.
         let isMarkdown = ListerFormatClassifier.isMarkdown(url)
-        modeChoice.setEnabled(!isMarkdown, forSegment: 3)
-        modeChoice.setEnabled(!isMarkdown, forSegment: 4)
-        modeChoice.setEnabled(isMarkdown, forSegment: 5)
+        for (index, format) in Self.formats.enumerated() {
+            switch format {
+            case .preview, .web: modeChoice.setEnabled(!isMarkdown, forSegment: index)
+            case .markdown: modeChoice.setEnabled(isMarkdown, forSegment: index)
+            case .text, .hex, .image: break
+            }
+        }
         selectFormat(explicitFormat ?? .text)
         let limit = prefixChoice.selectedItem?.representedObject as? Int ?? LocalFileInspector.defaultPrefixLimit
         let fallback = selectedEncoding
@@ -595,22 +614,22 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         if webNavigation == nil { webPreviewFailed() }
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, let navigation, navigation === webNavigation else { return }
         webNavigation = nil
         onAutomaticRenderFailure = nil
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard webView === self.webView, let navigation, navigation === webNavigation else { return }
         webPreviewFailed()
     }
 
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         self.webView(webView, didFail: navigation, withError: error)
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === self.webView else { return }
         webPreviewFailed()
     }
@@ -631,7 +650,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         fileInfo.stringValue = fileSummary + " · " + reason
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int {
+    public func numberOfRows(in tableView: NSTableView) -> Int {
         guard tableView === hexTable, let size = pagedReader?.fileSize else { return 0 }
         return Int((size + 15) / 16)
     }
@@ -671,7 +690,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+    public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard tableView === hexTable else { return nil }
         let field = NSTextField(labelWithString: "")
         field.isSelectable = true
@@ -707,7 +726,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     @objc private func modeChanged(_ sender: Any?) {
-        setInspectorMode(modeChoice.selectedSegment)
+        if let displayedFormat { setInspectorMode(displayedFormat) }
     }
     @objc private func prefixChanged(_ sender: Any?) { reloadPreviewOptions() }
     @objc private func fallbackChanged(_ sender: Any?) { reloadPreviewOptions() }
@@ -715,10 +734,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         onAutomaticRenderFailure = nil
         loadPreview()
     }
-    func closeInspector() { close() }
-    func moveToNextFile() { moveSibling(1) }
-    func moveToPreviousFile() { moveSibling(-1) }
-    func toggleInspectorWordWrap() {
+    public func closeInspector() { close() }
+    public func moveToNextFile() { moveSibling(1) }
+    public func moveToPreviousFile() { moveSibling(-1) }
+    public func toggleInspectorWordWrap() {
         wordWrap.toggle()
         textView.textContainer?.widthTracksTextView = wordWrap
         textView.isHorizontallyResizable = !wordWrap
@@ -727,8 +746,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         if contentScroll.documentView === textView { contentScroll.hasHorizontalScroller = !wordWrap }
         onViewSettingsChanged?(wordWrap, fontSize)
     }
-    func showInspectorFind() { promptFind() }
-    func performInspectorSearch(_ query: String, mode: InspectorSearchMode = .text, backwards: Bool = false) {
+    public func showInspectorFind() { promptFind() }
+    public func performInspectorSearch(_ query: String, mode: InspectorSearchMode = .text, backwards: Bool = false) {
         searchText = query
         hexSearch = mode == .hexadecimal
         caseSensitive = true
@@ -736,25 +755,24 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         regularExpression = false
         runFind(from: backwards ? currentOffset : currentOffset, backwards: backwards)
     }
-    func navigateInspector(toOffset input: String) -> Bool {
+    public func navigateInspector(toOffset input: String) -> Bool {
         let raw = input.lowercased().hasPrefix("offset:") ? String(input.dropFirst(7)) : input
         let isHex = raw.lowercased().hasPrefix("0x")
         let digits = isHex ? String(raw.dropFirst(2)) : raw
         guard let offset = UInt64(digits, radix: isHex ? 16 : 10) else { return false }
-        if !canAdjustInspectorFont { setInspectorMode(0) }
+        if !canAdjustInspectorFont { setInspectorMode(.text) }
         currentOffset = navigationOffset(offset)
         selectedSearchRange = nil
         fileInfo.stringValue = String(localized: "Byte offset \(currentOffset)", comment: "Lister status after navigating to a byte offset.")
         loadPage(at: currentOffset)
         return true
     }
-    func findNextInInspector(backwards: Bool = false) {
+    public func findNextInInspector(backwards: Bool = false) {
         runFind(from: backwards ? currentOffset : currentOffset &+ 1, backwards: backwards)
     }
-    func showInspectorGoToOffset() { promptGoTo() }
-    func setInspectorMode(_ index: Int) {
-        guard Self.formats.indices.contains(index), modeChoice.isEnabled(forSegment: index) else { return }
-        let format = Self.formats[index]
+    public func showInspectorGoToOffset() { promptGoTo() }
+    public func setInspectorMode(_ format: ListerFormat) {
+        guard let index = Self.formats.firstIndex(of: format), modeChoice.isEnabled(forSegment: index) else { return }
         if format == .preview || format == .web {
             guard !automationIsChoosingFile else { return }
             showsAutomationChosenFile = false
@@ -765,22 +783,22 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         renderInspection()
         focusInspectorContent()
     }
-    func showImageActualSize() { setImageZoom(1) }
-    func fitInspectorImage() { setImageZoom(nil) }
-    func zoomInspectorImage(by delta: CGFloat) {
+    public func showImageActualSize() { setImageZoom(1) }
+    public func fitInspectorImage() { setImageZoom(nil) }
+    public func zoomInspectorImage(by delta: CGFloat) {
         guard let fit = imageView.fitScale(in: contentScroll.contentSize) else { return }
         let current = imageView.zoom ?? fit
         setImageZoom(max(min(0.1, fit), min(max(8, fit), current * (1 + delta))))
     }
-    func changeInspectorFontSize(by delta: CGFloat) {
+    public func changeInspectorFontSize(by delta: CGFloat) {
         fontSize = max(6, min(48, fontSize + delta))
         applyInspectorFontSize()
     }
-    func resetInspectorFontSize() {
+    public func resetInspectorFontSize() {
         fontSize = 12
         applyInspectorFontSize()
     }
-    func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
+    public func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
         let imagePolicyChanged = self.markdownImagePolicy != markdownImagePolicy
         let syntaxChanged = self.syntaxHighlightingEnabled != syntaxHighlightingEnabled
         self.markdownImagePolicy = markdownImagePolicy
@@ -836,7 +854,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             textView.setSelectedRange(NSRange(location: loc, length: len))
         }
     }
-    func reloadInspectorFile() {
+    public func reloadInspectorFile() {
         // A client's reload reads the file as it is now, which may no longer be what the user opened.
         if automationIsChoosingFile {
             showsAutomationChosenFile = true
@@ -857,12 +875,12 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     // Keep the nominal offset for symmetric page steps. The reader aligns both
     // endpoints to complete scalars, including a split at the initial prefix.
-    func loadNextInspectorPage() {
+    public func loadNextInspectorPage() {
         guard let reader = pagedReader, currentOffset < reader.fileSize,
               reader.fileSize - currentOffset > UInt64(pageSize) else { return }
         loadPage(at: currentOffset + UInt64(pageSize))
     }
-    func loadPreviousInspectorPage() {
+    public func loadPreviousInspectorPage() {
         guard currentOffset > 0 else { return }
         loadPage(at: currentOffset - min(currentOffset, UInt64(pageSize)))
     }
@@ -907,7 +925,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     }
     private func promptGoTo() {
-        let isHexMode = modeChoice.selectedSegment == 1
+        let isHexMode = displayedFormat == .hex
         let alert = NSAlert()
         alert.messageText = isHexMode
             ? String(localized: "Go to Offset", comment: "Go to byte offset alert title in the Lister.")
@@ -931,7 +949,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             return
         }
         let raw = value.lowercased().hasPrefix("line:") ? String(value.dropFirst(5)) : value
-        if !canAdjustInspectorFont { setInspectorMode(0) }
+        if !canAdjustInspectorFont { setInspectorMode(.text) }
         let generation = UUID()
         pageGeneration = generation
         guard let reader = pagedReader else { return }
@@ -968,7 +986,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private func runFind(from offset: UInt64, backwards: Bool = false) {
-        if !canAdjustInspectorFont { setInspectorMode(hexSearch ? 1 : 0) }
+        if !canAdjustInspectorFont { setInspectorMode(hexSearch ? .hex : .text) }
         guard let reader = pagedReader else { return }
         cancelFind()
         let query = searchText
@@ -1031,10 +1049,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private func focusInspectorContent() {
-        switch modeChoice.selectedSegment {
-        case 0: window?.makeFirstResponder(textView)
-        case 1: window?.makeFirstResponder(hexTable)
-        case 5: window?.makeFirstResponder(markdownView)
+        switch displayedFormat {
+        case .text: window?.makeFirstResponder(textView)
+        case .hex: window?.makeFirstResponder(hexTable)
+        case .markdown: window?.makeFirstResponder(markdownView)
         default: break
         }
     }
@@ -1045,7 +1063,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let generation = UUID()
         pageGeneration = generation
         let encoding = inspection?.encoding
-        let hex = modeChoice.selectedSegment == 1
+        let hex = displayedFormat == .hex
         let pageSize = self.pageSize
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -1206,22 +1224,22 @@ private struct ListerFile: Sendable {
 }
 
 @MainActor
-final class ListerWindow: NSWindow {
+package final class ListerWindow: NSWindow {
     var onKeyDown: ((NSEvent) -> Bool)?
-    var previewClipboardTarget: (() -> NSResponder?)?
+    package var previewClipboardTarget: (() -> NSResponder?)?
 
-    override func sendEvent(_ event: NSEvent) {
+    package override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, onKeyDown?(event) == true { return }
         super.sendEvent(event)
     }
 
-    override func keyDown(with event: NSEvent) { super.keyDown(with: event) }
+    package override func keyDown(with event: NSEvent) { super.keyDown(with: event) }
 }
 
 @MainActor
-final class ListerHexTableView: NSTableView {
+package final class ListerHexTableView: NSTableView {
     // A selected row represents 16 bytes. Limit clipboard reads even after Select All on a large file.
-    var canCopyRows: Bool { (1...4_096).contains(numberOfSelectedRows) }
+    package var canCopyRows: Bool { (1...4_096).contains(numberOfSelectedRows) }
     var copySelection: ((IndexSet) -> Void)?
 
     @objc func copy(_ sender: Any?) {
