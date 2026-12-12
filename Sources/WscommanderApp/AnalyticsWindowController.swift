@@ -92,6 +92,11 @@ final class AnalyticsWindowController: NSWindowController, NSTableViewDataSource
     private let table = NSTableView()
     private var cards: [NSTextField] = []
     private var rows: [Row] = []
+    private var pendingReport: Task<Void, Never>?
+    private var resetting = false
+    private(set) var displayedRange: AnalyticsRange?
+    private var displayedReport: AnalyticsReport?
+    private var exportButtons: [NSButton] = []
     var beforeReset: (() -> Void)?
 
     init(store: AnalyticsStore, dispatcher: CommandDispatcher) {
@@ -178,6 +183,7 @@ final class AnalyticsWindowController: NSWindowController, NSTableViewDataSource
         scroll.documentView = table
         let json = NSButton(title: String(localized: "Export JSON…"), target: self, action: #selector(exportJSON))
         let csv = NSButton(title: String(localized: "Export CSV…"), target: self, action: #selector(exportCSV))
+        exportButtons = [json, csv]
         let reset = NSButton(title: String(localized: "Reset Analytics Data"), target: self, action: #selector(resetData))
         reset.setAccessibilityIdentifier("analytics-reset")
         for button in [json, csv, reset] { button.setAccessibilityLabel(button.title) }
@@ -219,18 +225,36 @@ final class AnalyticsWindowController: NSWindowController, NSTableViewDataSource
 
     @objc private func changeSelection() {
         refresh()
-        if !rows.isEmpty { table.scrollRowToVisible(0) }
     }
 
     func refresh() {
-        let data = store.report(selectedRange)
+        pendingReport?.cancel()
+        guard !resetting else { return }
+        let requested = selectedRange
+        let changedRange = displayedRange != requested
+        displayedRange = nil
+        displayedReport = nil
+        for button in exportButtons { button.isEnabled = false }
+        state.stringValue = store.isEnabled ? String(localized: "Local only · Settings › General") : String(localized: "Recording is off")
+        pendingReport = Task { [weak self, store] in
+            guard !Task.isCancelled else { return }
+            let data = await store.reportAsync(requested)
+            guard !Task.isCancelled, let self, requested == self.selectedRange else { return }
+            self.displayedRange = requested
+            self.displayedReport = data
+            self.render(data)
+            if changedRange && !self.rows.isEmpty { self.table.scrollRowToVisible(0) }
+            for button in self.exportButtons { button.isEnabled = true }
+        }
+    }
+
+    private func render(_ data: AnalyticsReport) {
         let copied = data.operations["copy"]?.bytes ?? 0
         let moved = data.operations["move"]?.bytes ?? 0
         let total = copied.addingReportingOverflow(moved)
         let values = [bytes(total.overflow ? .max : total.partialValue), number(data.throughput.average),
                       number(data.throughput.peak), duration(data.activeSeconds), data[.calls].formatted()]
         for (card, value) in zip(cards, values) { card.stringValue = value; card.toolTip = value }
-        state.stringValue = store.isEnabled ? String(localized: "Local only · Settings › General") : String(localized: "Recording is off")
         rows.removeAll(keepingCapacity: true)
         switch section.selectedSegment {
         case 0: transfers(data)
@@ -366,22 +390,32 @@ final class AnalyticsWindowController: NSWindowController, NSTableViewDataSource
     }
 
     @objc private func resetData() {
-        do {
-            beforeReset?()
-            try store.reset()
+        guard !resetting else { return }
+        beforeReset?()
+        resetting = true
+        pendingReport?.cancel()
+        displayedRange = nil
+        displayedReport = nil
+        for button in exportButtons { button.isEnabled = false }
+        rows.removeAll()
+        table.reloadData()
+        for card in cards { card.stringValue = "—"; card.toolTip = nil }
+        Task {
+            do { try await store.resetAsync() }
+            catch { NSApp.presentError(error) }
+            resetting = false
             refresh()
-        } catch { NSApp.presentError(error) }
+        }
     }
 
     @objc private func exportJSON() { export(.json) }
     @objc private func exportCSV() { export(.commaSeparatedText) }
 
     private func export(_ type: UTType) {
-        guard let window else { return }
+        guard let window, let report = displayedReport else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [type]
         panel.nameFieldStringValue = "WS Commander – " + String(localized: "Analytics")
-        let report = store.report(selectedRange)
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let url = panel.url else { return }
             do {

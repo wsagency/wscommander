@@ -25,6 +25,8 @@ struct AnalyticsTransfer: Sendable {
     var errors = 0
     var agent = false
     var counts: [AnalyticsCounter: Int] = [:]
+    var retainedItems = 0
+    var retainedBytes: Int64 = 0
 
     mutating func classify(source: PaneEntryReference?, destination: PaneLocation?, direct: Bool,
                            mounts: [MountedVolume] = NetworkVolumeMounter.mountedVolumes(),
@@ -90,6 +92,9 @@ final class TransferMeasurement: @unchecked Sendable {
     func start() { started = ProcessInfo.processInfo.systemUptime }
     func count(_ key: AnalyticsCounter) { lock.withLock { value.counts[key, default: 0] += 1 } }
     func credit(_ size: Int64) { lock.withLock { value.bytes = FileOperationProgress.addingBytes(value.bytes, size) } }
+    func retainedSource(bytes: Int64) {
+        lock.withLock { value.retainedBytes = FileOperationProgress.addingBytes(value.retainedBytes, bytes) }
+    }
     func cloned() { lock.withLock { if value.route != .stream { value.route = .clone } } }
     func completedCopy(bytes: Int64, streamed: Bool) {
         lock.withLock {
@@ -137,7 +142,7 @@ final class TransferMeasurement: @unchecked Sendable {
         for item in report.items {
             switch item.outcome {
             case .completed: job.items += 1
-            case .copied: job.items += 1; job.operation = .copy
+            case .copied: job.items += 1; job.retainedItems += 1
             case .failed, .unsupported: job.errors += 1
             case .cancelled: job.cancelled = true
             case .skipped: break

@@ -14220,10 +14220,20 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         range.selectedSegment = index
         section.selectedSegment = index
         section.sendAction(section.action, to: section.target)
+        try waitForSmokeCondition("Analytics did not load the requested range.") {
+            dashboard.displayedRange == AnalyticsRange.allCases[index]
+        }
         guard details.numberOfRows > 0 else { throw smokeError("Analytics section did not refresh.") }
     }
+    // Supersede an outstanding report both by changing the filter and resetting.
+    range.selectedSegment = 0
+    range.sendAction(range.action, to: range.target)
+    range.selectedSegment = 3
+    range.sendAction(range.action, to: range.target)
+    guard dashboard.displayedRange == nil else { throw smokeError("Analytics blocked on a synchronous report.") }
     guard analytics.report(.all)[.launches] > 0 else { throw smokeError("Analytics recording failed.") }
     reset.performClick(nil)
+    try waitForSmokeCondition("An obsolete analytics report replaced the reset range.") { dashboard.displayedRange == .all }
     guard analytics.report(.all)[.launches] == 0 else { throw smokeError("Analytics reset failed.") }
     if let palette = controllers[1] as? CommandPaletteWindowController { palette.showPalette() }
     // Audit Help with an active search, so that its match navigation buttons are enabled controls.

@@ -218,7 +218,8 @@ public final class AutomationSearchSessions: @unchecked Sendable {
     }
 
     public func start(roots: [URL], criteria: SearchCriteria, maximumResults: Int,
-                      startedBy owner: ObjectIdentifier? = nil, analytics: AnalyticsStore? = nil) throws -> UUID {
+                      startedBy owner: ObjectIdentifier? = nil, analytics: AnalyticsStore? = nil,
+                      generation: UUID? = nil) throws -> UUID {
         lock.lock()
         defer { lock.unlock() }
         guard sessions.values.filter({ $0.state == "running" }).count < Self.maximumRunning else {
@@ -230,8 +231,14 @@ public final class AutomationSearchSessions: @unchecked Sendable {
         }
         let id = UUID(), session = Session(), lock = self.lock, maximumVisited = self.maximumVisited
         session.owner = owner
-        let generation = analytics?.recordingGeneration
         session.task = Task.detached(priority: .utility) {
+            func finish(_ update: () -> Void) {
+                lock.withLock {
+                    update()
+                    // Queue the final count before a poll can observe the terminal state.
+                    if let generation { analytics?.recordSearch(visited: session.visited, generation: generation) }
+                }
+            }
             do {
                 let report = try SearchCriteria.walk(roots: roots, criteria: criteria, maximumMatches: maximumResults) { progress in
                     lock.lock()
@@ -244,7 +251,7 @@ public final class AutomationSearchSessions: @unchecked Sendable {
                     }
                     lock.unlock()
                 }
-                Self.finish(session, lock: lock) {
+                finish {
                     session.matches = report.matches
                     session.visited = report.visitedCount
                     session.issues = (report.inaccessibleDirectories.map { "\($0.path): not accessible" }
@@ -253,7 +260,7 @@ public final class AutomationSearchSessions: @unchecked Sendable {
                 }
             } catch {
                 let wasCancelled = error is CancellationError || Task.isCancelled
-                Self.finish(session, lock: lock) {
+                finish {
                     if session.reachedVisitLimit {
                         session.state = "finished"
                         session.issues = ["The search stopped after visiting \(maximumVisited) entries. Search a smaller folder to cover the rest."]
@@ -263,19 +270,9 @@ public final class AutomationSearchSessions: @unchecked Sendable {
                     }
                 }
             }
-            // Count the completed walk once, regardless of how often the client polls.
-            if let generation {
-                analytics?.recordSearch(visited: lock.withLock { session.visited }, generation: generation)
-            }
         }
         sessions[id] = session
         return id
-    }
-
-    private static func finish(_ session: Session, lock: NSLock, _ update: () -> Void) {
-        lock.lock()
-        update()
-        lock.unlock()
     }
 
     public func results(_ id: UUID, offset: Int, limit: Int) throws -> JSONValue {

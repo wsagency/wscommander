@@ -46,11 +46,13 @@ private actor MemoryServer: RemoteFileSystem {
     private(set) var readBacks = 0
     private(set) var digestRequests = 0
     private let digests: Bool
+    private let missingDigest: String?
     /// What the server reports in place of an uploaded file's content, to stand for a file
     /// another client put under the name.
     private let reporting: Data?
 
-    init(files: [String: Data] = [:], digests: Bool, reporting: Data? = nil) {
+    init(files: [String: Data] = [:], digests: Bool, reporting: Data? = nil, missingDigest: String? = nil) {
+        self.missingDigest = missingDigest
         self.files = files
         self.digests = digests
         self.reporting = reporting
@@ -72,6 +74,8 @@ private actor MemoryServer: RemoteFileSystem {
     func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
                 progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
         files[remotePath] = try Data(contentsOf: localURL)
+        let bytes = UInt64(files[remotePath]!.count)
+        progress(.init(path: remotePath, bytesTransferred: bytes, totalBytes: bytes))
         return .completed
     }
     func makeDirectory(path: String) async throws {}
@@ -79,7 +83,7 @@ private actor MemoryServer: RemoteFileSystem {
     func rename(from sourcePath: String, to destinationPath: String) async throws {}
     func contentDigest(of path: String) async throws -> RemoteContentDigest? {
         digestRequests += 1
-        guard digests, let data = reporting ?? files[path] else { return nil }
+        guard digests, path != missingDigest, let data = reporting ?? files[path] else { return nil }
         return RemoteContentDigest(algorithm: .sha256, hexadecimal: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
     }
     func content(of path: String, equals localURL: URL) async throws -> Bool {
@@ -141,6 +145,29 @@ final class ThirteenthReviewUploadPolicyTests: XCTestCase {
     }
 
     // MARK: A move to a server (the stub)
+
+    func testAnalyticsSplitMixedMoveByPublishedItemAndKeepOneJob() async throws {
+        let first = try file("first.txt", Data("one".utf8))
+        let second = try file("second.txt", Data("second".utf8))
+        let server = MemoryServer(digests: true, missingDigest: "/second.txt")
+        let store = AnalyticsStore(url: root.appendingPathComponent("analytics.json"))
+        let queue = PaneOperationQueue(executor: operations(server), analytics: store)
+        let operation = PaneOperation.move([.local(first), .local(second)], to: .remote(profileID: "r", path: "/"))
+        let id = await queue.enqueue(operation, id: UUID(), mayStart: { true })
+        await queue.waitUntilFinished(id)
+        let report = store.report(.all)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+        XCTAssertEqual(report[.jobs], 1)
+        XCTAssertEqual(report.throughput.count, 1)
+        XCTAssertEqual(report.routes["sftpWrite"]?.bytes, 9)
+        XCTAssertEqual(report.operations["copy"]?.items, 1)
+        XCTAssertEqual(report.operations["move"]?.items, 1)
+        XCTAssertEqual(report[.agentMoveBytes], 3)
+        XCTAssertEqual(report[.agentCopyBytes], 6)
+        XCTAssertEqual(report.operations["copy"]?.bytes, 6)
+        XCTAssertEqual(report.operations["move"]?.bytes, 3)
+    }
 
     /// **Move, no digest.** The move copies every item, keeps every source, and says so for
     /// each. Nothing is read back. Before the decision the sources were removed, on the

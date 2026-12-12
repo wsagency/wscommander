@@ -712,6 +712,7 @@ public struct PaneFileOperations: Sendable {
                         results.append(.init(source: source, destination: nil, outcome: .skipped))
                     } else if case .move = operation.kind, let kept = target.sourceKept {
                         // The move only copied: the source stays, and the item says so.
+                        TransferMeasurement.current?.retainedSource(bytes: itemProgress?.coveredBytes ?? reporter.itemBytes)
                         results.append(.init(source: source, destination: target.reference, outcome: .copied(kept)))
                     } else {
                         if case .move = operation.kind, !target.sourceHandled, target.fullyTransferred {
@@ -2329,6 +2330,7 @@ private final class PaneOperationProgressReporter: @unchecked Sendable {
     private var bytesCopied: Int64 = 0
     private var lastItem = -1
     private var lastTransferBytes: UInt64 = 0
+    var itemBytes: Int64 { lock.withLock { Int64(clamping: lastTransferBytes) } }
     init(totalItems: Int, deliver: @escaping @Sendable (FileOperationProgress) -> Void) {
         self.totalItems = totalItems; self.deliver = deliver
     }

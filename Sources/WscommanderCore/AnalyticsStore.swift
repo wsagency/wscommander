@@ -57,6 +57,17 @@ public struct AnalyticsDistribution: Codable, Sendable {
     private var bins: [Int: Int] = [:]
     public var average: Double { count == 0 ? 0 : sum / Double(count) }
 
+    fileprivate var valid: Bool {
+        guard (0...Int(Int32.max)).contains(count), sum.isFinite, peak.isFinite,
+              peak >= 0, sum >= peak, sum < 1e100 else { return false }
+        var total = 0
+        for (bin, n) in bins {
+            guard (1001...110_110).contains(bin), n > 0, n <= count - total else { return false }
+            total += n
+        }
+        return total == count && (count > 0 || sum == 0)
+    }
+
     // Keep mergeable bins on disk. A user export reports the same statistics as the dashboard.
     fileprivate static let export = CodingUserInfoKey(rawValue: "analytics.export")!
     private enum Fields: String, CodingKey { case count, sum, peak, bins, average, p50, p95 }
@@ -205,7 +216,7 @@ public final class AnalyticsStore: @unchecked Sendable {
         var salt = UUID()
     }
     private let queue = DispatchQueue(label: "io.wsagency.analytics", qos: .utility)
-    private let url: URL
+    private let file: AnalyticsFile
     private let calendar: Calendar
     private let now: @Sendable () -> Date
     private var history = History()
@@ -213,6 +224,7 @@ public final class AnalyticsStore: @unchecked Sendable {
     private let gate = NSLock()
     private var enabled: Bool
     private var generation = UUID()
+    private var resetVersion = UUID()
     var recordingGeneration: UUID? { gate.withLock { enabled ? generation : nil } }
     private var retention: AnalyticsRetention
     private var dirty = false
@@ -220,13 +232,14 @@ public final class AnalyticsStore: @unchecked Sendable {
 
     public init(url: URL, isEnabled: Bool = true, retention: AnalyticsRetention = .quarter,
                 calendar: Calendar = .current, now: @escaping @Sendable () -> Date = { Date() }) {
-        self.url = url
+        file = AnalyticsFile(url: url)
         enabled = isEnabled
         self.retention = retention
         self.calendar = calendar
         self.now = now
         queue.async { [self] in
-            if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(History.self, from: data) {
+            if let data = try? file.read(), let saved = try? JSONDecoder().decode(History.self, from: data),
+               Self.valid(saved) {
                 history = saved
                 prune()
             }
@@ -236,19 +249,18 @@ public final class AnalyticsStore: @unchecked Sendable {
     public var isEnabled: Bool {
         get { gate.withLock { enabled } }
         set {
-            queue.sync {
-                gate.withLock {
-                    if enabled != newValue { generation = UUID() }
-                    enabled = newValue
-                }
-                if !newValue { try? save() }
+            gate.withLock {
+                if enabled != newValue { generation = UUID() }
+                enabled = newValue
+                if !newValue { queue.async { [self] in try? save() } }
             }
         }
     }
 
     public func configure(enabled: Bool, retention: AnalyticsRetention) {
         isEnabled = enabled
-        queue.sync {
+        queue.async { [self] in
+            prune() // Apply the previous limit before a longer policy could restore expired days.
             self.retention = retention
             prune()
         }
@@ -278,41 +290,58 @@ public final class AnalyticsStore: @unchecked Sendable {
 
     private func save() throws {
         guard dirty else { return }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(history).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try file.write(JSONEncoder().encode(history))
         dirty = false
     }
 
     public func flush() throws { try queue.sync { try save() } }
 
     public func reset() throws {
-        try queue.sync {
-            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-            gate.withLock { generation = UUID() }
-            history = History()
-            dirty = false
+        try queue.sync { try clearHistory() }
+    }
+
+    public func resetAsync() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in continuation.resume(with: Result { try clearHistory() }) }
         }
     }
 
+    private func clearHistory() throws {
+        try file.reset()
+        gate.withLock { generation = UUID(); resetVersion = UUID() }
+        history = History()
+        dirty = false
+    }
+
     public func report(_ range: AnalyticsRange) -> AnalyticsReport {
-        queue.sync {
-            prune()
-            let boundary = cutoff(range.rawValue)
-            var report = AnalyticsReport()
-            for (day, value) in history.days where day >= boundary { report.merge(value) }
-            report.recent = history.recent.filter { $0.time >= boundary }
-            return report
+        queue.sync { snapshot(range) }
+    }
+
+    public func reportAsync(_ range: AnalyticsRange) async -> AnalyticsReport {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in continuation.resume(returning: snapshot(range)) }
         }
+    }
+
+    private func snapshot(_ range: AnalyticsRange) -> AnalyticsReport {
+        prune()
+        let boundary = cutoff(range.rawValue)
+        var report = AnalyticsReport()
+        for (day, value) in history.days where day >= boundary { report.merge(value) }
+        report.recent = history.recent.filter { $0.time >= boundary }
+        return report
     }
 
     private func update(at time: Date? = nil, recent: AnalyticsCall? = nil, generation expected: UUID? = nil,
                         _ body: @escaping @Sendable (inout AnalyticsReport, UUID) -> Void) {
-        guard let token = recordingGeneration, expected == nil || token == expected else { return }
+        // Opt-out closes admission immediately but preserves work already accepted.
+        // A reset additionally invalidates every pending update to the old history.
+        guard let version = gate.withLock({
+            enabled && (expected == nil || expected == generation) ? resetVersion : nil
+        }) else { return }
         let date = time ?? now()
         queue.async { [self] in
-            guard gate.withLock({ generation == token }) else { return }
+            guard gate.withLock({ resetVersion == version }) else { return }
             let day = calendar.startOfDay(for: date)
             if history.days[day] == nil { prune() }
             if let recent {
@@ -326,10 +355,48 @@ public final class AnalyticsStore: @unchecked Sendable {
     }
 
     public func record(_ counter: AnalyticsCounter, count: Int = 1) {
+        guard count > 0 else { return }
         update { day, _ in day.count(counter, count) }
     }
 
     private static let builtIns = Set(BuiltInCommands.definitions.map(\.id))
+    private static let tools = Set(AutomationMethod.allCases.compactMap { $0.descriptor.tool })
+    private static let endpointKinds = ["SMB", "VOL", "SFTP", "FTP"]
+
+    // History is untrusted input. Only the closed vocabulary emitted by this version
+    // may reach the dashboard or either export format.
+    private static func valid(_ history: History) -> Bool {
+        func endpoint(_ key: String) -> Bool {
+            let parts = key.split(separator: "-", omittingEmptySubsequences: false)
+            return parts.count == 2 && endpointKinds.contains(String(parts[0])) && parts[1].utf8.count == 10
+                && parts[1].utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }
+        func counts(_ values: [String: Int], accepting allowed: (String) -> Bool) -> Bool {
+            values.allSatisfy { allowed($0.key) && (0...Int(Int32.max)).contains($0.value) }
+        }
+        func volumes(_ values: [String: AnalyticsVolume], accepting allowed: (String) -> Bool) -> Bool {
+            values.allSatisfy {
+                allowed($0.key) && $0.value.bytes >= 0 && (0...Int(Int32.max)).contains($0.value.items)
+                    && $0.value.speed.valid
+            }
+        }
+        guard history.recent.count <= 50, history.recent.allSatisfy({
+            tools.contains($0.tool) && (0...1e100).contains($0.milliseconds)
+                && (Date.distantPast...Date.distantFuture).contains($0.time)
+        }) else { return false }
+        return history.days.allSatisfy { date, day in
+            (Date.distantPast...Date.distantFuture).contains(date)
+                && (0...1e100).contains(day.uptimeSeconds) && (0...day.uptimeSeconds).contains(day.activeSeconds)
+                && day.recent.isEmpty && day.throughput.valid && day.latencyMS.valid && day.waitSeconds.valid
+                && day.counters.allSatisfy { AnalyticsCounter(rawValue: $0.key) != nil && $0.value >= 0 }
+                && counts(day.commands) { builtIns.contains(CommandID($0)) }
+                && counts(day.clients) { AnalyticsClient(rawValue: $0) != nil }
+                && counts(day.tools, accepting: tools.contains)
+                && volumes(day.operations) { AnalyticsOperation(rawValue: $0) != nil }
+                && volumes(day.routes) { AnalyticsRoute(rawValue: $0) != nil }
+                && volumes(day.endpoints, accepting: endpoint)
+        }
+    }
 
     public func recordCommand(_ id: CommandID) {
         guard Self.builtIns.contains(id) else { return }
@@ -354,6 +421,7 @@ public final class AnalyticsStore: @unchecked Sendable {
     }
 
     func recordCall(_ call: AnalyticsCall, method: AutomationMethod, inspected: Int, generation: UUID? = nil) {
+        guard method.descriptor.tool == call.tool, call.milliseconds.isFinite, call.milliseconds >= 0 else { return }
         update(at: call.time, recent: call, generation: generation) { day, _ in
             day.count(.calls)
             day.clients[call.client.rawValue, default: 0] += 1
@@ -400,15 +468,26 @@ public final class AnalyticsStore: @unchecked Sendable {
                 value.speed.add(speed)
                 day.throughput.add(speed)
             }
-            day.operations[operation.rawValue, default: .init()].merge(value)
+            // A move may retain some sources. Split their coverage without counting
+            // a second job, queue wait, route sample, or throughput observation.
+            var actual = value
+            if operation == .move, job.retainedItems > 0 {
+                let bytes = job.retainedItems == job.items ? job.bytes : min(job.retainedBytes, job.bytes)
+                let copied = AnalyticsVolume(items: job.retainedItems, bytes: bytes, speed: value.speed)
+                day.operations[AnalyticsOperation.copy.rawValue, default: .init()].merge(copied)
+                actual.items -= copied.items
+                actual.bytes -= bytes
+                if job.agent { day.count(.agentCopyBytes, Int(clamping: bytes)) }
+            }
+            if actual.items > 0 { day.operations[operation.rawValue, default: .init()].merge(actual) }
             day.routes[job.route.rawValue, default: .init()].merge(value)
-            for endpoint in job.endpoints {
+            for endpoint in job.endpoints where Self.endpointKinds.contains(endpoint.kind) {
                 day.endpoints[endpoint.identifier(salt: salt), default: .init()].merge(value)
             }
             if job.agent {
                 switch operation {
                 case .copy: day.count(.agentCopyBytes, Int(clamping: job.bytes))
-                case .move: day.count(.agentMoveBytes, Int(clamping: job.bytes))
+                case .move: day.count(.agentMoveBytes, Int(clamping: actual.bytes))
                 case .pack, .extract: day.count(.agentArchiveBytes, Int(clamping: job.bytes))
                 case .trash: day.count(.agentTrashItems, job.items)
                 default: break

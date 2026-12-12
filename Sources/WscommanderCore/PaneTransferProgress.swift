@@ -10,6 +10,8 @@ final class PaneTransferProgress: @unchecked Sendable {
 
         func discard() { operation.discardCoverage(at: index) }
 
+        var coveredBytes: Int64 { operation.lock.withLock { operation.currentCoverage } }
+
         func remote(_ transfer: (@escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome)
             async throws -> RemoteTransferOutcome {
             let attempt = operation.beginRemoteAttempt()

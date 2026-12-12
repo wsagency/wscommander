@@ -309,7 +309,8 @@ public final class AutomationDispatcher: @unchecked Sendable {
                     "\(method.rawValue) changes files. The user has not enabled \"Allow file changes\" in WS Commander Settings > Automation.")
             }
             try Task.checkCancellation()
-            outcome = .success(try await run(method, Parameters(request.params), session: session, tier: &tier))
+            outcome = .success(try await run(method, Parameters(request.params), session: session, tier: &tier,
+                                             recording: recording))
         } catch let refusal as ProtectedRefusal {
             blockedLocation = true
             outcome = .failure(refusal.error)
@@ -602,7 +603,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
     // MARK: Methods
 
     private func run(_ method: AutomationMethod, _ parameters: Parameters, session: AutomationSession,
-                     tier: inout String) async throws -> JSONValue {
+                     tier: inout String, recording: UUID?) async throws -> JSONValue {
         switch method {
         case .hello:
             if let requested = parameters.value["apiVersion"]?.intValue, requested != AutomationAPI.version {
@@ -715,7 +716,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             let id = try session.startOwnedWork {
                 try searches.start(roots: roots, criteria: criteria,
                                    maximumResults: parameters.int("maxResults", default: 1000),
-                                   startedBy: ObjectIdentifier(session), analytics: analytics)
+                                   startedBy: ObjectIdentifier(session), analytics: analytics, generation: recording)
             }
             return ["searchId": .string(id.uuidString)]
 

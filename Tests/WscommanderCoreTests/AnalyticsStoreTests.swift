@@ -271,3 +271,144 @@ final class AnalyticsStoreTests: XCTestCase {
         XCTAssertEqual(report[.agentCopyBytes], 11)
     }
 }
+
+extension AnalyticsStoreTests {
+    func testPersistenceRefusesSymlinkedDirectoryAndUnexpectedFileTypes() throws {
+        let fixture = try AutomationFixture(self)
+        let fm = FileManager.default
+        let folder = fixture.root.appendingPathComponent("Analytics", isDirectory: true)
+        let url = folder.appendingPathComponent("analytics.json")
+        let unrelated = fixture.right.appendingPathComponent("analytics.json")
+        let original = AnalyticsStore(url: unrelated)
+        original.record(.launches)
+        try original.flush()
+        let sentinel = try Data(contentsOf: unrelated)
+        try fm.createSymbolicLink(at: folder, withDestinationURL: fixture.right)
+        let store = AnalyticsStore(url: url)
+        XCTAssertEqual(store.report(.all)[.launches], 0)
+        store.record(.launches, count: 2)
+        XCTAssertThrowsError(try store.flush())
+        XCTAssertThrowsError(try store.reset())
+        XCTAssertEqual(try Data(contentsOf: unrelated), sentinel)
+
+        try fm.removeItem(at: folder)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: url, withDestinationURL: unrelated)
+        XCTAssertThrowsError(try store.flush())
+        XCTAssertThrowsError(try store.reset())
+        XCTAssertEqual(try Data(contentsOf: unrelated), sentinel)
+
+        try fm.removeItem(at: url)
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        let nested = url.appendingPathComponent("sentinel")
+        try sentinel.write(to: nested)
+        XCTAssertThrowsError(try store.flush())
+        XCTAssertThrowsError(try store.reset())
+        XCTAssertEqual(try Data(contentsOf: nested), sentinel)
+    }
+
+    func testTamperedHistoryCannotSupplyExportLabelsOrInvalidCounts() throws {
+        let url = try AutomationFixture(self).root.appendingPathComponent("analytics.json")
+        let store = AnalyticsStore(url: url)
+        store.recordCommand(CommandID("file.edit"))
+        store.recordCall(.init(time: Date(), session: UUID(), client: .codex, tool: "get_state",
+                               outcome: .success, milliseconds: 2), method: .appState, inspected: 0)
+        store.recordTransfer(.init(operation: .copy, route: .sftpWrite, endpoints: [.init(kind: "SFTP", name: "host")],
+                                   items: 1, bytes: 42, seconds: 1))
+        try store.flush()
+        let original = try String(contentsOf: url, encoding: .utf8)
+        let endpoint = try XCTUnwrap(store.report(.all).endpoints.keys.first)
+        for key in ["file.edit", "get_state", "calls", "codex", "copy", "sftpWrite", endpoint] {
+            let modified = original.replacingOccurrences(of: "\"" + key + "\"", with: "\"=private-marker\"")
+            XCTAssertNotEqual(modified, original)
+            try Data(modified.utf8).write(to: url)
+            let report = AnalyticsStore(url: url).report(.all)
+            for data in [try report.json(), report.csv()] {
+                XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private-marker"), key)
+            }
+        }
+        let negative = original.replacingOccurrences(of: "\"bytes\":42", with: "\"bytes\":-42")
+        XCTAssertNotEqual(original, negative)
+        try Data(negative.utf8).write(to: url)
+        XCTAssertTrue(AnalyticsStore(url: url).report(.all).operations.isEmpty)
+    }
+
+    func testRetentionCannotBeRelaxedAfterHistoryHasExpiredWhileDisabled() throws {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var date = Date()
+            func now() -> Date { lock.withLock { date } }
+            func advance() { lock.withLock { date.addTimeInterval(32 * 86400) } }
+        }
+        let clock = Clock()
+        let url = try AutomationFixture(self).root.appendingPathComponent("analytics.json")
+        let store = AnalyticsStore(url: url, retention: .month, now: { clock.now() })
+        store.record(.launches)
+        store.isEnabled = false
+        XCTAssertEqual(store.report(.all)[.launches], 1)
+        clock.advance()
+        store.configure(enabled: false, retention: .forever)
+        XCTAssertEqual(store.report(.all)[.launches], 0)
+        try store.flush()
+        XCTAssertEqual(AnalyticsStore(url: url, retention: .forever).report(.all)[.launches], 0)
+    }
+
+    func testSearchUsesRequestGenerationAcrossWorkspaceSuspension() async throws {
+        for scenario in ["reset", "optOut", "initiallyDisabled", "unchanged"] {
+            let fixture = try AutomationFixture(self)
+            let store = AnalyticsStore(url: fixture.root.appendingPathComponent("analytics.json"),
+                                       isEnabled: scenario != "initiallyDisabled")
+            let host = FakeAutomationHost()
+            let gate = DispatchSemaphore(value: 0)
+            host.workspaceStateGate = gate
+            host.paneLocation = .local(fixture.left)
+            let dispatcher = AutomationDispatcher(host: host, permissions: { .init() }, analytics: store)
+            defer { dispatcher.shutdown() }
+            let session = AutomationSession(dispatcher: dispatcher, processID: 1)
+            let task = Task {
+                await dispatcher.perform(.init(id: .int(1), method: "search.start", params: ["pane": "left"]), session: session)
+            }
+            defer { gate.signal() }
+            for _ in 0..<500 where !host.calls.contains("workspaceState") {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertTrue(host.calls.contains("workspaceState"))
+            if scenario == "reset" { try store.reset() }
+            if scenario == "optOut" { store.isEnabled = false }
+            store.isEnabled = true
+            gate.signal()
+            let result = try await task.value.get()
+            let id = try XCTUnwrap(result["searchId"]?.stringValue.flatMap(UUID.init(uuidString:)))
+            for _ in 0..<500 {
+                let page = try dispatcher.searches.results(id, offset: 0, limit: 1)
+                if page["state"] == "finished" { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let completed = try dispatcher.searches.results(id, offset: 0, limit: 1)
+            XCTAssertEqual(completed["state"], "finished")
+            let visited = try XCTUnwrap(completed["visited"]?.intValue)
+            XCTAssertGreaterThanOrEqual(visited, 2)
+            let report = await store.reportAsync(.all)
+            XCTAssertEqual(report[.calls], scenario == "unchanged" ? 1 : 0, scenario)
+            XCTAssertEqual(report[.searched], scenario == "unchanged" ? visited : 0, scenario)
+        }
+    }
+
+    @MainActor
+    func testReportSuspendsWhilePersistenceQueueIsBusy() async throws {
+        let store = AnalyticsStore(url: try AutomationFixture(self).root.appendingPathComponent("analytics.json"))
+        let entered = expectation(description: "Analytics queue busy")
+        let release = DispatchSemaphore(value: 0)
+        store.recordTransfer(.init(operation: .copy, items: 1)) { _ in
+            entered.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        let reader = Task { @MainActor in await store.reportAsync(.today) }
+        await Task.yield()
+        // The main actor can still service a UI event before the pending report finishes.
+        release.signal()
+        let result = await reader.value
+        XCTAssertEqual(result.operations["copy"]?.items, 1)
+    }
+}
