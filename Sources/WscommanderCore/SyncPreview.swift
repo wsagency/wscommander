@@ -102,7 +102,7 @@ private struct SyncPatterns {
 extension DirectorySync {
     static let historyName = ".wscommander-versions"
 
-    private static func isReserved(_ name: String) -> Bool {
+    static func isReserved(_ name: String) -> Bool {
         let folded = name.lowercased()
         return folded == historyName || isStagingName(folded)
     }

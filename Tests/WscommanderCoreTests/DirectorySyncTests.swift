@@ -2,6 +2,32 @@ import XCTest
 @testable import WscommanderCore
 
 final class DirectorySyncTests: XCTestCase {
+    func testComparisonExcludesRecoverySubtreesInBothDirections() async throws {
+        let (root, left, right) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let staging = ".wsc-sync-" + UUID().uuidString
+        for (folder, name) in [(left, staging), (right, ".WSCOMMANDER-VERSIONS")] {
+            let recovery = folder.appendingPathComponent("nested").appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: true)
+            try put("only copy", at: "original", in: recovery)
+        }
+        try put("ordinary", at: ".wsc-sync-not-a-uuid", in: left)
+        let sync = DirectorySync()
+        let result = try sync.compare(left: left, right: right, maximumEntries: 2)
+        XCTAssertEqual(result.comparisons.map(\.relativePath), [".wsc-sync-not-a-uuid", "nested"])
+        for direction in [SyncDirection.leftToRight, .rightToLeft, .both] {
+            let plan = sync.plan(comparisons: result.comparisons, leftRoot: left, rightRoot: right, direction: direction)
+            XCTAssertTrue(plan.actions.allSatisfy { $0.relativePath == ".wsc-sync-not-a-uuid" })
+            _ = await sync.execute(plan)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: right.appendingPathComponent("nested/" + staging).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: left.appendingPathComponent("nested/.WSCOMMANDER-VERSIONS").path))
+        let alias = root.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: left.appendingPathComponent("nested/" + staging))
+        XCTAssertThrowsError(try sync.compare(left: alias, right: right)) { XCTAssertEqual($0 as? SyncFailure, .unsafeRoots) }
+        XCTAssertThrowsError(try sync.compare(left: right, right: alias)) { XCTAssertEqual($0 as? SyncFailure, .unsafeRoots) }
+    }
+
     func testClassificationFilteringAndDateTolerance() throws {
         let (root, left, right) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }

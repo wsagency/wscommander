@@ -235,6 +235,10 @@ public struct DirectorySync: Sendable {
         stop: ((SyncComparison) -> Bool)? = nil
     ) throws -> DirectorySyncResult {
         try Task.checkCancellation()
+        // An explicitly selected recovery folder must never become either sync root.
+        guard ![left, right].contains(where: {
+            $0.resolvingSymlinksInPath().pathComponents.contains(where: Self.isReserved)
+        }) else { throw SyncFailure.unsafeRoots }
         let leftScan = scan(left, recursive: recursive, maximumEntries: maximumEntries)
         try Task.checkCancellation()
         let rightScan = scan(right, recursive: recursive, maximumEntries: maximumEntries)
@@ -511,6 +515,8 @@ public struct DirectorySync: Sendable {
                 if Task.isCancelled || exceededLimit {
                     return
                 }
+                // Match profile previews, including recovery data left by interrupted runs.
+                if Self.isReserved(child.lastPathComponent) { continue }
                 if let maximumEntries, entries.count >= maximumEntries {
                     exceededLimit = true
                     return
