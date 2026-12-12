@@ -33,7 +33,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var visibleRowsTask: Task<PaneVisibleRowsResult, Never>?
     private let gitAdapter = PaneGitAdapter()
     var gitSnapshot: GitSnapshot? { gitAdapter.snapshot }
-    var onSwitchGitBranch: ((GitBranch, GitSnapshot, Bool) async throws -> Void)? {
+    var onSwitchGitBranch: ((GitBranch, GitSnapshot, GitStashConfirmation?) async throws -> Void)? {
         didSet { gitAdapter.performSwitch = onSwitchGitBranch }
     }
     private let volumeStatusAdapter = PaneVolumeStatusAdapter()

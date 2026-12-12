@@ -315,7 +315,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var switchingGitBranch = false
     var hasPendingOperations: Bool { switchingGitBranch || interactiveRenameTask != nil || rows.contains(where: \.hasUnfinishedWork) }
 
-    func switchGitBranch(_ branch: GitBranch, in snapshot: GitSnapshot, stash: Bool) async throws {
+    func switchGitBranch(_ branch: GitBranch, in snapshot: GitSnapshot, stash: GitStashConfirmation?) async throws {
         guard !isTerminating, !switchingGitBranch else { throw GitError.unsafeSwitch }
         switchingGitBranch = true
         defer {

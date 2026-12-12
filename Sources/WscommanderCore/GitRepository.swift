@@ -36,7 +36,8 @@ public struct GitSnapshot: Sendable, Equatable {
 
     // Porcelain v2 -z uses unquoted paths (including whitespace and newlines).
     // Only keep the children of the open directory. The counts cover the entire tree.
-    static func parse(_ data: Data, root: URL, directory: URL, info: stat, writable: Bool) throws -> Self {
+    static func parse(_ data: Data, root: URL, directory: URL, info: stat, writable: Bool,
+                      worktreePath: ((Data) -> Void)? = nil) throws -> Self {
         guard data.last == 0 else { throw GitError.invalidStatus }
         let prefix = Array(directory.pathComponents.dropFirst(root.pathComponents.count))
         var branch: String?, oid: String?, ahead: Int?, behind: Int?
@@ -89,6 +90,12 @@ public struct GitSnapshot: Sendable, Equatable {
                 guard parts[1].count == 2 else { throw GitError.invalidStatus }
                 badge = parts[1].last == UInt8(ascii: ".") ? .staged : .modified
             }
+            // Deletions have no working file. Any replacement that Git will stash
+            // appears separately as an untracked record.
+            if let worktreePath, badge == .untracked ||
+                ((badge == .modified || badge == .staged) && !parts[1].contains(UInt8(ascii: "D"))) {
+                worktreePath(path)
+            }
             if badge != .ignored { changes += 1 }
             try project(path, badge)
             if bytes.first == UInt8(ascii: "2") {
@@ -107,6 +114,92 @@ public struct GitSnapshot: Sendable, Equatable {
     }
 }
 
+// Foundation can shorten /private/var to /var. Use the physical repository root
+// both for the sandbox boundary and for descriptor-relative, no-follow reads.
+private func physicalGitRoot(_ root: URL) throws -> String {
+    var physical = [CChar](repeating: 0, count: Int(PATH_MAX))
+    guard realpath(root.path, &physical) != nil else { throw GitError.unavailable }
+    return String(cString: physical)
+}
+
+/// Opaque evidence for one dirty snapshot. Porcelain binds the ordered paths and
+/// index object IDs, but omits the contents of unstaged and untracked files.
+public struct GitStashConfirmation: Sendable, Equatable {
+    fileprivate let snapshot: GitSnapshot
+    private let digest: SHA256.Digest
+
+    fileprivate init(snapshot: GitSnapshot, paths: [Data]) throws {
+        self.snapshot = snapshot
+        let root = open(try physicalGitRoot(snapshot.root), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard root >= 0 else { throw GitError.unsafeSwitch }
+        defer { close(root) }
+        var metadata = stat()
+        guard fstatat(root, ".git", &metadata, AT_SYMLINK_NOFOLLOW) == 0,
+              metadata.st_dev == snapshot.device, metadata.st_ino == snapshot.identity else {
+            throw GitError.unsafeSwitch
+        }
+        var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: 128 * 1024)
+        for path in paths {
+            try Task.checkCancellation()
+            let file = try Self.hash(path, root: root, device: snapshot.device, buffer: &buffer)
+            file.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+        }
+        digest = hasher.finalize()
+    }
+
+    private static func hash(_ path: Data, root: Int32, device: dev_t, buffer: inout [UInt8]) throws -> SHA256.Digest {
+        let names = path.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+        guard let leaf = names.last, names.allSatisfy({
+            !$0.isEmpty && $0 != "." && $0 != ".." && $0.lowercased() != ".git"
+        }) else { throw GitError.unsafeSwitch }
+        // Pin the parent without traversing links. Read a symlink's text, never its target.
+        let parent = names.count == 1 ? root : openat(root, names.dropLast().joined(separator: "/"),
+                                                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard parent >= 0 else { throw GitError.unsafeSwitch }
+        defer { if parent != root { close(parent) } }
+        var info = stat()
+        guard fstatat(parent, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == device else {
+            throw GitError.unsafeSwitch
+        }
+        var hasher = SHA256()
+        withUnsafeBytes(of: info.st_mode) { hasher.update(bufferPointer: $0) }
+        switch info.st_mode & S_IFMT {
+        case S_IFLNK:
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                readlinkat(parent, leaf, bytes.baseAddress!.assumingMemoryBound(to: CChar.self), bytes.count)
+            }
+            guard count > 0, count < buffer.count else { throw GitError.unsafeSwitch }
+            buffer.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<count])) }
+        case S_IFREG:
+            let fd = openat(parent, leaf, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw GitError.unsafeSwitch }
+            defer { close(fd) }
+            var opened = stat()
+            guard fstat(fd, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino,
+                  opened.st_mode & S_IFMT == S_IFREG else { throw GitError.unsafeSwitch }
+            var remaining = info.st_size
+            while remaining > 0 {
+                try Task.checkCancellation()
+                let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, min($0.count, Int(remaining))) }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw GitError.unsafeSwitch }
+                buffer.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<count])) }
+                remaining -= off_t(count)
+            }
+        default:
+            throw GitError.unsafeSwitch
+        }
+        var after = stat()
+        guard fstatat(parent, leaf, &after, AT_SYMLINK_NOFOLLOW) == 0,
+              after.st_dev == info.st_dev, after.st_ino == info.st_ino, after.st_size == info.st_size,
+              after.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else { throw GitError.unsafeSwitch }
+        return hasher.finalize()
+    }
+}
+
 public enum GitError: Error {
     case unavailable, invalidStatus, unsafeSwitch, switchFailed, stashMayExist
 }
@@ -117,6 +210,10 @@ public actor GitRepository {
     public static let shared = GitRepository()
 
     public func inspect(_ directory: URL) throws -> GitSnapshot? {
+        try inspect(directory, worktreePath: nil)
+    }
+
+    private func inspect(_ directory: URL, worktreePath: ((Data) -> Void)?) throws -> GitSnapshot? {
         guard directory.isFileURL else { return nil }
         let folder = directory.resolvingSymlinksInPath()
         var volume = statfs()
@@ -132,7 +229,8 @@ public actor GitRepository {
                 guard kind == S_IFDIR || kind == S_IFREG else { return nil }
                 let data = try git(root, ["status", "--porcelain=v2", "-z", "-b", "--ahead-behind",
                                            "--untracked-files=all", "--ignored=matching", "--ignore-submodules=dirty"])
-                return try GitSnapshot.parse(data, root: root, directory: folder, info: info, writable: kind == S_IFDIR)
+                return try GitSnapshot.parse(data, root: root, directory: folder, info: info,
+                                             writable: kind == S_IFDIR, worktreePath: worktreePath)
             }
             guard errno == ENOENT else { return nil }
             root.deleteLastPathComponent()
@@ -160,7 +258,17 @@ public actor GitRepository {
         }
     }
 
-    public func switchBranch(_ branch: GitBranch, in expected: GitSnapshot, stash: Bool,
+    /// Capture only when about to present the stash prompt. Browsing never hashes file contents.
+    public func prepareStash(in expected: GitSnapshot) throws -> GitStashConfirmation {
+        var paths = [Data]()
+        guard expected.canSwitch, expected.changes > 0,
+              try inspect(expected.directory, worktreePath: { paths.append($0) }) == expected else {
+            throw GitError.unsafeSwitch
+        }
+        return try GitStashConfirmation(snapshot: expected, paths: paths)
+    }
+
+    public func switchBranch(_ branch: GitBranch, in expected: GitSnapshot, stash: GitStashConfirmation?,
                              admission: OperationAdmissionOrder) throws {
         let root = expected.root
         let claim = UUID()
@@ -168,7 +276,7 @@ public actor GitRepository {
             throw GitError.unsafeSwitch
         }
         defer { admission.release(claim) }
-        guard expected.canSwitch, !branch.checkedOut, expected.changes == 0 || stash,
+        guard expected.canSwitch, !branch.checkedOut, expected.changes == 0 || stash?.snapshot == expected,
               try inspect(expected.directory) == expected,
               ProtectedLocations().refusal(for: root.path) == nil else { throw GitError.unsafeSwitch }
         let available = try branches(in: expected)
@@ -206,7 +314,8 @@ public actor GitRepository {
         }
         if expected.changes > 0 {
             try protectIgnoredFiles(root, index: index, head: expected.oid, target: branch.oid)
-            guard try inspect(expected.directory) == expected else { throw GitError.unsafeSwitch }
+            guard try prepareStash(in: expected) == stash,
+                  try inspect(expected.directory) == expected else { throw GitError.unsafeSwitch }
         }
         do {
             if expected.changes > 0 {
@@ -268,10 +377,7 @@ public actor GitRepository {
         guard let executable = ["/Library/Developer/CommandLineTools/usr/bin/git",
                                 "/Applications/Xcode.app/Contents/Developer/usr/bin/git"]
             .first(where: FileManager.default.isExecutableFile(atPath:)) else { throw GitError.unavailable }
-        // Foundation can shorten /private/var to /var. Seatbelt compares the physical
-        // path, so use the kernel spelling for the write boundary.
-        var physical = [CChar](repeating: 0, count: Int(PATH_MAX))
-        guard realpath(root.path, &physical) != nil else { throw GitError.unavailable }
+        let physical = try physicalGitRoot(root)
         let profile = """
         (version 1)
         (allow default)
@@ -285,7 +391,7 @@ public actor GitRepository {
         let args = ["-i", "PATH=\(bin):/usr/bin:/bin", "GIT_EXEC_PATH=\(bin)", "HOME=/var/empty", "LC_ALL=C",
                     "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
                     "GIT_OPTIONAL_LOCKS=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1",
-                    "/usr/bin/sandbox-exec", "-D", "GIT=\(executable)", "-D", "ROOT=\(String(cString: physical))", "-p", profile,
+                    "/usr/bin/sandbox-exec", "-D", "GIT=\(executable)", "-D", "ROOT=\(physical)", "-p", profile,
                     executable, "--no-pager", "--git-dir=.git", "--work-tree=.", "-c", "core.hooksPath=/dev/null",
                     "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", "-c", "checkout.workers=1",
                     "-c", "maintenance.auto=false", "-c", "gc.auto=0"]

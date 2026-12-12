@@ -27,10 +27,11 @@ extension GitBadge {
 final class PaneGitAdapter: NSObject {
     let button = NSButton()
     var onChange: ((GitSnapshot?) -> Void)?
-    var performSwitch: ((GitBranch, GitSnapshot, Bool) async throws -> Void)?
+    var performSwitch: ((GitBranch, GitSnapshot, GitStashConfirmation?) async throws -> Void)?
     private(set) var snapshot: GitSnapshot?
     private var location: PaneLocation?
     private var loading: Task<Void, Never>?
+    private var preparation: Task<Void, Never>?
     private var picker: NSPopover?
     private var switching = false
 
@@ -53,7 +54,10 @@ final class PaneGitAdapter: NSObject {
         button.setAccessibilityLabel(String(localized: "Git branches"))
     }
 
-    deinit { loading?.cancel() }
+    deinit {
+        loading?.cancel()
+        preparation?.cancel()
+    }
 
     func refresh(_ newLocation: PaneLocation?) {
         loading?.cancel()
@@ -73,6 +77,7 @@ final class PaneGitAdapter: NSObject {
 
     private func publish(_ value: GitSnapshot?) {
         guard snapshot != value else { return }
+        preparation?.cancel()
         picker?.close()
         snapshot = value
         button.isHidden = value == nil
@@ -104,38 +109,44 @@ final class PaneGitAdapter: NSObject {
 
     private func confirm(_ branch: GitBranch, in expected: GitSnapshot) {
         guard let window = button.window, snapshot == expected, !switching else { return }
-        let alert = NSAlert()
-        alert.messageText = String(localized: "Switch Git branch?")
-        let dirty = expected.changes > 0
-        var details = expected.root.path + "\n" + branch.name
-        if branch.remote { details += "\n" + String(localized: "Create a local tracking branch.") }
-        if dirty {
-            details += "\n\n" + String(localized: "Stash tracked and untracked changes before switching. Ignored files stay in place. Restore the stash manually with Git.")
-        }
-        alert.informativeText = details
-        alert.addButton(withTitle: String(localized: "Cancel"))
-        alert.addButton(withTitle: dirty ? String(localized: "Stash and Switch") : String(localized: "Switch Branch"))
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertSecondButtonReturn, let self, self.snapshot == expected,
-                  !self.switching, let performSwitch = self.performSwitch else { return }
-            self.switching = true
-            self.button.isEnabled = false
-            // Navigation may cancel a read but must never interrupt a checkout or stash.
-            Task {
-                do {
-                    try await performSwitch(branch, expected, dirty)
-                } catch {
-                    let failure = NSAlert()
-                    failure.messageText = String(localized: "Could not switch Git branches.")
-                    if case GitError.stashMayExist = error {
-                        failure.informativeText = String(localized: "Check the working tree and Git stash before retrying. Your changes may already be stashed.")
-                    } else {
-                        failure.informativeText = String(localized: "Check for changes, conflicts, custom filters or an unavailable branch. Refresh and try again.")
-                    }
-                    failure.beginSheetModal(for: window, completionHandler: nil)
+        switching = true
+        button.isEnabled = false
+        preparation = Task { [weak self, weak window] in
+            defer {
+                self?.preparation = nil
+                self?.switching = false
+                self?.button.isEnabled = true
+            }
+            do {
+                let stash = expected.changes > 0 ? try await GitRepository.shared.prepareStash(in: expected) : nil
+                guard !Task.isCancelled, let self, let window, self.button.window === window,
+                      self.snapshot == expected else { return }
+                self.preparation = nil
+                let alert = NSAlert()
+                alert.messageText = String(localized: "Switch Git branch?")
+                var details = expected.root.path + "\n" + branch.name
+                if branch.remote { details += "\n" + String(localized: "Create a local tracking branch.") }
+                if stash != nil {
+                    details += "\n\n" + String(localized: "Stash tracked and untracked changes before switching. Ignored files stay in place. Restore the stash manually with Git.")
                 }
-                self.switching = false
-                self.button.isEnabled = true
+                alert.informativeText = details
+                alert.addButton(withTitle: String(localized: "Cancel"))
+                let action = alert.addButton(withTitle: stash != nil ? String(localized: "Stash and Switch") : String(localized: "Switch Branch"))
+                if stash != nil { action.setAccessibilityIdentifier("git-stash-and-switch") }
+                guard await alert.beginSheetModal(for: window) == .alertSecondButtonReturn,
+                      self.snapshot == expected, let performSwitch = self.performSwitch else { return }
+                // Navigation may cancel preparation but must never interrupt a checkout or stash.
+                try await performSwitch(branch, expected, stash)
+            } catch {
+                guard !Task.isCancelled, let window, self?.button.window === window else { return }
+                let failure = NSAlert()
+                failure.messageText = String(localized: "Could not switch Git branches.")
+                if case GitError.stashMayExist = error {
+                    failure.informativeText = String(localized: "Check the working tree and Git stash before retrying. Your changes may already be stashed.")
+                } else {
+                    failure.informativeText = String(localized: "Check for changes, conflicts, custom filters or an unavailable branch. Refresh and try again.")
+                }
+                failure.beginSheetModal(for: window, completionHandler: nil)
             }
         }
     }

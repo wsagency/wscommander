@@ -114,12 +114,12 @@ final class GitRepositoryTests: XCTestCase {
         let dirty = try await snapshot()
         for state in [clean, dirty] {
             do {
-                try await repo.switchBranch(target, in: state, stash: false, admission: admission)
+                try await repo.switchBranch(target, in: state, stash: nil, admission: admission)
                 XCTFail("Unconfirmed switch")
             } catch GitError.unsafeSwitch {}
         }
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("tracked")), "my edits")
-        try await repo.switchBranch(target, in: dirty, stash: true, admission: admission)
+        try await repo.switchBranch(target, in: dirty, stash: repo.prepareStash(in: dirty), admission: admission)
         let after = try await snapshot()
         XCTAssertEqual(after.branch, "feature/test")
         XCTAssertEqual(after.changes, 0)
@@ -136,7 +136,7 @@ final class GitRepositoryTests: XCTestCase {
         try admission.beginInteractiveRename(id, source: .local(root.appendingPathComponent("tracked")), name: "target")
         defer { admission.release(id) }
         do {
-            try await repo.switchBranch(XCTUnwrap(targets.first), in: current, stash: false, admission: admission)
+            try await repo.switchBranch(XCTUnwrap(targets.first), in: current, stash: nil, admission: admission)
             XCTFail("Should not switch over a rename")
         } catch GitError.unsafeSwitch {}
         XCTAssertEqual(try git("branch", "--show-current"), "main\n")
@@ -144,14 +144,15 @@ final class GitRepositoryTests: XCTestCase {
 
     func testBranchAlreadyCheckedOutDoesNotStashChanges() async throws {
         try setupRepository()
-        try git("worktree", "add", "-q", "secondary", "feature/test")
+        try git("worktree", "add", "-q", "excluded/secondary", "feature/test")
         try write("tracked", "unsaved work")
         let dirty = try await snapshot()
         let branches = try await repo.branches(in: dirty)
         let target = try XCTUnwrap(branches.first { $0.name == "feature/test" })
         XCTAssertTrue(target.checkedOut)
+        let confirmation = try await repo.prepareStash(in: dirty)
         do {
-            try await repo.switchBranch(target, in: dirty, stash: true, admission: admission)
+            try await repo.switchBranch(target, in: dirty, stash: confirmation, admission: admission)
             XCTFail("Should not stash for a branch in another worktree")
         } catch GitError.unsafeSwitch {}
         XCTAssertEqual(try git("stash", "list"), "")
@@ -168,7 +169,7 @@ final class GitRepositoryTests: XCTestCase {
         let state = try await snapshot()
         let remotes = try await repo.branches(in: state).filter(\.remote)
         XCTAssertEqual(remotes.map(\.name), ["upstream/topic"])
-        try await repo.switchBranch(XCTUnwrap(remotes.first), in: state, stash: false, admission: admission)
+        try await repo.switchBranch(XCTUnwrap(remotes.first), in: state, stash: nil, admission: admission)
         XCTAssertEqual(try git("branch", "--show-current"), "topic\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("post-checkout-ran").path))
     }
@@ -183,8 +184,9 @@ final class GitRepositoryTests: XCTestCase {
         let before = try Data(contentsOf: index)
         let state = try await snapshot()
         let branches = try await repo.branches(in: state)
+        let confirmation = try await repo.prepareStash(in: state)
         do {
-            try await repo.switchBranch(XCTUnwrap(branches.first), in: state, stash: true, admission: admission)
+            try await repo.switchBranch(XCTUnwrap(branches.first), in: state, stash: confirmation, admission: admission)
             XCTFail("Repository filter should prevent switching")
         } catch GitError.unsafeSwitch {}
         XCTAssertEqual(before, try Data(contentsOf: index))
@@ -193,13 +195,13 @@ final class GitRepositoryTests: XCTestCase {
         }
     }
 
-    private func assertStashRefused(_ state: GitSnapshot) async throws {
+    private func assertStashRefused(_ state: GitSnapshot, confirmation: GitStashConfirmation) async throws {
         let branches = try await repo.branches(in: state)
         let target = try XCTUnwrap(branches.first { $0.name == "feature/test" })
         let index = root.appendingPathComponent(".git/index")
         let indexBefore = try Data(contentsOf: index)
         do {
-            try await repo.switchBranch(target, in: state, stash: true, admission: admission)
+            try await repo.switchBranch(target, in: state, stash: confirmation, admission: admission)
             XCTFail("Unsafe stash was accepted")
         } catch GitError.unsafeSwitch {}
         XCTAssertEqual(try Data(contentsOf: index), indexBefore)
@@ -218,7 +220,7 @@ final class GitRepositoryTests: XCTestCase {
             if staged { try git("add", "-u") }
             let state = try await snapshot()
             XCTAssertGreaterThan(state.changes, 0)
-            try await assertStashRefused(state)
+            try await assertStashRefused(state, confirmation: repo.prepareStash(in: state))
             XCTAssertEqual(try String(contentsOf: tracked.appendingPathComponent("ignored")), "precious")
             XCTAssertEqual(try String(contentsOf: tracked.appendingPathComponent("new")), "visible")
         }
@@ -231,7 +233,8 @@ final class GitRepositoryTests: XCTestCase {
         try git("commit", "-qm", "track ignored path")
         try git("rm", "-q", "--cached", "ignored")
         try write("ignored", "keep me")
-        try await assertStashRefused(snapshot())
+        let state = try await snapshot()
+        try await assertStashRefused(state, confirmation: repo.prepareStash(in: state))
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("ignored")), "keep me")
     }
 
@@ -242,13 +245,61 @@ final class GitRepositoryTests: XCTestCase {
         try write("before", "before")
         let initial = try await repo.inspect(sub)
         let confirmed = try XCTUnwrap(initial)
+        let confirmation = try await repo.prepareStash(in: confirmed)
         try FileManager.default.moveItem(at: root.appendingPathComponent("before"), to: root.appendingPathComponent("after"))
         let updated = try await repo.inspect(sub)
         XCTAssertEqual(updated?.changes, confirmed.changes)
         XCTAssertEqual(updated?.badges, confirmed.badges)
         XCTAssertNotEqual(updated, confirmed)
-        try await assertStashRefused(confirmed)
+        try await assertStashRefused(confirmed, confirmation: confirmation)
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("after")), "before")
+    }
+
+    func testStashRejectsSameLengthTrackedEditOutsidePaneAfterConfirmation() async throws {
+        try await checkEditAfterConfirmation("tracked")
+    }
+
+    func testStashRejectsSameLengthUntrackedEditOutsidePaneAfterConfirmation() async throws {
+        try await checkEditAfterConfirmation("untracked")
+    }
+
+    private func checkEditAfterConfirmation(_ path: String) async throws {
+        try setupRepository()
+        let view = root.appendingPathComponent("view")
+        try FileManager.default.createDirectory(at: view, withIntermediateDirectories: false)
+        try write(path, "before")
+        let initial = try await repo.inspect(view)
+        let state = try XCTUnwrap(initial)
+        XCTAssertTrue(state.badges.isEmpty)
+        let confirmation = try await repo.prepareStash(in: state)
+        let file = root.appendingPathComponent(path)
+        let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+        try write(path, "after!")
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        let current = try await repo.inspect(view)
+        XCTAssertEqual(current, state, "Porcelain alone cannot detect this edit")
+        try await assertStashRefused(state, confirmation: confirmation)
+        XCTAssertEqual(try String(contentsOf: file), "after!")
+    }
+
+    func testConfirmationHashesLinkTextWithoutReadingIgnoredTarget() async throws {
+        try setupRepository()
+        let folder = root.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try write("ignored", "before")
+        let link = folder.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "../ignored")
+        let state = try await snapshot()
+        let confirmation = try await repo.prepareStash(in: state)
+        try write("ignored", "after!")
+        let sameLink = try await repo.prepareStash(in: state)
+        XCTAssertEqual(sameLink, confirmation)
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "../missing")
+        let danglingLink = try await repo.prepareStash(in: state)
+        XCTAssertNotEqual(danglingLink, confirmation)
+        try await assertStashRefused(state, confirmation: confirmation)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), "../missing")
     }
 
     func testStagedRenameMarksBothParentsAndCountsOnce() async throws {
@@ -290,7 +341,7 @@ final class GitRepositoryTests: XCTestCase {
         let state = try await snapshot()
         let branches = try await repo.branches(in: state)
         do {
-            try await repo.switchBranch(XCTUnwrap(branches.first), in: state, stash: false, admission: admission)
+            try await repo.switchBranch(XCTUnwrap(branches.first), in: state, stash: nil, admission: admission)
             XCTFail("Overwriting an ignored file was allowed")
         } catch GitError.switchFailed {}
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("ignored")), "precious")
