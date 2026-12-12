@@ -326,8 +326,9 @@ final class ZipArchiveTests: XCTestCase {
         try payload.write(to: input)
         let archiveURL = root.appendingPathComponent("fixture.ar")
         do {
+            // Skip ranlib because it can discard the non-Mach-O text payload.
             _ = try ProcessGroupRunner.run(executable: "/usr/bin/ar",
-                                           arguments: ["-cr", archiveURL.path, input.path])
+                                           arguments: ["-crS", archiveURL.path, input.path])
         } catch {
             throw XCTSkip("The host ar tool cannot generate an AR fixture: \(error.localizedDescription)")
         }
