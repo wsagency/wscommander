@@ -12,8 +12,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
             func matches(_ entry: PaneEntry) -> Bool {
                 switch self {
-                case .name(let name): entry.name == name
-                case .entry(let id): entry.id == id
+                case .name(let name):
+                    if case .remote = entry.reference { return entry.name.utf8.elementsEqual(name.utf8) }
+                    return entry.name == name
+                case .entry(let id): return entry.id == id
                 }
             }
         }

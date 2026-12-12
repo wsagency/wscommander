@@ -3,18 +3,13 @@ import Foundation
 struct WebDAVClient: HTTPFileSystem {
     let http: HTTPRemote
 
-    private struct Resource {
-        let entry: RemoteEntry
-        let etag: String?
-    }
-
     func list(path: String) async throws -> [RemoteEntry] {
         let resources = try await properties(path, children: true)
-        guard resources.first?.entry.isDirectory == true else { throw RemoteFileSystemError.notFound(path) }
-        return resources.dropFirst().map(\.entry)
+        guard resources.first?.isDirectory == true else { throw RemoteFileSystemError.notFound(path) }
+        return Array(resources.dropFirst())
     }
 
-    private func properties(_ path: String, children: Bool) async throws -> [Resource] {
+    private func properties(_ path: String, children: Bool) async throws -> [RemoteEntry] {
         try HTTPRemote.validate(path)
         let target = children && path != "/" ? path + "/" : path
         let body = """
@@ -33,9 +28,9 @@ struct WebDAVClient: HTTPFileSystem {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        var current: Resource?
-        var names = Set<String>()
-        var items = [Resource]()
+        var current: RemoteEntry?
+        var names = Set<Data>()
+        var items = [RemoteEntry]()
         for response in root.all("response") {
             guard let href = response["href"], let components = URLComponents(string: href),
                   components.user == nil, components.password == nil, components.query == nil, components.fragment == nil,
@@ -52,7 +47,7 @@ struct WebDAVClient: HTTPFileSystem {
             }
             let name = isSelf ? "" : String(decoding: full.utf8.dropFirst(base.utf8.count + 1), as: UTF8.self)
             if !isSelf {
-                guard !name.contains("/"), names.insert(name).inserted else { throw HTTPRemote.invalidResponse }
+                guard !name.contains("/"), names.insert(Data(name.utf8)).inserted else { throw HTTPRemote.invalidResponse }
                 try HTTPRemote.validate("/" + name, allowRoot: false)
             }
             let props = response.all("propstat").filter {
@@ -63,13 +58,11 @@ struct WebDAVClient: HTTPFileSystem {
             let size = props.compactMap { $0["getcontentlength"].flatMap(UInt64.init) }.first
             let modified = props.compactMap { $0["getlastmodified"].flatMap(formatter.date(from:)) }.first
             let tag = props.compactMap { $0["getetag"] }.first.flatMap(HTTPRemote.strongTag)
-            let entry = RemoteEntry(name: name, isDirectory: directory, isSymlink: false, size: directory ? nil : size,
-                                    modified: modified, permissions: nil)
-            let resource = Resource(entry: entry, etag: tag)
+            let entry = RemoteEntry(httpName: name, isDirectory: directory, size: size, modified: modified, etag: tag)
             if isSelf {
                 guard current == nil else { throw HTTPRemote.invalidResponse }
-                current = resource
-            } else { items.append(resource) }
+                current = entry
+            } else { items.append(entry) }
         }
         guard let current else { throw HTTPRemote.invalidResponse }
         return [current] + items
@@ -80,9 +73,22 @@ struct WebDAVClient: HTTPFileSystem {
         try await http.send(http.request("MKCOL", path + "/", headers: ["If-None-Match": "*"]), path: path)
     }
 
+    func download(from path: String, to destination: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        let entry = try await properties(path, children: false)[0]
+        guard !entry.isDirectory else { throw RemoteFileSystemError.unsupported("WebDAV collection GET") }
+        return try await http.download(path, to: destination, conflict: conflict,
+                                       expectedTag: entry.etag, expectedSize: entry.size, progress: progress)
+    }
+
+    func replacementTag(_ path: String) async throws -> String? {
+        let entry = try await properties(path, children: false)[0]
+        return entry.isDirectory ? nil : entry.etag
+    }
+
     func validateRemoval(_ path: String, etag: String) async throws {
         let item = try await properties(path, children: false)[0]
-        guard !item.entry.isDirectory, item.etag == etag else { throw RemoteFileSystemError.conflict(path) }
+        guard !item.isDirectory, item.etag == etag else { throw RemoteFileSystemError.conflict(path) }
     }
 
     func delete(path: String, isDirectory: Bool) async throws {
@@ -90,7 +96,7 @@ struct WebDAVClient: HTTPFileSystem {
         // WebDAV DELETE on a collection is recursive. Verify the kind and
         // emptiness first, and bind the request to that representation.
         let resources = try await properties(path, children: isDirectory)
-        guard resources.count == 1, resources[0].entry.isDirectory == isDirectory,
+        guard resources.count == 1, resources[0].isDirectory == isDirectory,
               let tag = resources[0].etag else { throw RemoteFileSystemError.conflict(path) }
         let request = try http.request("DELETE", isDirectory ? path + "/" : path, headers: ["If-Match": tag])
         try await http.send(request, path: path)
@@ -124,11 +130,12 @@ struct WebDAVClient: HTTPFileSystem {
         do {
             let resource = try await properties(path, children: false)[0]
             if conflict == .skip { return .skipped }
-            guard conflict == .replace, !resource.entry.isDirectory, let tag = resource.etag else {
+            guard conflict == .replace, !resource.isDirectory, let tag = resource.etag else {
                 throw RemoteFileSystemError.conflict(path)
             }
             replace = tag
         } catch RemoteFileSystemError.notFound { }
+        if let approved = HTTPRemote.approvedETag, replace != approved { throw RemoteFileSystemError.conflict(path) }
         let parent = (path as NSString).deletingLastPathComponent
         let staged = (parent == "/" ? "" : parent) + "/.ws-\(UUID())"
         var put = try http.request("PUT", staged, headers: ["If-None-Match": "*", "Content-Length": String(size),

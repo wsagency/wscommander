@@ -6,12 +6,18 @@ struct S3Client: HTTPFileSystem {
     private static let partSize = 8 * 1024 * 1024
 
     func list(path: String) async throws -> [RemoteEntry] {
+        try await directory(path).entries
+    }
+
+    private func directory(_ path: String) async throws -> (entries: [RemoteEntry], marker: String?) {
         try HTTPRemote.validate(path)
         let prefix = path == "/" ? "" : String(path.dropFirst()) + "/"
         var query = ["list-type": "2", "delimiter": "/", "prefix": prefix, "encoding-type": "url"]
-        var tokens = Set<String>()
-        var names = Set<String>()
+        var tokens = Set<Data>()
+        var names = Set<Data>()
         var entries = [RemoteEntry]()
+        var sawMarker = false
+        var marker: String?
         let precise = ISO8601DateFormatter()
         precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let seconds = ISO8601DateFormatter()
@@ -23,23 +29,31 @@ struct S3Client: HTTPFileSystem {
                 guard let raw = item[folder ? "Prefix" : "Key"],
                       var key = root["EncodingType"] == "url" ? raw.removingPercentEncoding : raw,
                       key.utf8.starts(with: prefix.utf8) else { throw HTTPRemote.invalidResponse }
-                if key.utf8.elementsEqual(prefix.utf8) { continue } // The folder's own marker.
+                let tag = item["ETag"].flatMap(HTTPRemote.strongTag)
+                if key.utf8.elementsEqual(prefix.utf8) {
+                    // A slash-terminated object can carry arbitrary data. Only an
+                    // explicit, zero-byte marker can be removed as an empty folder.
+                    guard !folder, !prefix.isEmpty, !sawMarker else { throw HTTPRemote.invalidResponse }
+                    sawMarker = true
+                    if item.all("Size").count == 1, item["Size"] == "0", item.all("ETag").count == 1 { marker = tag }
+                    continue
+                }
                 if folder {
                     guard key.hasSuffix("/") else { throw HTTPRemote.invalidResponse }
                     key.removeLast()
                 }
                 let name = String(decoding: key.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
-                guard !name.contains("/"), names.insert(name).inserted else { throw HTTPRemote.invalidResponse }
+                guard !name.contains("/"), names.insert(Data(name.utf8)).inserted else { throw HTTPRemote.invalidResponse }
                 try HTTPRemote.validate("/" + name, allowRoot: false)
                 let modified = item["LastModified"].flatMap { precise.date(from: $0) ?? seconds.date(from: $0) }
-                entries.append(.init(name: name, isDirectory: folder, isSymlink: false,
-                                     size: folder ? nil : item["Size"].flatMap(UInt64.init), modified: modified, permissions: nil))
+                entries.append(RemoteEntry(httpName: name, isDirectory: folder, size: item["Size"].flatMap(UInt64.init),
+                                           modified: modified, etag: folder ? nil : tag))
             }
             guard root["IsTruncated"] == "true" else {
                 guard root["IsTruncated"] == "false" else { throw HTTPRemote.invalidResponse }
-                return entries
+                return (entries, marker)
             }
-            guard let next = root["NextContinuationToken"], !next.isEmpty, tokens.insert(next).inserted else {
+            guard let next = root["NextContinuationToken"], !next.isEmpty, tokens.insert(Data(next.utf8)).inserted else {
                 throw HTTPRemote.invalidResponse
             }
             query["continuation-token"] = next
@@ -54,13 +68,31 @@ struct S3Client: HTTPFileSystem {
 
     func delete(path: String, isDirectory: Bool) async throws {
         try HTTPRemote.validate(path, allowRoot: false)
-        if isDirectory, try await !list(path: path).isEmpty { throw RemoteFileSystemError.conflict(path) }
-        try await http.send(http.request("DELETE", path + (isDirectory ? "/" : "")), path: path)
+        var headers = [String: String]()
+        if isDirectory {
+            let contents = try await directory(path)
+            guard contents.entries.isEmpty, let marker = contents.marker else { throw RemoteFileSystemError.conflict(path) }
+            headers["If-Match"] = marker
+        }
+        try await http.send(http.request("DELETE", path + (isDirectory ? "/" : ""), headers: headers), path: path)
     }
 
-    private func requireVacant(_ path: String) async throws {
+    func replacementTag(_ path: String) async throws -> String? {
+        try HTTPRemote.validate(path, allowRoot: false)
+        return try await http.send(http.request("HEAD", path), path: path, accepted: [200]).etag
+    }
+
+    private func requireVacant(_ path: String, renaming source: String? = nil) async throws {
         let parent = (path as NSString).deletingLastPathComponent
-        if try await list(path: parent).contains(where: { $0.name == (path as NSString).lastPathComponent }) {
+        let entries = try await list(path: parent)
+        if let source {
+            let sourceParent = (source as NSString).deletingLastPathComponent
+            let siblings = sourceParent.utf8.elementsEqual(parent.utf8) ? entries : try await list(path: sourceParent)
+            if siblings.contains(where: { $0.isDirectory && $0.name.utf8.elementsEqual((source as NSString).lastPathComponent.utf8) }) {
+                throw RemoteFileSystemError.unsupported("S3 prefix rename")
+            }
+        }
+        if entries.contains(where: { $0.name.utf8.elementsEqual((path as NSString).lastPathComponent.utf8) }) {
             throw RemoteFileSystemError.conflict(path)
         }
     }
@@ -76,10 +108,10 @@ struct S3Client: HTTPFileSystem {
         } catch RemoteFileSystemError.conflict {
             if conflict == .skip { return .skipped }
             guard conflict == .replace else { throw RemoteFileSystemError.conflict(path) }
-            let existing = try await http.send(http.request("HEAD", path), path: path)
-            guard let tag = existing.etag else { throw RemoteFileSystemError.conflict(path) }
+            guard let tag = try await replacementTag(path) else { throw RemoteFileSystemError.conflict(path) }
             conditions = ["If-Match": tag]
         }
+        if let approved = HTTPRemote.approvedETag, conditions["If-Match"] != approved { throw RemoteFileSystemError.conflict(path) }
         let replacing = conditions["If-Match"] != nil
         func read(_ count: Int) throws -> Data {
             if count == 0 { return Data() }
@@ -113,7 +145,7 @@ struct S3Client: HTTPFileSystem {
     func rename(from source: String, to destination: String) async throws {
         try HTTPRemote.validate(source, allowRoot: false)
         try HTTPRemote.validate(destination, allowRoot: false)
-        try await requireVacant(destination)
+        try await requireVacant(destination, renaming: source)
         let info = try await http.send(http.request("HEAD", source), path: source)
         guard let tag = info.etag, let size = UInt64(exactly: info.response.expectedContentLength) else {
             throw RemoteFileSystemError.unsupported("S3 ETag")
@@ -125,9 +157,11 @@ struct S3Client: HTTPFileSystem {
             copiedTag = try await http.send(http.request("PUT", destination, headers: headers, body: Data()), path: destination).etag
         } else {
             copiedTag = try await multipart(destination, size: size, conditions: condition, metadata: info.response) { query, offset, count in
-                let headers = ["x-amz-copy-source": HTTPRemote.encode("/" + http.options.bucket + source, path: true),
-                               "x-amz-copy-source-if-match": tag,
-                               "x-amz-copy-source-range": "bytes=\(offset)-\(offset + UInt64(count) - 1)"]
+                var headers = ["x-amz-copy-source": HTTPRemote.encode("/" + http.options.bucket + source, path: true),
+                               "x-amz-copy-source-if-match": tag]
+                if UInt64(count) < size {
+                    headers["x-amz-copy-source-range"] = "bytes=\(offset)-\(offset + UInt64(count) - 1)"
+                }
                 let reply = try await http.send(http.request("PUT", destination, query: query, headers: headers), path: destination)
                 guard let etag = try RemoteXML.parse(reply.data, root: "CopyPartResult")["ETag"] else {
                     throw HTTPRemote.invalidResponse
@@ -179,15 +213,22 @@ struct S3Client: HTTPFileSystem {
             headers["Content-Type"] = "application/xml"
             let request = try http.request("POST", path, query: query, headers: headers, body: Data(xml.utf8))
             let reply = try await http.send(request, path: path, accepted: [200], replacing: conditions["If-Match"] != nil)
-            // S3 can report a failure inside a 200 response.
-            guard let tag = try RemoteXML.parse(reply.data, root: "CompleteMultipartUploadResult")["ETag"],
+            // S3 streams keep-alive whitespace while processing a completion,
+            // then returns either a result or an Error inside the HTTP 200.
+            let xmlBytes = reply.data.drop { [9, 10, 13, 32].contains($0) }
+            guard let tag = try RemoteXML.parse(Data(xmlBytes), root: "CompleteMultipartUploadResult")["ETag"],
                   let strong = HTTPRemote.strongTag(tag) else { throw HTTPRemote.invalidResponse }
             return strong
         } catch {
             // Abort only this operation's upload ID, including on cancellation or revocation.
-            await Task.detached {
-                _ = try? await http.send(http.request("DELETE", path, query: query), path: path)
-            }.value
+            let failure = error
+            do {
+                _ = try await Task.detached {
+                    try await http.send(http.request("DELETE", path, query: query), path: path, accepted: [200, 204, 404])
+                }.value
+            } catch {
+                throw RemoteFileSystemError.stagedUploadKept("S3 AbortMultipartUpload (\(path)): \(error.localizedDescription)", after: failure)
+            }
             throw error
         }
     }

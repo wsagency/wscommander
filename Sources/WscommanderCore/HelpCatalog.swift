@@ -356,10 +356,12 @@ public enum HelpCatalog {
                         "For Cloudflare R2, use your account’s S3 endpoint, Path style, and the signing region auto. For other S3 services, use the endpoint and region from your provider. Enter the access key ID and secret access key.",
                         "For WebDAV, include the folder in the endpoint. Select Basic for a username and password or Bearer for a token.",
                         "To require a specific certificate in addition to macOS verification, enter its 64-digit hexadecimal SHA-256 fingerprint. To save your secret, select Remember secret in Keychain.",
-                        "Choose Connect. Press F5 to copy a file or F6 to move it. When the server cannot verify an upload with a supported checksum, F6 keeps the local source. Moving a file from the server requires a strong ETag."
+                        "Choose Connect. Press F5 to copy a file or F6 to move it. To download a WebDAV folder’s contents, open the folder and select the files.",
+                        "To copy or move within one WebDAV account, open the same profile in both panes. WebDAV uploads require a strong ETag on the temporary file and support for MOVE."
                     ],
                     callouts: [
-                        HelpCallout(kind: .note, text: "S3 uploads use up to 10,000 parts of 8 MiB each. S3 folder names represent prefixes. You can rename individual objects. To copy or move within one WebDAV account, open the same profile in both panes. WebDAV uploads require a strong ETag on the temporary file and support for MOVE.")
+                        HelpCallout(kind: .note, text: "A strong ETag identifies a file version. WS Commander checks this version before overwriting a remote file or removing a move source from the server. If the server cannot verify an upload with a supported checksum, F6 keeps the local source."),
+                        HelpCallout(kind: .note, text: "S3 uploads use up to 10,000 parts of 8 MiB each. S3 folder names represent prefixes. You can rename individual objects. You can delete an empty folder only if the server lists a zero-byte folder marker with a strong ETag.")
                     ]
                 )
             ]

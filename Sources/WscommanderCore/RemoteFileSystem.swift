@@ -139,8 +139,10 @@ public struct RemoteEntry: Sendable, Equatable, Identifiable {
     /// Server-reported permission string, when available.
     public let permissions: String?
 
+    /// A strong HTTP validator, when supplied with the directory listing.
+    private(set) var etag: String?
     /// Stable identity for a directory row.
-    public var id: String { name }
+    public private(set) var id: String
 
     var transferPayloadSize: Int64? {
         guard !isDirectory, !isSymlink, let size else { return nil }
@@ -156,11 +158,21 @@ public struct RemoteEntry: Sendable, Equatable, Identifiable {
         permissions: String?
     ) {
         self.name = name
+        self.id = name
         self.isDirectory = isDirectory
         self.isSymlink = isSymlink
         self.size = size
         self.modified = modified
         self.permissions = permissions
+    }
+
+    /// S3 and WebDAV can store separate objects with canonically equivalent
+    /// spellings. Escape their wire bytes for identity, retaining the display name.
+    init(httpName: String, isDirectory: Bool, size: UInt64?, modified: Date?, etag: String?) {
+        self.init(name: httpName, isDirectory: isDirectory, isSymlink: false, size: isDirectory ? nil : size,
+                  modified: modified, permissions: nil)
+        id = HTTPRemote.encode(httpName)
+        self.etag = etag
     }
 }
 

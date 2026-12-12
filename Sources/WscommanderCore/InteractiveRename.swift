@@ -41,7 +41,7 @@ public struct InteractiveRenameSource: Sendable {
     }
 
     func requireUnchangedRemoteEntry(in listing: [RemoteEntry]) throws {
-        guard let current = listing.first(where: { $0.name == entry.name }),
+        guard let current = listing.first(where: { $0.name.utf8.elementsEqual(entry.name.utf8) }),
               (current.isSymlink ? .symbolicLink : current.isDirectory ? .directory : .file) == entry.kind,
               current.size == entry.size, current.modified == entry.modifiedAt,
               current.permissions == entry.attributes else {

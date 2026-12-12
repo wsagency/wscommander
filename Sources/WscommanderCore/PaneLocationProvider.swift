@@ -1,6 +1,13 @@
 import Foundation
 import os
 
+// Swift String equality folds canonically equivalent spellings. A remote
+// server can store both, so use the exact UTF-8 bytes for pane identity.
+private enum PaneIdentity: Hashable {
+    case local(URL), archive(URL, String), remote(String, Data)
+    case localID(String), archiveID(String, String)
+}
+
 public enum PaneLocation: Codable, Equatable, Sendable, Hashable {
     case local(URL)
     case archive(archiveURL: URL, innerPath: String)
@@ -14,6 +21,16 @@ public enum PaneLocation: Codable, Equatable, Sendable, Hashable {
         }
     }
 
+    private var identity: PaneIdentity {
+        switch self {
+        case .local(let value): .local(value)
+        case .archive(let archive, let path): .archive(archive, path)
+        case .remote(let profile, let path): .remote(profile, Data(path.utf8))
+        }
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.identity == rhs.identity }
+    public func hash(into hasher: inout Hasher) { hasher.combine(identity) }
 }
 
 public enum PaneEntryKind: String, Codable, Sendable { case file, directory, symbolicLink }
@@ -22,12 +39,34 @@ public enum PaneEntryID: Hashable, Codable, Sendable {
     case local(String)
     case archive(String, String)
     case remote(String, String)
+
+    private var identity: PaneIdentity {
+        switch self {
+        case .local(let value): .localID(value)
+        case .archive(let archive, let path): .archiveID(archive, path)
+        case .remote(let profile, let path): .remote(profile, Data(path.utf8))
+        }
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.identity == rhs.identity }
+    public func hash(into hasher: inout Hasher) { hasher.combine(identity) }
 }
 
 public enum PaneEntryReference: Hashable, Codable, Sendable {
     case local(URL)
     case archive(archiveURL: URL, path: String)
     case remote(profileID: String, path: String)
+
+    private var identity: PaneIdentity {
+        switch self {
+        case .local(let value): .local(value)
+        case .archive(let archive, let path): .archive(archive, path)
+        case .remote(let profile, let path): .remote(profile, Data(path.utf8))
+        }
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.identity == rhs.identity }
+    public func hash(into hasher: inout Hasher) { hasher.combine(identity) }
 }
 
 public struct PaneEntry: Sendable, Identifiable, Equatable {
@@ -349,7 +388,9 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
             entry.remoteSessionGeneration = fs.generationID
             return entry
         }
-        return PaneListing(entries: entries, capabilities: .localWritable.subtracting(.watch), connectionState: .connected)
+        var capabilities = PaneCapabilities.localWritable.subtracting(.watch)
+        if profile.protocolKind == .s3, !entries.contains(where: { $0.kind == .file }) { capabilities.remove(.rename) }
+        return PaneListing(entries: entries, capabilities: capabilities, connectionState: .connected)
     }
     public func parent(of location: PaneLocation) -> PaneLocation? {
         guard case .remote(let profile, let path) = location else { return nil }
@@ -600,7 +641,7 @@ public actor RemotePaneSessionRegistry {
     public func state(profileID: String) -> PaneConnectionState { states[profileID] ?? .disconnected }
 
     /// A read of the existing pane's metadata never looks up or creates a transport.
-    func listedTransferSizes(profileID: String, path: String, requiring generation: Int) -> [String: Int64] {
+    func listedTransferSizes(profileID: String, path: String, requiring generation: Int) -> [Data: Int64] {
         guard self.generation(for: profileID) == generation else { return [:] }
         return sessions[profileID]?.listedTransferSizes(path: path) ?? [:]
     }
@@ -627,7 +668,7 @@ final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
     private var invalidated = false
     private var runningCalls = 0
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
-    private var lastPaneSizes: (path: String, sizes: [String: Int64])?
+    private var lastPaneSizes: (path: String, sizes: [Data: Int64])?
 
     init(_ fileSystem: any RemoteFileSystem, profile: RemoteConnectionProfile) {
         self.fileSystem = fileSystem
@@ -647,23 +688,28 @@ final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
 
     var supportsConditionalRemoval: Bool { fileSystem is any HTTPFileSystem }
 
-    func removeDownloadedFile(_ path: String, matching local: URL) async throws {
+    func replacementTag(_ path: String) async throws -> String? {
+        guard let client = fileSystem as? any HTTPFileSystem else { return nil }
+        return try await admitted { try await client.replacementTag(path) }
+    }
+
+    func removeDownloadedFile(_ path: String, matching local: URL, originalTag: String) async throws {
         guard let client = fileSystem as? any HTTPFileSystem else { throw RemoteFileSystemError.unsupported("HTTP") }
-        try await admitted { try await client.removeDownloadedFile(path, matching: local) }
+        try await admitted { try await client.removeDownloadedFile(path, matching: local, originalTag: originalTag) }
     }
 
     func listForPane(path: String) async throws -> [RemoteEntry] {
         let entries = try await list(path: path)
         // Bound the metadata kept in addition to the pane's own listing.
-        let sizes = entries.prefix(4096).reduce(into: [String: Int64]()) { $0[$1.name] = $1.transferPayloadSize }
+        let sizes = entries.prefix(4096).reduce(into: [Data: Int64]()) { $0[Data($1.name.utf8)] = $1.transferPayloadSize }
         lock.withLock {
             if !invalidated { lastPaneSizes = (RemotePaneLocationProvider.normalize(path), sizes) }
         }
         return entries
     }
-    func listedTransferSizes(path: String) -> [String: Int64] {
+    func listedTransferSizes(path: String) -> [Data: Int64] {
         lock.withLock {
-            guard !invalidated, let lastPaneSizes, lastPaneSizes.path == path else { return [:] }
+            guard !invalidated, let lastPaneSizes, lastPaneSizes.path.utf8.elementsEqual(path.utf8) else { return [:] }
             return lastPaneSizes.sizes
         }
     }

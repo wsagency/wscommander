@@ -180,7 +180,7 @@ final class HTTPRemoteTests: XCTestCase {
                 { request in
                     XCTAssertEqual(request.httpMethod, "POST")
                     XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), "*")
-                    return .init(200, fail ? "<Error/>" : "<CompleteMultipartUploadResult><ETag>&quot;final&quot;</ETag></CompleteMultipartUploadResult>")
+                    return .init(200, fail ? "<Error/>" : " \n\t<?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>&quot;final&quot;</ETag></CompleteMultipartUploadResult>")
                 }
             ]
             if fail {
@@ -371,7 +371,7 @@ final class HTTPRemoteTests: XCTestCase {
             return .init(200, "hello", headers: ["Content-Length": "5", "ETag": "\"v1\""])
         }
         let fileOnly = "<d:multistatus xmlns:d=\"DAV:\">" + dav.components(separatedBy: "</d:response>")[1] + "</d:response></d:multistatus>"
-        FixtureHTTP.expect([{ _ in .init(207, self.dav) }, get, get, { _ in .init(207, fileOnly) }, { request in
+        FixtureHTTP.expect([{ _ in .init(207, self.dav) }, { _ in .init(207, fileOnly) }, get, get, { _ in .init(207, fileOnly) }, { request in
             XCTAssertEqual(request.httpMethod, "DELETE")
             XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), "\"v1\"")
             return .init(204)
@@ -383,5 +383,336 @@ final class HTTPRemoteTests: XCTestCase {
         let row = await queue.paneSnapshot()?.operations.first { $0.id == id }
         XCTAssertEqual(row?.state, .completed)
         XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("a b+#%")), Data("hello".utf8))
+    }
+
+    private func provider(_ fs: any HTTPFileSystem) -> RemotePaneLocationProvider {
+        RemotePaneLocationProvider(profiles: [fs.http.profile]) { _ in fs }
+    }
+
+    private func davEntry(_ path: String, directory: Bool = false, tag: String = "v1") -> String {
+        """
+        <response><href>/dav/\(path)</href><propstat><prop>
+        <resourcetype>\(directory ? "<collection/>" : "")</resourcetype><getetag>"\(tag)"</getetag>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        """
+    }
+
+    private func multistatus(_ entries: String) -> FixtureHTTP.Response {
+        .init(207, "<multistatus xmlns=\"DAV:\">\(entries)</multistatus>")
+    }
+
+    private func page(_ contents: String, next: String? = nil) -> FixtureHTTP.Response {
+        let token = next.map { "<NextContinuationToken>\($0)</NextContinuationToken>" } ?? ""
+        return .init(200, """
+        <ListBucketResult><EncodingType>url</EncodingType>\(contents)
+        <IsTruncated>\(next != nil)</IsTruncated>\(token)</ListBucketResult>
+        """)
+    }
+
+    func testMoveNeverRemovesTruncatedOrChangedReadback() async throws {
+        let fs = S3Client(http: try client(.s3))
+        let queue = PaneOperationQueue(executor: PaneFileOperations(remote: provider(fs)))
+        for (length, tag) in [("10", "v2"), ("10", "v1"), ("5", "v2")] {
+            let name = "file-\(length)-\(tag)"
+            FixtureHTTP.expect([{ _ in
+                .init(200, "hello", headers: ["Content-Length": "5", "ETag": "\"v1\""])
+            }, { request in
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), "\"v1\"")
+                return .init(200, "hello", headers: ["Content-Length": length, "ETag": "\"\(tag)\""])
+            }])
+            let id = await queue.enqueue(.move([.remote(profileID: fs.http.profile.id, path: "/" + name)], to: .local(folder)))
+            await queue.waitUntilFinished(id)
+            let row = await queue.snapshot().operations.first { $0.id == id }
+            guard case .failed = row?.report?.items.first?.outcome else { return XCTFail("Unverified move succeeded") }
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(name)), Data("hello".utf8))
+        }
+    }
+
+    func testComparisonPreservesHTTPFailureAndRejectsShortWebDAVStage() async throws {
+        let fs = WebDAVClient(http: try client(.webdav))
+        let file = folder.appendingPathComponent("payload")
+        try Data("hello".utf8).write(to: file)
+        FixtureHTTP.expect([{ _ in .init(503, "busy") }, { _ in .init(404) }, { _ in .init(201) }, { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            return .init(200, "hello", headers: ["Content-Length": "10", "ETag": "\"v2\""])
+        }])
+        do { try await fs.removeDownloadedFile("/file", matching: file); XCTFail() }
+        catch RemoteFileSystemError.invalidResponse("HTTP 503") {}
+        do { _ = try await fs.upload(from: file, to: "/file"); XCTFail("Published a short readback") }
+        catch RemoteFileSystemError.io(let message) { XCTAssertTrue(message.contains(".ws-")) }
+    }
+
+    func testWebDAVFolderCannotBecomeAnHTMLFileInEitherQueueMode() async throws {
+        let fs = WebDAVClient(http: try client(.webdav))
+        let remote = provider(fs)
+        let queue = PaneOperationQueue(executor: PaneFileOperations(remote: remote))
+        let parent = davEntry("", directory: true)
+        let child = davEntry("docs/", directory: true)
+        for foreground in [false, true] {
+            var steps: [(URLRequest) -> FixtureHTTP.Response] = [{ _ in self.multistatus(parent + child) }]
+            if foreground { steps.append { _ in self.multistatus(parent + child) } }
+            steps.append { request in
+                XCTAssertEqual(request.httpMethod, "PROPFIND")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Depth"), "0")
+                return self.multistatus(child)
+            }
+            FixtureHTTP.expect(steps)
+            let entry = try await remote.list(.remote(profileID: fs.http.profile.id, path: "/")).entries[0]
+            XCTAssertEqual(entry.kind, .directory)
+            let operation = PaneOperation.copy([entry.reference], to: .local(folder))
+            if foreground {
+                let started = await queue.startForeground(operation)
+                XCTAssertEqual(started, .started)
+            } else { _ = await queue.enqueue(operation) }
+            await queue.waitUntilFinished(operation.id)
+            let row = await queue.snapshot().operations.first { $0.id == operation.id }
+            guard case .failed = row?.report?.items.first?.outcome else { return XCTFail("Copied a collection") }
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        }
+    }
+
+    func testWebDAVReplacementIsBoundToTheVersionBeforeApproval() async throws {
+        let fs = WebDAVClient(http: try client(.webdav))
+        let operations = PaneFileOperations(remote: provider(fs))
+        let file = folder.appendingPathComponent("file")
+        try Data("hello".utf8).write(to: file)
+        for version in ["v2", "missing", "v1"] {
+            let approved = OSAllocatedUnfairLock(initialState: false)
+            var steps: [(URLRequest) -> FixtureHTTP.Response] = [{ _ in
+                self.multistatus(self.davEntry("", directory: true) + self.davEntry("file"))
+            }, { request in
+                XCTAssertTrue(approved.withLock { $0 })
+                XCTAssertEqual(request.httpMethod, "PROPFIND")
+                return version == "missing" ? .init(404) : self.multistatus(self.davEntry("file", tag: version))
+            }]
+            if version == "v1" {
+                steps.append { _ in .init(201, headers: ["ETag": "\"stage\""]) }
+                steps.append { request in
+                    XCTAssertEqual(request.httpMethod, "MOVE")
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "If"), "<https://files.example/dav/file> ([\"v1\"])")
+                    return .init(204)
+                }
+            }
+            FixtureHTTP.expect(steps)
+            let report = await operations.perform(.copy([.local(file)], to: .remote(profileID: fs.http.profile.id, path: "/")),
+                resolveConflict: { conflict in
+                    XCTAssertTrue(conflict.canOverwrite)
+                    approved.withLock { $0 = true }
+                    return .replace
+                })
+            XCTAssertTrue(approved.withLock { $0 })
+            XCTAssertEqual(report.items.first?.outcome == .completed, version == "v1")
+        }
+    }
+
+    func testS3ReplacementFetchesMissingValidatorBeforeApprovalAndRejectsChanges() async throws {
+        let fs = S3Client(http: try client(.s3))
+        let operations = PaneFileOperations(remote: provider(fs))
+        let file = folder.appendingPathComponent("file")
+        try Data("hello".utf8).write(to: file)
+        let listed = page("<Contents><Key>file</Key><Size>5</Size></Contents>")
+        for version in ["v2", "v1"] {
+            let approved = OSAllocatedUnfairLock(initialState: false)
+            var steps: [(URLRequest) -> FixtureHTTP.Response] = [{ _ in listed }, { request in
+                XCTAssertEqual(request.httpMethod, "HEAD")
+                XCTAssertFalse(approved.withLock { $0 })
+                return .init(headers: ["ETag": "\"v1\""])
+            }, { _ in listed }, { request in
+                XCTAssertEqual(request.httpMethod, "HEAD")
+                XCTAssertTrue(approved.withLock { $0 })
+                return .init(headers: ["ETag": "\"\(version)\""])
+            }]
+            if version == "v1" {
+                steps.append { request in
+                    XCTAssertEqual(request.httpMethod, "PUT")
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), "\"v1\"")
+                    return .init()
+                }
+            }
+            FixtureHTTP.expect(steps)
+            let report = await operations.perform(.copy([.local(file)], to: .remote(profileID: fs.http.profile.id, path: "/")),
+                resolveConflict: { conflict in
+                    XCTAssertTrue(conflict.canOverwrite)
+                    approved.withLock { $0 = true }
+                    return .replace
+                })
+            XCTAssertTrue(approved.withLock { $0 })
+            XCTAssertEqual(report.items.first?.outcome == .completed, version == "v1")
+        }
+    }
+}
+
+extension HTTPRemoteTests {
+    func testS3ListedValidatorAndLateConflictBothPinThePrePromptVersion() async throws {
+        let fs = S3Client(http: try client(.s3))
+        let file = folder.appendingPathComponent("file")
+        try Data("hello".utf8).write(to: file)
+        let operations = PaneFileOperations(remote: provider(fs))
+        let v1 = page("<Contents><Key>file</Key><ETag>\"v1\"</ETag></Contents>")
+        let v2 = page("<Contents><Key>file</Key><ETag>\"v2\"</ETag></Contents>")
+        for late in [false, true] {
+            let approved = OSAllocatedUnfairLock(initialState: false)
+            var steps: [(URLRequest) -> FixtureHTTP.Response] = []
+            if late {
+                steps.append { _ in self.page("") }
+                steps.append { _ in v1 }
+                steps.append { request in
+                    XCTAssertEqual(request.httpMethod, "HEAD")
+                    XCTAssertFalse(approved.withLock { $0 })
+                    return .init(headers: ["ETag": "\"v1\""])
+                }
+            } else { steps.append { _ in v1 } }
+            steps.append { request in
+                XCTAssertTrue(approved.withLock { $0 })
+                XCTAssertEqual(request.httpMethod, "GET")
+                return v2
+            }
+            steps.append { request in
+                XCTAssertEqual(request.httpMethod, "HEAD")
+                return .init(headers: ["ETag": "\"v2\""])
+            }
+            FixtureHTTP.expect(steps)
+            let report = await operations.perform(.copy([.local(file)], to: .remote(profileID: fs.http.profile.id, path: "/")),
+                resolveConflict: { conflict in
+                    XCTAssertTrue(conflict.canOverwrite)
+                    approved.withLock { $0 = true }
+                    return .replace
+                })
+            guard case .failed = report.items.first?.outcome else { return XCTFail("Overwrote changed destination") }
+        }
+    }
+
+    func testCancelledMultipartAbortsOnlyItsUpload() async throws {
+        let fs = S3Client(http: try client(.s3))
+        let file = folder.appendingPathComponent("payload")
+        try Data(repeating: 2, count: 8 * 1024 * 1024 + 1).write(to: file)
+        FixtureHTTP.expect([{ _ in self.page("") }, { _ in
+            .init(200, "<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>")
+        }, { _ in .init(headers: ["ETag": "\"part\""]) }, { request in
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            XCTAssertEqual(request.url?.query, "uploadId=fixture")
+            return .init(204)
+        }])
+        let transfer = Task {
+            try await fs.upload(from: file, to: "/large", conflict: .fail) { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do { _ = try await transfer.value; XCTFail("Cancelled transfer completed") }
+        catch is CancellationError {}
+    }
+
+    func testSmallS3RenameCopiesWholeSourceAndVerifiesBeforeDelete() async throws {
+        let fs = S3Client(http: try client(.s3))
+        FixtureHTTP.expect([{ _ in self.page("<Contents><Key>small</Key><Size>5</Size></Contents>") }, { request in
+            XCTAssertEqual(request.httpMethod, "HEAD")
+            return .init(headers: ["ETag": "\"source\"", "Content-Length": "5"])
+        }, { _ in
+            .init(200, "<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>")
+        }, { request in
+            XCTAssertEqual(request.httpMethod, "PUT")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-amz-copy-source"), "/bucket/small")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-amz-copy-source-if-match"), "\"source\"")
+            XCTAssertNil(request.value(forHTTPHeaderField: "x-amz-copy-source-range"))
+            return .init(200, "<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>")
+        }, { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), "*")
+            return .init(200, " \r\n <?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>\"dest\"</ETag></CompleteMultipartUploadResult>")
+        }, { request in
+            XCTAssertEqual(request.httpMethod, "HEAD")
+            XCTAssertEqual(request.url?.path, "/bucket/new")
+            return .init(headers: ["ETag": "\"dest\"", "Content-Length": "5"])
+        }, { request in
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            XCTAssertEqual(request.url?.path, "/bucket/small")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), "\"source\"")
+            return .init(204)
+        }])
+        try await fs.rename(from: "/small", to: "/new")
+    }
+
+    func testS3OnlyDeletesProvenEmptyMarkerWithStrongPrecondition() async throws {
+        let fs = S3Client(http: try client(.s3))
+        func marker(_ size: String, _ tag: String) -> String {
+            "<Contents><Key>folder%2F</Key><Size>\(size)</Size><ETag>\(tag)</ETag></Contents>"
+        }
+        let good = marker("0", "\"v1\"")
+        for contents in ["", marker("99", "\"v1\""), marker("0", ""), marker("0", "W/\"weak\""),
+                         marker("", "\"v1\""), good + "<Contents><Key>folder%2Ffile</Key></Contents>"] {
+            FixtureHTTP.expect([{ _ in self.page(contents) }])
+            do { try await fs.delete(path: "/folder", isDirectory: true); XCTFail("Unproven marker was deleted") }
+            catch RemoteFileSystemError.conflict("/folder") {}
+        }
+        FixtureHTTP.expect([{ _ in self.page(good, next: "next") }, { _ in self.page("") }, { request in
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            XCTAssertTrue(request.url?.absoluteString.hasSuffix("/bucket/folder/") == true)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), "\"v1\"")
+            return .init(412)
+        }])
+        do { try await fs.delete(path: "/folder", isDirectory: true); XCTFail("Replaced marker deleted") }
+        catch RemoteFileSystemError.conflict("/folder") {}
+    }
+
+    func testPrefixRenameIsUnavailableAndRejectedBeforeCopy() async throws {
+        let fs = S3Client(http: try client(.s3))
+        let remote = provider(fs)
+        let listing = page("<CommonPrefixes><Prefix>docs/</Prefix></CommonPrefixes>")
+        FixtureHTTP.expect([{ _ in listing }, { _ in listing }])
+        let pane = try await remote.list(.remote(profileID: fs.http.profile.id, path: "/"))
+        XCTAssertFalse(pane.capabilities.contains(.rename))
+        let report = await PaneFileOperations(remote: remote).perform(.rename(pane.entries[0].reference, to: "other"))
+        guard case .failed(let reason) = report.items.first?.outcome else { return XCTFail("Prefix rename accepted") }
+        XCTAssertTrue(reason.contains("S3 prefix rename"))
+    }
+
+    func testMultipartAbortErrorsAreReportedWithoutUploadID() async throws {
+        let fs = S3Client(http: try client(.s3))
+        let file = folder.appendingPathComponent("payload")
+        try Data(repeating: 1, count: 8 * 1024 * 1024 + 1).write(to: file)
+        FixtureHTTP.expect([{ _ in self.page("") }, { _ in
+            .init(200, "<InitiateMultipartUploadResult><UploadId>private-id</UploadId></InitiateMultipartUploadResult>")
+        }, { _ in .init(403) }, { request in
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            return .init(500, "sensitive server message")
+        }])
+        do { _ = try await fs.upload(from: file, to: "/large"); XCTFail() }
+        catch let error as RemoteFileSystemError {
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("AbortMultipartUpload"))
+            XCTAssertTrue(message.contains("HTTP 500"))
+            XCTAssertFalse(message.contains("private-id"))
+            XCTAssertFalse(message.contains("sensitive server message"))
+        }
+    }
+
+    func testWireNamesSurvivePaginationSelectionAndWebDAVDecoding() async throws {
+        let fs = S3Client(http: try client(.s3))
+        let remote = provider(fs)
+        let names = ["e\u{301}", "é", "👩‍💻.txt"]
+        let keys = names.map { HTTPRemote.encode($0) }
+        let items = keys.map { "<Contents><Key>\($0)</Key></Contents>" }
+        FixtureHTTP.expect([{ _ in self.page(items[0], next: "next") }, { _ in self.page(items[1] + items[2]) }])
+        let pane = try await remote.list(.remote(profileID: fs.http.profile.id, path: "/"))
+        XCTAssertEqual(pane.entries.map { Data($0.name.utf8) }, names.map { Data($0.utf8) })
+        XCTAssertEqual(Set(pane.entries.map(\.id)).count, 3)
+        XCTAssertEqual(Set(pane.entries.map(\.reference)).count, 3)
+        XCTAssertNotEqual(PaneLocation.remote(profileID: "p", path: "/" + names[0]), .remote(profileID: "p", path: "/" + names[1]))
+        let selected = try await InteractiveRenameSource(capturing: pane.entries[0])
+        let other = RemoteEntry(name: names[1], isDirectory: false, isSymlink: false, size: nil, modified: nil, permissions: nil)
+        XCTAssertThrowsError(try selected.requireUnchangedRemoteEntry(in: [other]))
+
+        let dav = WebDAVClient(http: try client(.webdav))
+        let xml = davEntry("", directory: true) + keys.map { davEntry($0) }.joined()
+        FixtureHTTP.expect([{ _ in self.multistatus(xml) }, { request in
+            XCTAssertTrue(request.url?.absoluteString.hasSuffix("/" + keys[2]) == true)
+            return .init(204)
+        }])
+        let entries = try await dav.list(path: "/")
+        XCTAssertEqual(entries.map { Data($0.name.utf8) }, names.map { Data($0.utf8) })
+        XCTAssertEqual(Set(entries.map(\.id)).count, 3)
+        try await fs.delete(path: "/" + names[2], isDirectory: false)
+        XCTAssertThrowsError(try HTTPRemote.validate("/bad\u{1f}"))
+        XCTAssertThrowsError(try HTTPRemote.validate("/bad\\child"))
     }
 }

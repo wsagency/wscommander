@@ -27,7 +27,7 @@ struct HTTPRemote: Sendable {
 
     static func validate(_ path: String, allowRoot: Bool = true) throws {
         if path == "/", allowRoot { return }
-        guard path.hasPrefix("/"), !path.contains("\\"), path.rangeOfCharacter(from: .controlCharacters) == nil,
+        guard path.hasPrefix("/"), !path.contains("\\"), !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
               path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).allSatisfy({
                   !$0.isEmpty && $0 != "." && $0 != ".."
               }) else { throw invalidEndpoint }
@@ -139,7 +139,13 @@ struct HTTPRemote: Sendable {
         }
     }
 
+    /// Scope the approved destination and the initial GET to a single pane transfer.
+    /// Both values cross the authority and pane-session wrappers, never a shared client.
+    @TaskLocal static var approvedETag: String?
+    @TaskLocal static var downloadReceipt: OSAllocatedUnfairLock<String?>?
+
     func download(_ path: String, to destination: URL, conflict: RemoteConflictPolicy,
+                  expectedTag: String? = nil, expectedSize: UInt64? = nil,
                   progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
         try Self.validate(path, allowRoot: false)
         let existing = try RemoteDownload.existingFile(at: destination)
@@ -154,7 +160,11 @@ struct HTTPRemote: Sendable {
         StagedEntry.created(created)
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
-            try await send(request("GET", path), path: path, accepted: [200], output: handle, progress: progress)
+            let headers = expectedTag.map { ["If-Match": $0] } ?? [:]
+            let reply = try await send(request("GET", path, headers: headers), path: path, accepted: [200], output: handle, progress: progress)
+            if let expectedSize, try handle.offset() != expectedSize { throw Self.invalidResponse }
+            if let expectedTag, let actual = reply.etag, expectedTag != actual { throw RemoteFileSystemError.conflict(path) }
+            Self.downloadReceipt?.withLock { $0 = reply.etag }
             try handle.synchronize()
             try handle.close()
             try Task.checkCancellation()
@@ -222,7 +232,8 @@ private final class HTTPExchange: NSObject, URLSessionDataDelegate, @unchecked S
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
         guard failure == nil, let response = dataTask.response as? HTTPURLResponse else { return }
-        if (output != nil || comparison != nil), response.statusCode == 200 {
+        if output != nil || comparison != nil {
+            guard response.statusCode == 200 else { return }
             do {
                 if let comparison, try !comparison.has(chunk, at: received) { throw RemoteFileSystemError.conflict(path) }
                 try output?.write(contentsOf: chunk)
@@ -253,10 +264,19 @@ private final class HTTPExchange: NSObject, URLSessionDataDelegate, @unchecked S
             return
         }
         guard let response = task.response as? HTTPURLResponse else { continuation?.resume(throwing: HTTPRemote.invalidResponse); return }
-        if let comparison, comparison.size != received { continuation?.resume(throwing: RemoteFileSystemError.conflict(path)); return }
-        if output != nil, response.statusCode == 200 {
+        // Preserve HTTP error statuses. Only a complete 200 response proves that
+        // a staged upload or the source of a move matches the entire local file.
+        if (output != nil || comparison != nil), response.statusCode == 200 {
+            if let declared = response.value(forHTTPHeaderField: "Content-Length"), UInt64(declared) != received {
+                continuation?.resume(throwing: HTTPRemote.invalidResponse)
+                return
+            }
             if let expected = UInt64(exactly: response.expectedContentLength), expected != received {
                 continuation?.resume(throwing: HTTPRemote.invalidResponse)
+                return
+            }
+            if let comparison, comparison.size != received {
+                continuation?.resume(throwing: RemoteFileSystemError.conflict(path))
                 return
             }
             if received == 0 { progress?(.init(path: path, bytesTransferred: 0, totalBytes: 0)) }
@@ -268,6 +288,7 @@ private final class HTTPExchange: NSObject, URLSessionDataDelegate, @unchecked S
 protocol HTTPFileSystem: RemoteFileSystem {
     var http: HTTPRemote { get }
     func validateRemoval(_ path: String, etag: String) async throws
+    func replacementTag(_ path: String) async throws -> String?
 }
 
 extension HTTPFileSystem {
@@ -282,11 +303,13 @@ extension HTTPFileSystem {
 
     /// A move can avoid renaming the source aside on HTTP. Read it back, compare
     /// with the delivered file and delete only that exact representation.
-    func removeDownloadedFile(_ path: String, matching local: URL) async throws {
+    func removeDownloadedFile(_ path: String, matching local: URL, originalTag: String? = nil) async throws {
         try HTTPRemote.validate(path, allowRoot: false)
         let comparison = try LocalComparison(local)
         defer { comparison.close() }
-        let reply = try await http.send(http.request("GET", path), path: path, accepted: [200], comparison: comparison)
+        let headers = originalTag.map { ["If-Match": $0] } ?? [:]
+        let reply = try await http.send(http.request("GET", path, headers: headers), path: path, accepted: [200], comparison: comparison)
+        if let originalTag, reply.etag != originalTag { throw RemoteFileSystemError.conflict(path) }
         guard let tag = reply.etag else { throw RemoteFileSystemError.unsupported("HTTP ETag") }
         try await validateRemoval(path, etag: tag)
         try await http.send(http.request("DELETE", path, headers: ["If-Match": tag]), path: path)

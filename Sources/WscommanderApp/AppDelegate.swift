@@ -2644,6 +2644,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func renameSelection() {
         let pane = activePane
         let selected = pane.selectedEntries
+        if selected.count == 1, let entry = selected.first, entry.isDirectory,
+           case .remote(let id, _) = entry.reference, pane.router.remote.profile(profileID: id)?.protocolKind == .s3 {
+            pane.setStatus(String(localized: "S3 folders cannot be renamed. Select an individual object to rename it."))
+            return
+        }
         guard pane.currentCapabilities.contains(.rename) else { pane.setStatus(String(localized: "This location is read-only.")); return }
         guard selected.count == 1, let entry = selected.first else {
             pane.setStatus(String(localized: "Select exactly one item to rename."))

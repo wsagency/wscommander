@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import os
 
 public enum OperationResultLineFormatter {
     public static func format(name: String, status: String, reason: String? = nil) -> String {
@@ -347,7 +348,7 @@ public struct PaneFileOperations: Sendable {
                     let parent = (path as NSString).deletingLastPathComponent
                     let target = Self.join(parent, name)
                     let destination = PaneEntryReference.remote(profileID: id, path: target)
-                    guard target != path else {
+                    guard !target.utf8.elementsEqual(path.utf8) else {
                         results.append(.init(source: source, destination: source, outcome: .completed))
                         break
                     }
@@ -379,8 +380,8 @@ public struct PaneFileOperations: Sendable {
                         // Nothing is deleted to make room. Overwrite is offered only for a file onto
                         // a file, and only where the provider replaces it in one atomic step.
                         let listing = try await fileSystem.list(path: parent)
-                        let sourceEntry = listing.first { $0.name == (path as NSString).lastPathComponent }
-                        let occupant = listing.first { $0.name == name }
+                        let sourceEntry = listing.first { $0.name.utf8.elementsEqual((path as NSString).lastPathComponent.utf8) }
+                        let occupant = listing.first { $0.name.utf8.elementsEqual(name.utf8) }
                         var canReplace = false
                         if let sourceEntry, let occupant, !sourceEntry.isDirectory, !occupant.isDirectory {
                             canReplace = await fileSystem.canRenameReplacingFile()
@@ -418,7 +419,7 @@ public struct PaneFileOperations: Sendable {
                             if let interactiveSource {
                                 let current = try await fileSystem.list(path: parent)
                                 try interactiveSource.requireUnchangedRemoteEntry(in: current)
-                                guard current.first(where: { $0.name == name }) == occupant else {
+                                guard current.first(where: { $0.name.utf8.elementsEqual(name.utf8) }) == occupant else {
                                     throw InteractiveRenameError.destinationChanged
                                 }
                             }
@@ -515,7 +516,7 @@ public struct PaneFileOperations: Sendable {
                         let parent = (path as NSString).deletingLastPathComponent
                         let name = (path as NSString).lastPathComponent
                         let fileSystem = try await remoteFileSystem(id)
-                        let entry = try await fileSystem.list(path: parent).first { $0.name == name }
+                        let entry = try await fileSystem.list(path: parent).first { $0.name.utf8.elementsEqual(name.utf8) }
                         // The listing can take long: `fileSystem` asks the permission again before it deletes.
                         try await fileSystem.delete(path: path, isDirectory: entry?.isDirectory ?? false)
                     case .archive(let archiveURL, let path):
@@ -636,7 +637,7 @@ public struct PaneFileOperations: Sendable {
                 let byteProgress = try await transferByteProgress(for: operation, to: destination, checks: checks,
                                                                   remoteSources: remoteSources, deliver: progress)
                 defer { byteProgress?.finish() }
-                var resumedRemoteSources: [PaneLocation: [String: RemoteEntry]]?
+                var resumedRemoteSources: [PaneLocation: [Data: RemoteEntry]]?
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
                     if try await beforeTransferItem?() == true {
@@ -668,8 +669,8 @@ public struct PaneFileOperations: Sendable {
                             let parent = Self.remoteParent(id, path)
                             let name = (path as NSString).lastPathComponent
                             if let before = remoteSources[parent] {
-                                guard let expected = before[name],
-                                      resumedRemoteSources == nil || resumedRemoteSources?[parent]?[name] == expected else {
+                                guard let expected = before[Data(name.utf8)],
+                                      resumedRemoteSources == nil || resumedRemoteSources?[parent]?[Data(name.utf8)] == expected else {
                                     throw PaneOperationFailure.failed(Self.sourceChanged(path))
                                 }
                             }
@@ -864,7 +865,7 @@ public struct PaneFileOperations: Sendable {
         case .remote(let profileID, let path):
             let target = Self.join(path, stem)
             let fileSystem = try await remoteFileSystem(profileID)
-            if let existing = try await fileSystem.list(path: path).first(where: { $0.name == stem }) {
+            if let existing = try await fileSystem.list(path: path).first(where: { $0.name.utf8.elementsEqual(stem.utf8) }) {
                 guard existing.isDirectory, !existing.isSymlink else {
                     throw RemoteFileSystemError.conflict(target)
                 }
@@ -1347,14 +1348,14 @@ public struct PaneFileOperations: Sendable {
                               sourceHandled: move)
         case (.local(let sourceURL), .remote(let id, let path)):
             let target = Self.join(path, sourceURL.lastPathComponent)
+            let fs = try await remoteFileSystem(id)
             var existing: UploadDecision?
-            if try await destinationExists(.remote(profileID: id, path: target)) {
-                existing = try await uploadDecision(source, profileID: id, path: target, fileSystem: try await remoteFileSystem(id),
-                                                    callback: conflict)
+            if let entry = try await remoteEntry(target, fileSystem: fs) {
+                existing = try await uploadDecision(source, profileID: id, path: target, fileSystem: fs,
+                                                    listed: entry, callback: conflict)
             }
             // The conflict sheet can stay open for long: the permission is asked again after it.
             try OperationAuthority.current?.requireFileChanges()
-            let fs = try await remoteFileSystem(id)
             // A move removes its source afterwards: record it now, before the upload reads it.
             let snapshot = move ? try localEngine.sourceSnapshot(of: sourceURL) : nil
             let out = try await performRemoteTransfer(source: source, profileID: id, target: target, decision: existing,
@@ -1403,13 +1404,14 @@ public struct PaneFileOperations: Sendable {
             // on a strong ETag obtained while comparing the delivered file.
             let session = fs.base as? RemotePaneSession
             let conditionalRemoval = session?.supportsConditionalRemoval == true
+            let receipt = move && conditionalRemoval ? OSAllocatedUnfairLock<String?>(initialState: nil) : nil
             let claim = move && !conditionalRemoval ? try await claimRemoteSource(path, fileSystem: fs) : nil
             let remotePath = claim?.stagedPath ?? path
             let out: RemoteTransferOutcome
             do {
                 out = try await download(remotePath, to: target, as: approval, source: source, fileSystem: fs,
                                          verifying: settings.verifyCopiesWithChecksum, conflict: conflict,
-                                         byteProgress: byteProgress, progress: progress)
+                                         receipt: receipt, byteProgress: byteProgress, progress: progress)
             } catch {
                 byteProgress?.discard()
                 if let claim { try await restoreRemoteSource(claim, after: error) }
@@ -1423,7 +1425,8 @@ public struct PaneFileOperations: Sendable {
                 if conditionalRemoval, let session {
                     do {
                         try await OperationAuthority.$current.withValue(fs.authority) {
-                            try await session.removeDownloadedFile(path, matching: target)
+                            guard let tag = receipt?.withLock({ $0 }) else { throw RemoteFileSystemError.unsupported("HTTP ETag") }
+                            try await session.removeDownloadedFile(path, matching: target, originalTag: tag)
                         }
                     } catch is CancellationError { throw CancellationError() }
                     catch { throw PaneOperationFailure.failed(Self.sourceKept(path, reason: error.localizedDescription)) }
@@ -1549,8 +1552,8 @@ public struct PaneFileOperations: Sendable {
         }
     }
     /// What an upload does with a file that has its name.
-    private enum UploadDecision {
-        case skip, replace
+    private enum UploadDecision: Equatable {
+        case skip, replace(String?)
         /// The upload goes to a free name next to the file (`name (2).ext`), which stays.
         case keepBoth
     }
@@ -1559,16 +1562,26 @@ public struct PaneFileOperations: Sendable {
     /// replace a file safely (`canReplaceUploadedFile`), Overwrite is not offered and Keep Both
     /// is; a conflict policy that asks for Overwrite fails the item there, and nobody is asked.
     private func uploadDecision(_ source: PaneEntryReference, profileID: String, path: String,
-                                fileSystem: any RemoteFileSystem, callback: ConflictResolver) async throws -> UploadDecision {
-        let replaceable = await fileSystem.canReplaceUploadedFile()
+                                fileSystem: AuthorizedRemoteFileSystem, listed: RemoteEntry? = nil,
+                                callback: ConflictResolver) async throws -> UploadDecision {
+        // The decision is about the version observed before the sheet opens.
+        // Late conflicts (including archive extraction) have no prior listing.
+        var tag = listed?.etag
+        let session = fileSystem.base as? RemotePaneSession
+        let http = session?.supportsConditionalRemoval == true
+        if http, tag == nil, listed?.isDirectory != true {
+            tag = try await session?.replacementTag(path)
+        }
+        let replaceable = await fileSystem.canReplaceUploadedFile() && (!http || tag != nil)
         let conflict = PaneFileConflict(source: source, destination: .remote(profileID: profileID, path: path),
                                         serverCannotReplace: !replaceable)
         switch await callback(conflict) {
         case .skip, .skipAll: return .skip
         case .keepBoth, .keepBothAll: return conflict.allowsKeepBoth ? .keepBoth : .skip
         case .replace, .replaceAll, .replaceAllOlder:
+            if http && !replaceable { throw RemoteFileSystemError.unsupported("HTTP ETag") }
             guard conflict.canOverwrite else { throw RemoteFileSystemError.replacementUnsupported(path) }
-            return .replace
+            return .replace(tag)
         case .cancelRemaining: throw CancellationError()
         }
     }
@@ -1581,7 +1594,7 @@ public struct PaneFileOperations: Sendable {
         profileID: String,
         target: String,
         decision: UploadDecision? = nil,
-        fileSystem: any RemoteFileSystem,
+        fileSystem: AuthorizedRemoteFileSystem,
         reserving names: Set<String>,
         callback: ConflictResolver,
         transfer: @escaping @Sendable (String, RemoteConflictPolicy) async throws -> RemoteTransferOutcome
@@ -1593,9 +1606,12 @@ public struct PaneFileOperations: Sendable {
         for _ in 0...LocalFileOperations.repeatedQuestions {
             do {
                 switch decision {
-                case .skip?: return (try await transfer(target, .skip), target)
+                case .skip?:
+                    if (fileSystem.base as? RemotePaneSession)?.supportsConditionalRemoval == true { return (.skipped, target) }
+                    return (try await transfer(target, .skip), target)
                 case .keepBoth?: return try await uploadKeepingBoth(target, taken: &taken, fileSystem: fileSystem, transfer: transfer)
-                case .replace?: return (try await transfer(target, .replace), target)
+                case .replace(let tag)?:
+                    return try await HTTPRemote.$approvedETag.withValue(tag) { (try await transfer(target, .replace), target) }
                 case nil: return (try await transfer(target, .fail), target)
                 }
             } catch RemoteFileSystemError.conflict {
@@ -1628,16 +1644,6 @@ public struct PaneFileOperations: Sendable {
         throw RemoteFileSystemError.conflict(target)
     }
 
-    private func destinationExists(_ destination: PaneEntryReference) async throws -> Bool {
-        switch destination {
-        case .local(let url): return FileManager.default.fileExists(atPath: url.path)
-        case .remote(let id, let path):
-            let parent = (path as NSString).deletingLastPathComponent
-            let name = (path as NSString).lastPathComponent
-            return try await remoteFileSystem(id).list(path: parent).contains { $0.name == name }
-        case .archive: return false
-        }
-    }
     /// The provider's session, with the running operation's authority attached: every request
     /// that changes something is refused in the step that makes it once the permission is gone.
     private func remoteFileSystem(_ id: String) async throws -> AuthorizedRemoteFileSystem {
@@ -1659,7 +1665,7 @@ public struct PaneFileOperations: Sendable {
     }
     private func remoteEntry(_ path: String, fileSystem: any RemoteFileSystem) async throws -> RemoteEntry? {
         let name = (path as NSString).lastPathComponent
-        return try await fileSystem.list(path: (path as NSString).deletingLastPathComponent).first { $0.name == name }
+        return try await fileSystem.list(path: (path as NSString).deletingLastPathComponent).first { $0.name.utf8.elementsEqual(name.utf8) }
     }
 
     private struct TransferPathChecks {
@@ -1697,7 +1703,7 @@ public struct PaneFileOperations: Sendable {
     }
 
     private func transferByteProgress(for operation: PaneOperation, to destination: PaneLocation,
-                                      checks: TransferPathChecks?, remoteSources: [PaneLocation: [String: RemoteEntry]],
+                                      checks: TransferPathChecks?, remoteSources: [PaneLocation: [Data: RemoteEntry]],
                                       deliver: @escaping @Sendable (FileOperationProgress) -> Void) async throws -> PaneTransferProgress? {
         guard operation.kind != .extractFromArchive, !operation.sources.isEmpty else { return nil }
         if case .archive = destination { return nil }
@@ -1705,7 +1711,7 @@ public struct PaneFileOperations: Sendable {
 
         // A foreground transfer already has the source listings for its handoff checks. A
         // background transfer can reuse a browse listing from the same session generation.
-        var cachedSizes: [PaneLocation: [String: Int64]] = [:]
+        var cachedSizes: [PaneLocation: [Data: Int64]] = [:]
         if let generations = Self.pinnedRemoteGenerations {
             for parent in Self.remoteParents(of: operation.sources[...]).prefix(128) where remoteSources[parent] == nil {
                 try Task.checkCancellation()
@@ -1718,22 +1724,22 @@ public struct PaneFileOperations: Sendable {
             checkedLocal: checks.map { checked in { checked.local[$0]?.version } }) { id, path in
                 let parent = Self.remoteParent(id, path)
                 let name = (path as NSString).lastPathComponent
-                if let listing = remoteSources[parent] { return listing[name]?.transferPayloadSize }
-                return cachedSizes[parent]?[name]
+                if let listing = remoteSources[parent] { return listing[Data(name.utf8)]?.transferPayloadSize }
+                return cachedSizes[parent]?[Data(name.utf8)]
             }
         return PaneTransferProgress(sizes: sizes, deliver: deliver)
     }
 
     /// Remote listings offer only metadata, so compare what the server reports where it
     /// was available. Refresh each remaining source directory once after a wait.
-    private func remoteSourceListings(in parents: Set<PaneLocation>, whenAvailable: Bool) async throws -> [PaneLocation: [String: RemoteEntry]] {
-        var listings: [PaneLocation: [String: RemoteEntry]] = [:]
+    private func remoteSourceListings(in parents: Set<PaneLocation>, whenAvailable: Bool) async throws -> [PaneLocation: [Data: RemoteEntry]] {
+        var listings: [PaneLocation: [Data: RemoteEntry]] = [:]
         for parent in parents {
             try Task.checkCancellation()
             guard case .remote(let id, let path) = parent else { continue }
             do {
                 let entries = try await remoteFileSystem(id).list(path: path)
-                listings[parent] = entries.reduce(into: [:]) { $0[$1.name] = $1 }
+                listings[parent] = entries.reduce(into: [:]) { $0[Data($1.name.utf8)] = $1 }
             } catch where whenAvailable {
                 try Task.checkCancellation()
             }
@@ -1775,7 +1781,7 @@ public struct PaneFileOperations: Sendable {
     /// With `verifying`, the staged file is compared with the remote one before it is published.
     private func download(_ remotePath: String, to target: URL, as destination: LocalDestination, source: PaneEntryReference,
                           fileSystem: any RemoteFileSystem, verifying: Bool, conflict: ConflictResolver,
-                          byteProgress: PaneTransferProgress.Item?,
+                          receipt: OSAllocatedUnfairLock<String?>?, byteProgress: PaneTransferProgress.Item?,
                           progress: @escaping @Sendable (UInt64) -> Void) async throws -> RemoteTransferOutcome {
         var destination = destination
         if case .replacing(let approved) = destination, !approved.isRegularFile {
@@ -1793,12 +1799,14 @@ public struct PaneFileOperations: Sendable {
         do {
             let work = try StagedEntry.Workshop(for: staged)
             do {
-                _ = try await work.producing {
-                    if let byteProgress {
-                        return try await byteProgress.remote { try await fileSystem.download(from: remotePath, to: work.output,
-                                                                                              conflict: .fail, progress: $0) }
+                _ = try await HTTPRemote.$downloadReceipt.withValue(receipt) {
+                    try await work.producing {
+                        if let byteProgress {
+                            return try await byteProgress.remote { try await fileSystem.download(from: remotePath, to: work.output,
+                                                                                                  conflict: .fail, progress: $0) }
+                        }
+                        return try await fileSystem.download(from: remotePath, to: work.output, conflict: .fail) { progress($0.bytesTransferred) }
                     }
-                    return try await fileSystem.download(from: remotePath, to: work.output, conflict: .fail) { progress($0.bytesTransferred) }
                 }
             } catch {
                 throw work.abandon(after: error)

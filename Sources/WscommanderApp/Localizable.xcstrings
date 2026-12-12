@@ -1,6 +1,7 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "S3 folders cannot be renamed. Select an individual object to rename it." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "S3 mape ne mogu se preimenovati. Za preimenovanje odaberite pojedinačni objekt." } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "S3-Ordner können nicht umbenannt werden. Wählen Sie zum Umbenennen ein einzelnes Objekt aus." } } } },
     "us-east-1 (AWS) or auto (R2)" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "us-east-1 (AWS) ili auto (R2)" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "us-east-1 (AWS) oder auto (R2)" } } } },
     "Path style" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Putanja" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "Pfadstil" } } } },
     "Virtual host" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Virtualni poslužitelj" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "Virtueller Host" } } } },
