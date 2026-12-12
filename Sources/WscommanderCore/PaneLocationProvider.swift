@@ -113,6 +113,15 @@ public struct PaneListing: Sendable {
     public init(entries: [PaneEntry], capabilities: PaneCapabilities, connectionState: PaneConnectionState = .notApplicable) {
         self.entries = entries; self.capabilities = capabilities; self.connectionState = connectionState
     }
+
+    /// Remote servers may list distinct UTF-8 spellings of the same visible name.
+    public func directory(named component: String) -> PaneEntry? {
+        entries.first { entry in
+            guard entry.kind == .directory else { return false }
+            if case .remote = entry.reference { return entry.name.utf8.elementsEqual(component.utf8) }
+            return entry.name == component
+        }
+    }
 }
 
 public protocol PaneLocationProvider: Sendable {

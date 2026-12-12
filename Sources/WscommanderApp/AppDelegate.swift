@@ -1574,7 +1574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                             continue
                         }
                         let listing = try await router.list(location)
-                        guard let directory = listing.entries.first(where: { $0.name == component && $0.kind == .directory }),
+                        guard let directory = listing.directory(named: component),
                               let next = router.childLocation(for: directory, in: location) else {
                             throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: String(localized: "No directory named \(component).", comment: "Command line cd error for a missing directory.")])
                         }

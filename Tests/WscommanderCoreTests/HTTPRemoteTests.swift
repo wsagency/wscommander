@@ -686,6 +686,48 @@ extension HTTPRemoteTests {
         }
     }
 
+    func testRemoteDirectoryLookupMatchesExactUTF8() async throws {
+        let names = ["é", "e\u{301}"]
+        let s3 = S3Client(http: try client(.s3))
+        let dav = WebDAVClient(http: try client(.webdav))
+        let prefixes = names.map { "<CommonPrefixes><Prefix>\(HTTPRemote.encode($0))%2F</Prefix></CommonPrefixes>" }.joined()
+        let directories = names.map { davEntry(HTTPRemote.encode($0) + "/", directory: true) }.joined()
+        FixtureHTTP.expect([{ _ in self.page(prefixes) },
+                            { _ in self.multistatus(self.davEntry("", directory: true) + directories) }])
+        for fs in [s3 as any HTTPFileSystem, dav] {
+            let id = fs.http.profile.id
+            let listing = try await provider(fs).list(.remote(profileID: id, path: "/"))
+            XCTAssertEqual(listing.entries.count, 2)
+            for name in names {
+                XCTAssertEqual(listing.directory(named: name)?.reference, .remote(profileID: id, path: "/" + name))
+            }
+        }
+    }
+
+    func testWebDAVTransferDistinguishesEquivalentUnicodePaths() async throws {
+        let http = try client(.webdav)
+        let id = http.profile.id
+        let queue = PaneOperationQueue(executor: PaneFileOperations(remote: provider(WebDAVClient(http: http))))
+        for move in [false, true] {
+            for (source, folder, leaf) in [("/é/item", "/e\u{301}", "item"), ("/é", "/e\u{301}/child", "é")] {
+                FixtureHTTP.expect([{ request in
+                    XCTAssertEqual(request.httpMethod, move ? "MOVE" : "COPY")
+                    XCTAssertEqual(request.url?.absoluteString, "https://files.example/dav" + HTTPRemote.encode(source, path: true))
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "Destination"),
+                                   "https://files.example/dav" + HTTPRemote.encode(folder + "/" + leaf, path: true))
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "Overwrite"), "F")
+                    return .init(201)
+                }])
+                let operation = PaneOperation(kind: move ? .move : .copy, sources: [.remote(profileID: id, path: source)],
+                                              destination: .remote(profileID: id, path: folder))
+                _ = await queue.enqueue(operation)
+                await queue.waitUntilFinished(operation.id)
+                let row = await queue.snapshot().operations.first { $0.id == operation.id }
+                XCTAssertEqual(row?.state, .completed)
+            }
+        }
+    }
+
     func testWireNamesSurvivePaginationSelectionAndWebDAVDecoding() async throws {
         let fs = S3Client(http: try client(.s3))
         let remote = provider(fs)

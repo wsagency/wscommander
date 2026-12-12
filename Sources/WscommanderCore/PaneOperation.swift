@@ -1523,12 +1523,12 @@ public struct PaneFileOperations: Sendable {
             guard let session = fs.base as? RemotePaneSession else { throw RemoteFileSystemError.unsupported("WebDAV") }
             let name = (path as NSString).lastPathComponent
             var target = Self.join(folder, name)
-            guard !target.hasPrefix(path + "/") else { throw RemoteFileSystemError.conflict(target) }
+            guard !target.utf8.starts(with: (path + "/").utf8) else { throw RemoteFileSystemError.conflict(target) }
             var reserved = batchNames
             for _ in 0..<64 {
                 let destination = PaneEntryReference.remote(profileID: id, path: target)
                 do {
-                    if path == target { throw RemoteFileSystemError.conflict(target) }
+                    if path.utf8.elementsEqual(target.utf8) { throw RemoteFileSystemError.conflict(target) }
                     try await session.transferOnServer(from: path, to: target, move: move)
                     return CopyResult(reference: destination, skipped: false, sourceHandled: move)
                 } catch RemoteFileSystemError.conflict {
