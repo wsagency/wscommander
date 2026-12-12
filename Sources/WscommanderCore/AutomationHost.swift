@@ -44,11 +44,12 @@ public struct AutomationPaneState: Sendable {
     public var capabilities: PaneCapabilities
     public var connection: PaneConnectionState
     public var status: String
+    public var git: GitSnapshot?
 
     public init(side: AutomationPaneSide, isActive: Bool, location: PaneLocation, displayPath: String,
                 tabs: [AutomationTabState], viewMode: PaneViewMode, sort: DirectorySort, showsHiddenFiles: Bool,
                 listingGeneration: UInt64, isLoading: Bool, entryCount: Int, cursor: PaneEntry?, selectionCount: Int,
-                capabilities: PaneCapabilities, connection: PaneConnectionState, status: String) {
+                capabilities: PaneCapabilities, connection: PaneConnectionState, status: String, git: GitSnapshot? = nil) {
         self.side = side
         self.isActive = isActive
         self.location = location
@@ -65,6 +66,7 @@ public struct AutomationPaneState: Sendable {
         self.capabilities = capabilities
         self.connection = connection
         self.status = status
+        self.git = git
     }
 
     public var json: JSONValue {
@@ -100,6 +102,12 @@ public struct AutomationPaneState: Sendable {
             "selectionCount": .int(Int64(selectionCount)),
             "capabilities": .array(capabilityNames),
             "connection": .string(connectionName),
+            "git": git.map { snapshot in
+                .compact(["branch": snapshot.branch.map(JSONValue.string), "oid": .string(snapshot.oid),
+                          "changes": .int(Int64(snapshot.changes)),
+                          "ahead": snapshot.ahead.map { .int(Int64($0)) },
+                          "behind": snapshot.behind.map { .int(Int64($0)) }])
+            },
             "status": .string(status)
         ])
     }

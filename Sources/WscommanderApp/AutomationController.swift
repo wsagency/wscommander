@@ -171,7 +171,7 @@ final class AutomationController: AutomationHost {
             listingGeneration: pane.listingSnapshot.generation, isLoading: pane.isListingInProgress,
             entryCount: pane.displayedEntries.count, cursor: cursor, selectionCount: pane.selectedEntries.count,
             capabilities: pane.currentCapabilities, connection: pane.currentConnectionState,
-            status: pane.currentStatusText
+            status: pane.currentStatusText, git: pane.gitSnapshot
         )
     }
 
