@@ -631,7 +631,10 @@ public struct PaneFileOperations: Sendable {
                     ? try await remoteSourceListings(in: Self.remoteParents(of: operation.sources[...]), whenAvailable: true) : [:]
                 let byteProgress = try await transferByteProgress(for: operation, to: destination, checks: checks,
                                                                   remoteSources: remoteSources, deliver: progress)
-                defer { byteProgress?.finish() }
+                defer {
+                    if let byteProgress { byteProgress.finish() }
+                    else { reporter.discardUnfinishedItem(completedItems: results.count) }
+                }
                 var resumedRemoteSources: [PaneLocation: [String: RemoteEntry]]?
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
@@ -712,7 +715,6 @@ public struct PaneFileOperations: Sendable {
                         results.append(.init(source: source, destination: nil, outcome: .skipped))
                     } else if case .move = operation.kind, let kept = target.sourceKept {
                         // The move only copied: the source stays, and the item says so.
-                        TransferMeasurement.current?.retainedSource(bytes: target.publishedBytes ?? itemProgress?.coveredBytes ?? reporter.itemBytes)
                         results.append(.init(source: source, destination: target.reference, outcome: .copied(kept)))
                     } else {
                         if case .move = operation.kind, !target.sourceHandled, target.fullyTransferred {
@@ -729,6 +731,12 @@ public struct PaneFileOperations: Sendable {
                             }
                         }
                         results.append(.init(source: source, destination: target.reference, outcome: .completed))
+                    }
+                    // A skipped child keeps the whole archive entry even if each published
+                    // sibling was verified. Only those siblings count as copies.
+                    if operation.kind == .move, !target.skipped, !target.sourceHandled,
+                       target.sourceKept != nil || !target.fullyTransferred {
+                        TransferMeasurement.current?.retainedSource(bytes: target.publishedBytes ?? itemProgress?.coveredBytes ?? reporter.itemBytes)
                     }
                     if let byteProgress { byteProgress.completeItem() }
                     else { progress(reporter.completed(index: index + 1, path: label(source), publishedBytes: target.publishedBytes)) }
@@ -2356,6 +2364,14 @@ private final class PaneOperationProgressReporter: @unchecked Sendable {
         previousBytes = bytesCopied
         lastItem = index; lastTransferBytes = 0
         return snapshot(index: index, path: path)
+    }
+    func discardUnfinishedItem(completedItems: Int) {
+        let final = lock.withLock { () -> FileOperationProgress? in
+            guard bytesCopied != previousBytes else { return nil }
+            return FileOperationProgress(completedItems: completedItems, totalItems: totalItems,
+                                         currentPath: nil, bytesCopied: bytesCopied, completedBytes: completedPayload)
+        }
+        if let final { deliver(final) }
     }
     private func snapshot(index: Int, path: String) -> FileOperationProgress {
         FileOperationProgress(completedItems: index, totalItems: totalItems, currentPath: path, bytesCopied: bytesCopied,

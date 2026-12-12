@@ -47,6 +47,9 @@ private actor MemoryServer: RemoteFileSystem {
     private(set) var digestRequests = 0
     private let digests: Bool
     private let missingDigest: String?
+    enum UploadInterruption { case fail, cancel, skip }
+    private var interruption: UploadInterruption?
+    func interruptFirstChild(_ value: UploadInterruption) { interruption = value }
     /// What the server reports in place of an uploaded file's content, to stand for a file
     /// another client put under the name.
     private let reporting: Data?
@@ -73,6 +76,13 @@ private actor MemoryServer: RemoteFileSystem {
     }
     func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
                 progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        if remotePath == "/retained/a", let interruption {
+            switch interruption {
+            case .fail: throw RemoteFileSystemError.notFound(remotePath)
+            case .cancel: throw CancellationError()
+            case .skip: throw RemoteFileSystemError.conflict(remotePath)
+            }
+        }
         files[remotePath] = try Data(contentsOf: localURL)
         let bytes = UInt64(files[remotePath]!.count)
         progress(.init(path: remotePath, bytesTransferred: bytes, totalBytes: bytes))
@@ -169,6 +179,38 @@ final class ThirteenthReviewUploadPolicyTests: XCTestCase {
             XCTAssertEqual(report.operations["move"]?.bytes, 3)
             XCTAssertEqual(report[.agentCopyBytes], 10)
             XCTAssertEqual(report[.agentMoveBytes], 3)
+        }
+    }
+
+    func testArchiveMoveExcludesStagingAndCountsRetainedPartialUploadsAsCopies() async throws {
+        let first = try file("first.txt", Data("one".utf8))
+        let retained = try folder("retained")
+        try Data("abcd".utf8).write(to: retained.appendingPathComponent("a"))
+        try Data("efghij".utf8).write(to: retained.appendingPathComponent("b"))
+        for interruption in [MemoryServer.UploadInterruption.fail, .cancel, .skip] {
+            let directory = try folder(UUID().uuidString)
+            let archive = directory.appendingPathComponent("items.zip")
+            _ = try ZipArchiveWriter.create(from: [first, retained], at: archive)
+            let server = MemoryServer(files: ["/retained/a": old], digests: true)
+            await server.interruptFirstChild(interruption)
+            let store = AnalyticsStore(url: directory.appendingPathComponent("analytics.json"))
+            let queue = PaneOperationQueue(executor: operations(server), analytics: store, resolveConflict: { _ in .skip })
+            let sources = ["first.txt", "retained"].map { PaneEntryReference.archive(archiveURL: archive, path: $0) }
+            let operation = PaneOperation.move(sources, to: .remote(profileID: "r", path: "/"))
+            let id = await queue.enqueue(operation, id: UUID(), mayStart: { true })
+            await queue.waitUntilFinished(id)
+            let report = store.report(.all)
+            let copied = interruption == .skip ? 6 : 0
+            let snapshot = await queue.snapshot()
+            XCTAssertEqual(snapshot.operations.first?.progress.completedBytes, Int64(3 + copied))
+            XCTAssertEqual(report[.agentMoveBytes], 3)
+            XCTAssertEqual(report[.agentCopyBytes], copied)
+            XCTAssertEqual(report.operations["copy"]?.bytes ?? 0, Int64(copied))
+            XCTAssertEqual(report.operations["move"]?.bytes, 3)
+            XCTAssertEqual(report[.jobs], 1)
+            let files = await server.files
+            XCTAssertEqual(files["/retained/a"], old)
+            XCTAssertEqual(files["/retained/b"]?.count ?? 0, copied)
         }
     }
 
