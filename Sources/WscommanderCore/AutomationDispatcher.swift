@@ -143,9 +143,17 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
     }
 
     public func receive(_ line: Data, reply: @escaping @Sendable (Data) -> Void) {
-        switch AutomationRequest.decode(line) {
+        receive(decode: { AutomationRequest.decode(line) }, reply: reply)
+    }
+
+    /// The pause generation and client name belong to receipt, before any potentially
+    /// expensive decoding or waiting for a slot. The decoder runs synchronously.
+    func receive(decode: () -> Result<AutomationRequest, AutomationRequest.Rejection>,
+                 reply: @escaping @Sendable (Data) -> Void) {
+        let context = dispatcher.captureContext(for: self)
+        switch decode() {
         case .failure(let rejection):
-            dispatcher.audit(session: self, method: "(invalid)", tier: "", params: .null, outcome: rejection.error.code.rawValue)
+            dispatcher.audit(context, method: "(invalid)", tier: "", outcome: rejection.error.code.rawValue)
             reply(AutomationResponse.failure(id: rejection.id, error: rejection.error))
         case .success(let request):
             guard let id = request.id else {
@@ -169,17 +177,16 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
                 admission = .busy
             } else {
                 admission = .started
-                let access = dispatcher.captureAccess()
                 tasks[id] = Task { [self] in
                     let outcome: Result<JSONValue, AutomationError>
                     do {
                         try await gate.waitForTurn(connection)
-                        outcome = await dispatcher.perform(request, session: self, access: access)
+                        outcome = await dispatcher.perform(request, session: self, context: context)
                         gate.leave(connection, ran: true)
                     } catch {
                         gate.leave(connection, ran: false)
                         outcome = .failure(AutomationError(mapping: error))
-                        dispatcher.audit(session: self, method: request.method, tier: "", params: request.params,
+                        dispatcher.audit(context, method: request.method, tier: "",
                                          outcome: AutomationErrorCode.cancelled.rawValue)
                     }
                     finished(id)
@@ -198,7 +205,7 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
             case .busy:
                 refusal = AutomationError(.busy, "Too many requests are running or waiting (at most \(AutomationAPI.maximumRunningRequestsPerConnection + AutomationAPI.maximumWaitingRequestsPerConnection) per connection and \(AutomationAPI.maximumRunningRequests + AutomationAPI.maximumWaitingRequests) in total). Wait for replies before sending more.")
             }
-            dispatcher.audit(session: self, method: request.method, tier: "", params: request.params, outcome: refusal.code.rawValue)
+            dispatcher.audit(context, method: request.method, tier: "", outcome: refusal.code.rawValue)
             reply(AutomationResponse.failure(id: id, error: refusal))
         }
     }
@@ -246,10 +253,20 @@ public final class AutomationDispatcher: @unchecked Sendable {
     public var activeRequests: [AutomationActiveRequest] { activity.active }
     public func setWritesPaused(_ paused: Bool) { activity.setPaused(paused) }
 
-    fileprivate func captureAccess() -> @Sendable () -> AutomationPermissions { activity.capture(settings) }
+    fileprivate struct RequestContext: Sendable {
+        let permissions: @Sendable () -> AutomationPermissions
+        let client: String
+        let processID: Int32
+    }
 
-    @TaskLocal private static var requestAccess: (@Sendable () -> AutomationPermissions)?
-    private var permissions: @Sendable () -> AutomationPermissions { Self.requestAccess ?? captureAccess() }
+    fileprivate func captureContext(for session: AutomationSession) -> RequestContext {
+        RequestContext(permissions: activity.capture(settings), client: session.clientLabel, processID: session.processID)
+    }
+
+    @TaskLocal private static var requestContext: RequestContext?
+    private var permissions: @Sendable () -> AutomationPermissions {
+        Self.requestContext?.permissions ?? activity.capture(settings)
+    }
 
     private let auditLog: AutomationAuditLog?
     let searches = AutomationSearchSessions()
@@ -270,11 +287,12 @@ public final class AutomationDispatcher: @unchecked Sendable {
 
     func connectionClosed(_ session: AutomationSession) { searches.stopAll(startedBy: ObjectIdentifier(session)) }
 
-    func audit(session: AutomationSession, method: String, tier: String, params: JSONValue, outcome: String, durationMS: Int = 0) {
+    fileprivate func audit(_ context: RequestContext, method: String, tier: String,
+                           validatedParams: JSONValue = .null, outcome: String, durationMS: Int = 0) {
         // Do not display unrecognized method names or fields from an unvalidated request.
         let name = AutomationMethod.named(method)?.rawValue ?? "(invalid)"
-        let safeParams: JSONValue = tier.isEmpty || outcome == AutomationErrorCode.invalidParams.rawValue ? .null : params
-        auditLog?.record(client: session.clientLabel, processID: session.processID, method: name, tier: tier,
+        let safeParams: JSONValue = outcome == AutomationErrorCode.invalidParams.rawValue ? .null : validatedParams
+        auditLog?.record(client: context.client, processID: context.processID, method: name, tier: tier,
                          target: AutomationAuditLog.target(of: safeParams), outcome: outcome, durationMS: durationMS)
     }
 
@@ -291,33 +309,36 @@ public final class AutomationDispatcher: @unchecked Sendable {
     @TaskLocal private static var requestCancellation: RequestCancellation?
 
     public func perform(_ request: AutomationRequest, session: AutomationSession) async -> Result<JSONValue, AutomationError> {
-        await perform(request, session: session, access: captureAccess())
+        await perform(request, session: session, context: captureContext(for: session))
     }
 
     fileprivate func perform(_ request: AutomationRequest, session: AutomationSession,
-                             access: @escaping @Sendable () -> AutomationPermissions) async -> Result<JSONValue, AutomationError> {
+                             context: RequestContext) async -> Result<JSONValue, AutomationError> {
         let cancellation = RequestCancellation()
         return await withTaskCancellationHandler {
-            await Self.$requestAccess.withValue(access) {
-                await Self.$requestCancellation.withValue(cancellation) { await performTracked(request, session: session) }
+            await Self.$requestContext.withValue(context) {
+                await Self.$requestCancellation.withValue(cancellation) { await performTracked(request, session: session, context: context) }
             }
         } onCancel: {
             cancellation.cancel()
         }
     }
 
-    private func performTracked(_ request: AutomationRequest, session: AutomationSession) async -> Result<JSONValue, AutomationError> {
+    private func performTracked(_ request: AutomationRequest, session: AutomationSession,
+                                context: RequestContext) async -> Result<JSONValue, AutomationError> {
         guard let method = AutomationMethod.named(request.method) else {
-            audit(session: session, method: request.method, tier: "", params: .null, outcome: AutomationErrorCode.methodNotFound.rawValue)
+            audit(context, method: request.method, tier: "", outcome: AutomationErrorCode.methodNotFound.rawValue)
             return .failure(AutomationError(.methodNotFound, "Unknown method: \(request.method)"))
         }
-        let active = AutomationActiveRequest(client: session.clientLabel, method: method, started: .now)
+        let active = AutomationActiveRequest(client: context.client, method: method, started: .now)
         activity.begin(active)
+        var validatedParams: JSONValue = .null
         var tier = method.descriptor.tier.rawValue
         let outcome: Result<JSONValue, AutomationError>
         do {
             guard !activity.isStopped else { throw CancellationError() }
             try AutomationSchemaValidator.validate(request.params, against: method.descriptor.schema)
+            validatedParams = request.params
             if method.descriptor.tier == .mutating, !permissions().mutations {
                 throw AutomationError(.permissionDenied,
                     "\(method.rawValue) changes files. This request requires \"Allow file changes\" in Settings > Automation and uninterrupted write access.")
@@ -335,7 +356,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
         activity.end(active.id)
         let elapsed = active.started.duration(to: .now).components
         let durationMS = Int(elapsed.seconds) * 1000 + Int(elapsed.attoseconds / 1_000_000_000_000_000)
-        audit(session: session, method: method.rawValue, tier: tier, params: request.params, outcome: result, durationMS: durationMS)
+        audit(context, method: method.rawValue, tier: tier, validatedParams: validatedParams, outcome: result, durationMS: durationMS)
         return outcome
     }
 
@@ -554,10 +575,11 @@ public final class AutomationDispatcher: @unchecked Sendable {
             let current = permissions()
             return current.mutations && (!reliesOnUnattended || current.unattendedDestructive)
         }
-        ledger.register(id: id, kind: kind, title: title, client: session.clientLabel, itemCount: itemCount,
+        guard let context = Self.requestContext else { throw CancellationError() }
+        ledger.register(id: id, kind: kind, title: title, client: context.client, itemCount: itemCount,
                         awaitingConfirmation: confirmation != nil)
         do {
-            try await host.submit(submission, confirmation: confirmation, client: session.clientLabel,
+            try await host.submit(submission, confirmation: confirmation, client: context.client,
                                   events: AutomationOperationEvents(authorize: authorize, mayStart: mayStart,
                                                                     authority: OperationAuthority(permissions: permissions,
                                                                                                   removesUnattended: removesUnattended),

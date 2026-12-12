@@ -1007,6 +1007,53 @@ final class AutomationDispatcherTests: XCTestCase {
         XCTAssertEqual(AutomationAuditLog.target(of: ["names": ["a", "b", "c", "d", "e"]]), "names=a, b, c (+2 more)")
     }
 
+    func testResumingDuringDecodeDoesNotAdmitAPausedWrite() async throws {
+        let copy: JSONValue = ["sources": [local(fixture.file)], "destination": local(fixture.right)]
+        let line = AutomationRequest(id: .int(1), method: "operation.copy", params: copy).line
+        let replies = ReplyCollector()
+        dispatcher.setWritesPaused(true)
+        session.receive(decode: {
+            // Deterministically resume inside the receive call, before decoding finishes.
+            self.dispatcher.setWritesPaused(false)
+            return AutomationRequest.decode(line)
+        }, reply: replies.add)
+        let reply = try await replies.next()
+        XCTAssertEqual(reply["error"]?["data"]?["code"], "permissionDenied")
+        XCTAssertTrue(host.submissions.isEmpty)
+        let fresh = await call(.operationCopy, copy)
+        XCTAssertNotNil(fresh.value)
+    }
+
+    func testClientNameIsStableAcrossReidentificationDuringSubmission() async throws {
+        _ = await call(.hello, ["client": ["name": "Original"]])
+        let gate = DispatchSemaphore(value: 0)
+        host.gates["submit"] = gate
+        defer { gate.signal() }
+        let replies = ReplyCollector()
+        let copy: JSONValue = ["sources": [local(fixture.file)], "destination": local(fixture.right)]
+        session.receive(AutomationRequest(id: .int(2), method: "operation.copy", params: copy).line, reply: replies.add)
+        try await waitUntil { self.host.calls.contains("submit") }
+        _ = await call(.hello, ["client": ["name": "New Name"]])
+        XCTAssertEqual(dispatcher.activeRequests.map(\.client), ["Original"])
+        XCTAssertEqual(session.clientLabel, "New Name")
+        gate.signal()
+        let reply = try await replies.next()
+        XCTAssertNotNil(reply["result"])
+        XCTAssertEqual(host.submissions.first?.client, "Original")
+        XCTAssertEqual(audit.entries.last?.method, "operation.copy")
+        XCTAssertEqual(audit.entries.last?.client, "Original")
+        _ = await call(.appState)
+        XCTAssertEqual(audit.entries.last?.client, "New Name")
+    }
+
+    func testShutdownBeforeValidationOmitsUntrustedTargets() async throws {
+        dispatcher.shutdown()
+        let reply = await call(.appState, ["path": "INVALID_FIELD_SENTINEL"])
+        XCTAssertEqual(reply.errorCode, .cancelled)
+        XCTAssertEqual(audit.entries.last?.outcome, "cancelled")
+        XCTAssertEqual(audit.entries.last?.target, "")
+    }
+
     func testPauseRevokesInFlightAndConfirmedWritesAcrossResume() async throws {
         let copy: JSONValue = ["sources": [local(fixture.file)], "destination": local(fixture.right)]
         _ = await call(.operationCopy, copy)
