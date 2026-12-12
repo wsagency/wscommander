@@ -8015,6 +8015,38 @@ private final class AppKitSmoke {
             return false
         }
 
+        // A refresh can reuse the path ID for another directory. Preserve the other
+        // folder's measurement, but never show the old total for a replacement.
+        let savedFolder = leftDirectory.appendingPathComponent("size-dir-original", isDirectory: true)
+        do {
+            try FileManager.default.moveItem(at: sizeDirA, to: savedFolder)
+            defer { try? FileManager.default.removeItem(at: savedFolder) }
+            try FileManager.default.createDirectory(at: sizeDirA, withIntermediateDirectories: false)
+            try Data(repeating: 0x41, count: 641).write(to: sizeDirA.appendingPathComponent("replacement.bin"))
+            let beforeReplacement = leftPane.listingSnapshot.generation
+            leftPane.refresh()
+            guard awaitListing(leftPane, after: beforeReplacement, matching: {
+                $0.entries.contains { $0.name == "size-dir-original" } && $0.entries.contains { $0.name == "size-dir-a" }
+            }) != nil else { throw smokeError("The replacement folder was missing.") }
+            func sizeCell(_ name: String) -> String? {
+                guard let row = rowIndex(named: name, in: leftTable) else { return nil }
+                return (leftTable.view(atColumn: sizeColIndex, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue
+            }
+            guard sizeCell("size-dir-a") == String(localized: "Folder"), sizeCell("size-dir-b") == expectedSizeB else {
+                throw smokeError("A refreshed folder inherited another folder's size or lost an unchanged measurement.")
+            }
+            _ = leftPane.selectEntries(named: ["size-dir-a", "size-dir-b", "size-file.txt"])
+            leftPane.toggleQuickLook()
+            try waitForSmokeCondition("The replacement folder was not measured afresh.") {
+                !leftPane.isCalculatingRecursiveSizes && sizeCell("size-dir-a") == PaneStatusModel.formatSize(641, format: sizeFormat)
+                    && leftPane.currentStatusText.contains(PaneStatusModel.formatSize(1_021, format: sizeFormat))
+            }
+            print("SMOKE_SPACE_REPLACEMENT_PASS")
+        } catch {
+            fputs("SMOKE FAIL: folder size after replacement: \(error.localizedDescription)\n", stderr)
+            return false
+        }
+
         // Verify live in-cell progress/spinner, ambient watch survival, and Esc cancellation.
         final class SizeGate: @unchecked Sendable {
             private let lock = NSLock()

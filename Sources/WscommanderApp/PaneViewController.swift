@@ -1264,6 +1264,27 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         return (target.entry.id, size)
     }
 
+    /// A refresh can reuse a path for a different directory. Reject old progress
+    /// and completed measurements together, while keeping unrelated scans running.
+    private func reconcileRecursiveSizes(with entries: [PaneEntry]) {
+        guard !recursiveSizes.isEmpty || !calculatingRecursiveSizeIDs.isEmpty else { return }
+        var previous: [PaneEntryID: LocalListingIdentity] = [:]
+        for entry in sourceEntries where entry.kind == .directory {
+            if recursiveSizes[entry.id] != nil || calculatingRecursiveSizeIDs.contains(entry.id) {
+                previous[entry.id] = entry.localIdentity
+            }
+        }
+        var retained = Set<PaneEntryID>()
+        for entry in entries where entry.kind == .directory {
+            if let identity = previous[entry.id], identity == entry.localIdentity {
+                retained.insert(entry.id)
+            }
+        }
+        recursiveSizes = recursiveSizes.filter { retained.contains($0.key) }
+        calculatingRecursiveSizeIDs.formIntersection(retained)
+        recursiveSizeProgress = recursiveSizeProgress.filter { retained.contains($0.key) }
+    }
+
     private func calculateRecursiveSizes(of entries: [PaneEntry]) {
         let targets = DirectorySizeCalculator.localDirectoryTargets(in: entries)
         guard !targets.isEmpty else {
@@ -1316,9 +1337,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 }
                 for await (entryID, size) in group {
                     guard let self, !Task.isCancelled, request == self.recursiveSizeRequest else { break }
-                    self.calculatingRecursiveSizeIDs.remove(entryID)
+                    let stillListed = self.calculatingRecursiveSizeIDs.remove(entryID) != nil
                     self.recursiveSizeProgress.removeValue(forKey: entryID)
-                    if let size {
+                    if stillListed, let size {
                         self.recursiveSizes[entryID] = size
                     }
                     let isLast = self.calculatingRecursiveSizeIDs.isEmpty
@@ -2542,6 +2563,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 self.listingRequest = nil
                 connectionState = listing.connectionState
                 currentCapabilities = listing.capabilities
+                reconcileRecursiveSizes(with: listing.entries)
                 sourceEntries = listing.entries
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }
