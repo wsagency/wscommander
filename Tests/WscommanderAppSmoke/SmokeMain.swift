@@ -13184,7 +13184,10 @@ private func runGitPaneSmoke(home: URL) throws {
     guard action.isEnabled else { throw smokeError("The chosen Git branch is disabled.") }
     action.performClick(nil)
     try waitForSmokeCondition("A dirty Git switch did not open a confirmation sheet.") { window.attachedSheet != nil }
-    guard let sheet = window.attachedSheet else { throw smokeError("Missing Git confirmation.") }
+    guard let sheet = window.attachedSheet, let content = sheet.contentView,
+          findSmokeView("git-stash-and-switch", in: content) is NSButton else {
+        throw smokeError("Missing Git stash confirmation action.")
+    }
     window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
     pane.goToLocation(.local(home))
     try waitForSmokeCondition("Git information survived navigation outside the repository.") {
