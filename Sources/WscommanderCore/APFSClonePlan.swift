@@ -225,6 +225,14 @@ public struct APFSClonePlan: Sendable {
 
     enum Step { case beforeSwap, afterSwap }
 
+    /// A dirty MAP_SHARED page may be visible to read(2) without changing stat
+    /// or the APFS clone ID. Always read the held inode from offset zero.
+    private static func digest(_ fd: Int32, cancellable: Bool = true,
+                               checkpoint: () -> Void = {}) throws -> ChecksumResult {
+        guard lseek(fd, 0, SEEK_SET) == 0 else { throw CorePOSIXError(errno) }
+        return try Checksums.sha256(descriptor: fd, cancellable: cancellable, checkpoint: checkpoint)
+    }
+
     /// Each pair commits independently. The displaced inode stays in an owned,
     /// private sibling folder until the swap and both names have been verified.
     static func replace(_ pair: Pair, checkpoint: () -> Void = {},
@@ -235,9 +243,9 @@ public struct APFSClonePlan: Sendable {
         let source = try Storage(keeper.fd), destination = try Storage(target.fd)
         guard keeper.version.identity != target.version.identity, source.cloneID != destination.cloneID,
               destination.privateBytes > 0, keeper.file.sha256 == target.file.sha256 else { throw CorePOSIXError(EINVAL) }
+        let approved = ChecksumResult(sha256: target.file.sha256, bytesRead: target.file.size)
         for item in [keeper, target] {
-            let hash = try Checksums.sha256(descriptor: item.fd, checkpoint: checkpoint)
-            guard hash.bytesRead == item.file.size, hash.sha256 == item.file.sha256 else { throw CorePOSIXError(ESTALE) }
+            guard try digest(item.fd, checkpoint: checkpoint) == approved else { throw CorePOSIXError(ESTALE) }
             try item.validateLocation()
             try item.validateName()
         }
@@ -281,6 +289,14 @@ public struct APFSClonePlan: Sendable {
             var installed: DuplicateVersion?
             do {
                 guard try version("copy", in: work).links == 1 else { throw Retained(url: staged) }
+                // The keeper may have changed through a mapped page while the
+                // target was being hashed. Verify the actual clone, then restore
+                // the target's timestamps after that read.
+                let cloned = try digest(clone, checkpoint: checkpoint)
+                if cloned != approved {
+                    guard try digest(keeper.fd, checkpoint: checkpoint) == cloned else { throw Retained(url: staged) }
+                    throw CorePOSIXError(ESTALE)
+                }
                 let prepared = try preserve(target, on: clone)
                 try inspect(.beforeSwap, staged)
                 checkpoint()
@@ -301,9 +317,16 @@ public struct APFSClonePlan: Sendable {
                 installed = published
                 let displaced = try version("copy", in: work)
                 try inspect(.afterSwap, staged)
+                guard displaced.identity == target.version.identity, displaced.sameMetadata(as: target.version) else {
+                    throw CorePOSIXError(ESTALE)
+                }
+                // Do not pause with the original hidden. Re-read it *last*,
+                // immediately before the final name checks and unlink. This sees
+                // unsynced writes even through a mapping opened before the scan.
+                guard try digest(clone, cancellable: false) == approved else { throw Retained(url: staged) }
                 try target.validateLocation()
                 try keeper.validateName()
-                guard displaced.identity == target.version.identity, displaced.sameMetadata(as: target.version),
+                guard try digest(target.fd, cancellable: false) == approved,
                       try version(name, in: target.parent) == published, try version("copy", in: work) == displaced
                 else { throw CorePOSIXError(ESTALE) }
                 guard unlinkat(work, "copy", 0) == 0 else { throw CorePOSIXError(errno) }
@@ -311,7 +334,8 @@ public struct APFSClonePlan: Sendable {
                 if swapped {
                     // Even an in-place edit to the published clone must survive.
                     // Keep the original with a recovery path if rollback would lose it.
-                    guard let installed, (try? version(name, in: target.parent)) == installed,
+                    guard let installed, (try? digest(clone, cancellable: false)) == approved,
+                          (try? version(name, in: target.parent)) == installed,
                           StagedEntry.identity(named: "copy", in: work) == target.version.identity,
                           (try? swap()) != nil else { throw Retained(url: staged) }
                 }

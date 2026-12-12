@@ -179,6 +179,68 @@ final class APFSClonePlanTests: XCTestCase {
         XCTAssertEqual(try info(second).st_ino, before.st_ino)
     }
 
+    /// Keep a writable mapping open before the scan. No msync or unmap
+    /// occurs until after the replacement has been accepted or refused.
+    private func mappedWrite(to url: URL, body: (UnsafeMutableRawPointer) throws -> Void) throws {
+        let fd = open(url.path, O_RDWR | O_CLOEXEC)
+        guard fd >= 0 else { throw CorePOSIXError(errno) }
+        defer { close(fd) }
+        let page = mmap(nil, bytes.count, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+        guard let page, page != MAP_FAILED else { throw CorePOSIXError(errno) }
+        defer { munmap(page, bytes.count) }
+        try body(page)
+    }
+
+    func testUnsyncedMappedTargetEditAfterHashSurvivesRollback() throws {
+        try mappedWrite(to: second) { page in
+            let pair = try XCTUnwrap(plan().pairs.first)
+            let original = try info(second)
+            var injected = false
+            XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+                guard step == .beforeSwap else { return }
+                page.storeBytes(of: UInt8(0x71), as: UInt8.self)
+                injected = true
+                XCTAssertEqual(try Data(contentsOf: self.second).first, 0x71)
+            }))
+            XCTAssertTrue(injected)
+            XCTAssertEqual(try info(second).st_ino, original.st_ino)
+            XCTAssertEqual(try Data(contentsOf: second).first, 0x71)
+            XCTAssertEqual(try Data(contentsOf: first), bytes)
+            try assertNoStaging()
+        }
+    }
+
+    func testUnsyncedMappedKeeperEditDuringTargetHashDoesNotPropagate() throws {
+        try mappedWrite(to: first) { page in
+            let pair = try XCTUnwrap(plan().pairs.first)
+            let original = try info(second)
+            var reads = 0
+            XCTAssertThrowsError(try APFSClonePlan.replace(pair, checkpoint: {
+                reads += 1
+                // Two 256 KiB chunks and EOF have completed for the keeper.
+                if reads == 4 { page.storeBytes(of: UInt8(0x72), as: UInt8.self) }
+            }))
+            XCTAssertGreaterThanOrEqual(reads, 4)
+            XCTAssertEqual(try info(second).st_ino, original.st_ino)
+            XCTAssertEqual(try Data(contentsOf: second), bytes)
+            XCTAssertEqual(try Data(contentsOf: first).first, 0x72)
+            try assertNoStaging()
+        }
+    }
+
+    func testMappedEditToDisplacedFileAfterSwapIsRestored() throws {
+        try mappedWrite(to: second) { page in
+            let pair = try XCTUnwrap(plan().pairs.first)
+            let original = try info(second)
+            XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+                if step == .afterSwap { page.storeBytes(of: UInt8(0x73), as: UInt8.self) }
+            }))
+            XCTAssertEqual(try info(second).st_ino, original.st_ino)
+            XCTAssertEqual(try Data(contentsOf: second).first, 0x73)
+            try assertNoStaging()
+        }
+    }
+
     func testPreSwapEditIsKept() throws {
         let pair = try XCTUnwrap(plan().pairs.first)
         let edit = Data("edited after verification".utf8)

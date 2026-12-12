@@ -1003,6 +1003,7 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
             return
         }
         let groups = result.groups
+        summary.setAccessibilityIdentifier("utility-duplicate-summary")
         setBusy(true)
         summary.stringValue = String(localized: "Checking APFS files…")
         let task = Task.detached(priority: .userInitiated) { try APFSClonePlan(groups: groups, selected: selection) }

@@ -3034,8 +3034,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func run(_ operation: FileOperation, id: UUID = UUID(), presentsSummary: Bool = true,
              mayStart: (@Sendable () -> Bool)? = nil, authority: OperationAuthority? = nil,
-             afterRefresh: (() -> Void)? = nil, onReport: ((FileOperationReport) -> Void)? = nil) {
-        operationPresenter.run(operation, id: id, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
+             notifyOnRemoval: Bool = false, afterRefresh: (() -> Void)? = nil, onReport: ((FileOperationReport) -> Void)? = nil) {
+        operationPresenter.run(operation, id: id, in: window, mayStart: mayStart, authority: authority, notifyOnRemoval: notifyOnRemoval) { [weak self] report in
             guard let self else { return }
             if !isTerminating { refreshPanes(afterAutomationOperation: authority != nil) }
             afterRefresh?()

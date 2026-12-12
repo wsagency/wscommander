@@ -1055,6 +1055,8 @@ private final class AppKitSmoke {
     private var utilitySyncRight: URL?
     private var utilitySyncExecuted = false
     private var duplicateOriginalInode: ino_t?
+    private enum CloneSmokeStep { case waitForQueue, waitForRemoval, waitForClone }
+    private var cloneSmokeStep = CloneSmokeStep.waitForQueue
     private var utilityLaunchWaitStartedAt: Date?
     private var utilityAdvanceCount = 0
     private var didCompleteIndexedSearch = false
@@ -9390,6 +9392,26 @@ private final class AppKitSmoke {
                 }
                 let target = left.appendingPathComponent("utility-duplicate-b.txt")
                 if let original = duplicateOriginalInode {
+                    if cloneSmokeStep == .waitForQueue {
+                        let presenter = appDelegate.operationPresenter
+                        guard let row = presenter.automationOperations.first(where: {
+                            $0.title == "Deduplicate via APFS Clone" && $0.state == .queued
+                        }) else {
+                            if let started = utilityLaunchWaitStartedAt, Date().timeIntervalSince(started) > 20 {
+                                fail("Confirmed clone never reached the paused queue.", timer: timer)
+                            }
+                            return false
+                        }
+                        let remove = NSButton()
+                        remove.identifier = NSUserInterfaceItemIdentifier(row.id.uuidString)
+                        guard !duplicates.isEnabled,
+                              application.sendAction(NSSelectorFromString("removeQueuedOperation:"), to: presenter, from: remove) else {
+                            fail("Queued clone could not be removed.", timer: timer)
+                            return false
+                        }
+                        cloneSmokeStep = .waitForRemoval
+                        return false
+                    }
                     guard let result = findView(duplicateContent, identifier: "utility-duplicate-clone-result", as: NSTextField.self) else {
                         if let started = utilityLaunchWaitStartedAt, Date().timeIntervalSince(started) > 20 {
                             let status = findView(duplicateContent, identifier: "utility-duplicate-summary", as: NSTextField.self)
@@ -9398,6 +9420,21 @@ private final class AppKitSmoke {
                         return false
                     }
                     var info = stat()
+                    if cloneSmokeStep == .waitForRemoval {
+                        guard result.stringValue.contains("Cloned: 0"), result.stringValue.contains("Not completed: 1"),
+                              lstat(target.path, &info) == 0, info.st_ino == original, duplicates.isEnabled,
+                              let trash = findView(duplicateContent, identifier: "utility-duplicate-trash", as: NSButton.self), trash.isEnabled,
+                              let clone = findView(duplicateContent, identifier: "utility-duplicate-clone", as: NSButton.self), clone.isEnabled,
+                              application.sendAction(NSSelectorFromString("resumeQueue:"), to: appDelegate.operationPresenter, from: nil) else {
+                            fail("Removing the queued clone did not restore Duplicate Files controls and preserve the original.", timer: timer)
+                            return false
+                        }
+                        print("SMOKE ASSERT PASS: removing a confirmed APFS clone restored Duplicate Files controls")
+                        cloneSmokeStep = .waitForClone
+                        utilityLaunchWaitStartedAt = Date()
+                        clone.performClick(nil)
+                        return false
+                    }
                     guard result.stringValue.contains("Cloned: 1"), lstat(target.path, &info) == 0, info.st_ino != original,
                           (try? Data(contentsOf: target)) == Data("Menu-driven utility smoke fixture\n".utf8) else {
                         fail("APFS clone action did not replace the intended file: \(result.stringValue)", timer: timer)
@@ -9429,6 +9466,10 @@ private final class AppKitSmoke {
                     guard lstat(target.path, &info) == 0,
                           let clone = findView(duplicateContent, identifier: "utility-duplicate-clone", as: NSButton.self) else {
                         fail("Missing APFS clone action or fixture.", timer: timer)
+                        return false
+                    }
+                    guard application.sendAction(NSSelectorFromString("pauseQueue:"), to: appDelegate.operationPresenter, from: nil) else {
+                        fail("The clone queue could not be paused.", timer: timer)
                         return false
                     }
                     duplicateOriginalInode = info.st_ino
