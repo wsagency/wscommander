@@ -120,19 +120,6 @@ final class CommanderUtilityMenus: NSObject {
         cancel.keyEquivalent = "\u{1b}"
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }; return field.stringValue
     }
-    private func chooseSyncDirection() -> SyncDirection? {
-        let alert = NSAlert(); alert.messageText = String(localized: "Synchronize Directories", comment: "Alert title for choosing a directory synchronization direction."); alert.informativeText = String(localized: "Choose the direction for planned operations.", comment: "Instructions for selecting a synchronization direction.")
-        let leftToRight = alert.addButton(withTitle: String(localized: "Left to Right", comment: "Synchronization direction from the left pane to the right pane.")); leftToRight.setAccessibilityIdentifier("utility-sync-direction-left")
-        let rightToLeft = alert.addButton(withTitle: String(localized: "Right to Left", comment: "Synchronization direction from the right pane to the left pane.")); rightToLeft.setAccessibilityIdentifier("utility-sync-direction-right")
-        let both = alert.addButton(withTitle: String(localized: "Both", comment: "Synchronization direction for both panes.")); both.setAccessibilityIdentifier("utility-sync-direction-both")
-        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel choosing a synchronization direction."))
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return .leftToRight
-        case .alertSecondButtonReturn: return .rightToLeft
-        case .alertThirdButtonReturn: return .both
-        default: return nil
-        }
-    }
     private func chooseFile(_ title: String, directory: URL? = nil) -> URL? {
         guard let localDirectory else { return nil }
         let panel = NSOpenPanel(); panel.title = title; panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
@@ -262,42 +249,13 @@ final class CommanderUtilityMenus: NSObject {
     }
     @objc private func synchronize(_ sender: Any?) {
         guard let left = localDirectory(for: leftPane()), let right = localDirectory(for: rightPane()) else { return }
-        guard let recursiveText = prompt(String(localized: "Synchronize Directories", comment: "Utility prompt title for directory synchronization."), message: String(localized: "Recursive comparison? Type yes or no.", comment: "Prompt for recursive directory comparison."), value: "yes")?.lowercased(), recursiveText == "yes" || recursiveText == "no" else { return }
-        guard let compareText = prompt(String(localized: "Synchronize Directories", comment: "Utility prompt title for directory synchronization."), message: String(localized: "Compare file contents? Type yes or no.", comment: "Prompt for comparing file contents during synchronization."), value: "no")?.lowercased(), compareText == "yes" || compareText == "no" else { return }
-        let recursive = recursiveText == "yes"; let compareContent = compareText == "yes"
-        guard let toleranceText = prompt(String(localized: "Synchronize Directories", comment: "Utility prompt title for directory synchronization."), message: String(localized: "Date tolerance in seconds.", comment: "Prompt for allowed modification time difference."), value: "0"), let tolerance = TimeInterval(toleranceText) else { return }
-        guard let patternText = prompt(String(localized: "Synchronize Directories", comment: "Utility prompt title for directory synchronization."), message: String(localized: "Include pattern (blank includes all).", comment: "Prompt for an optional filename inclusion pattern."), value: "") else { return }
-        let pattern = patternText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let direction = chooseSyncDirection() else { return }
-        run(String(localized: "Comparing Directories", comment: "Progress title while comparing directory contents.")) {
-            let engine = DirectorySync()
-            let comparison = try engine.compare(left: left, right: right, recursive: recursive, dateTolerance: tolerance, compareContents: compareContent, includePattern: pattern.isEmpty ? nil : pattern)
-            let plan = engine.plan(comparisons: comparison.comparisons, leftRoot: left, rightRoot: right, direction: direction)
-            return UtilitySyncPreview(comparisons: comparison.comparisons, plan: plan, inaccessible: comparison.inaccessiblePaths)
-        } completion: { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .failure(let error): self.showError(error)
-            case .success(let preview):
-                UtilitySyncResultsWindowController.open(preview: preview) { [weak self] selected in
-                    guard let self else { return }
-                    let plan = DirectorySync().plan(comparisons: selected, leftRoot: left, rightRoot: right, direction: direction)
-                    self.run(String(localized: "Synchronizing Directories", comment: "Progress title while applying directory synchronization.")) {
-                        let report = await DirectorySync().execute(plan)
-                        let failures = report.outcomes.compactMap { item -> String? in
-                            if case .failed(let message) = item.outcome { return "\(item.relativePath): \(message)" }
-                            if case .skipped = item.outcome { return String(localized: "\(item.relativePath): skipped", comment: "Directory synchronization result for a skipped item.") }
-                            return nil
-                        }
-                        return String(localized: "Completed \(report.outcomes.count) operations\(report.wasCancelled ? " (cancelled)" : "").", comment: "Directory synchronization completion status with operation count.") + (failures.isEmpty ? "" : "\n\n" + failures.joined(separator: "\n"))
-                    } completion: { [weak self] result in
-                        self?.leftPane().refresh(); self?.rightPane().refresh(); self?.completed(result)
-                    }
-                }
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Wscommander/Sync", isDirectory: true)
+        SyncWindowController.open(left: left, right: right, store: SyncProfileStore(directory: directory)) { [weak self] in
+            self?.leftPane().refresh()
+            self?.rightPane().refresh()
         }
     }
-    }
-
 
     @objc private func findDuplicates(_ sender: Any?) {
         guard let localDirectory else { return }
@@ -584,141 +542,6 @@ private func readCurrentDirectoryEntries(at localDirectory: URL) throws -> [File
                 modifiedAt: values.contentModificationDate
             )
         }
-}
-struct UtilitySyncPreview: Sendable {
-    let comparisons: [SyncComparison]
-    let plan: SyncPlan
-    let inaccessible: [String]
-}
-@MainActor
-final class UtilitySyncResultsWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
-    private static var retainedControllers: [UtilitySyncResultsWindowController] = []
-    private let preview: UtilitySyncPreview
-    private let onExecute: ([SyncComparison]) -> Void
-    private let table = NSTableView()
-    private var filters: [String: NSButton] = [:]
-    private var executeButton: NSButton?
-    private var cancelButton: NSButton?
-    private var selectedRows: Set<Int>
-    private var visibleRows: [Int] = []
-
-    static func open(preview: UtilitySyncPreview, onExecute: @escaping ([SyncComparison]) -> Void) {
-        let controller = UtilitySyncResultsWindowController(preview: preview, onExecute: onExecute)
-        retainedControllers.append(controller); controller.showWindow(nil)
-    }
-    func windowWillClose(_ notification: Notification) { Self.retainedControllers.removeAll { $0 === self } }
-    init(preview: UtilitySyncPreview, onExecute: @escaping ([SyncComparison]) -> Void) {
-        self.preview = preview; self.onExecute = onExecute
-        self.selectedRows = Set(preview.comparisons.indices.filter { preview.comparisons[$0].selected })
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 620), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = String(localized: "Synchronize Directories", comment: "Directory synchronization window title.")
-        super.init(window: window); window.delegate = self
-        configure()
-    }
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-    private func configure() {
-        guard let window else { return }
-        let root = NSStackView(); root.orientation = .vertical; root.spacing = 8; root.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
-        let summary = NSTextField(labelWithString: String(localized: "\(preview.plan.actions.count) proposed actions · \(preview.comparisons.count) comparisons · \(preview.inaccessible.count) inaccessible", comment: "Summary of planned directory synchronization actions, comparisons, and inaccessible items."))
-        let filtersRow = NSStackView(); filtersRow.orientation = .horizontal; filtersRow.spacing = 10
-        let categoryTitles = ["Equal": String(localized: "Equal", comment: "Synchronization category for identical items."), "Different": String(localized: "Different", comment: "Synchronization category for differing items."), "Left only": String(localized: "Left only", comment: "Synchronization category for items present only in the left pane."), "Right only": String(localized: "Right only", comment: "Synchronization category for items present only in the right pane.")]
-        for category in ["Equal", "Different", "Left only", "Right only"] {
-            let control = NSButton(checkboxWithTitle: categoryTitles[category]!, target: self, action: #selector(filterChanged(_:)))
-            control.state = .on; filters[category] = control; filtersRow.addArrangedSubview(control)
-        }
-        for (identifier, title, width) in [("selected", "Run", 45.0), ("category", "Difference", 160.0), ("path", "Relative Path", 650.0)] {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier)); column.title = title; column.width = CGFloat(width); table.addTableColumn(column)
-        }
-        table.dataSource = self; table.delegate = self; table.setAccessibilityIdentifier("utility-sync-results-table")
-        table.setAccessibilityLabel(String(localized: "Directory synchronization preview", comment: "Accessibility label for planned directory synchronization changes."))
-        summary.setAccessibilityLabel(String(localized: "Synchronization summary", comment: "Accessibility label for directory synchronization plan summary."))
-        let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
-        let buttons = NSStackView(); buttons.orientation = .horizontal; buttons.spacing = 8
-        let executeButton = button("Synchronize", #selector(execute(_:))); executeButton.setAccessibilityIdentifier("utility-sync-execute")
-        let cancelButton = button("Cancel", #selector(cancel(_:)))
-        self.executeButton = executeButton
-        self.cancelButton = cancelButton
-        buttons.addArrangedSubview(executeButton)
-        buttons.addArrangedSubview(cancelButton)
-        root.addArrangedSubview(summary); root.addArrangedSubview(filtersRow); root.addArrangedSubview(scroll); root.addArrangedSubview(buttons)
-        window.contentView = root; window.center(); reloadVisibleRows()
-        window.initialFirstResponder = filters["Equal"]
-        window.defaultButtonCell = executeButton.cell as? NSButtonCell
-        refreshKeyViewLoop()
-    }
-    private func button(_ title: String, _ selector: Selector) -> NSButton { NSButton(title: title, target: self, action: selector) }
-    private func category(_ difference: SyncDifference) -> String {
-        switch difference {
-        case .leftOnly: return "Left only"
-        case .rightOnly: return "Right only"
-        case .identical: return "Equal"
-        case .different, .newerLeft, .newerRight, .typeMismatch: return "Different"
-        }
-    }
-    private func reloadVisibleRows() {
-        visibleRows = preview.comparisons.indices.filter { index in
-            filters[category(preview.comparisons[index].difference)]?.state == .on
-        }
-        table.reloadData()
-        refreshKeyViewLoop()
-    }
-    private func refreshKeyViewLoop() {
-        let filterOrder = ["Equal", "Different", "Left only", "Right only"].compactMap { filters[$0] }
-        let rowCheckBoxes = visibleRows.compactMap { table.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSButton }
-        let focusOrder: [NSView] = filterOrder + [table] + rowCheckBoxes + [executeButton, cancelButton].compactMap { $0 }
-        for (current, next) in zip(focusOrder, focusOrder.dropFirst()) { current.nextKeyView = next }
-        focusOrder.last?.nextKeyView = focusOrder.first
-    }
-    func windowDidBecomeKey(_ notification: Notification) { refreshKeyViewLoop() }
-    func numberOfRows(in tableView: NSTableView) -> Int { visibleRows.count }
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard visibleRows.indices.contains(row), let column = tableColumn?.identifier.rawValue else { return nil }
-        let index = visibleRows[row]; let item = preview.comparisons[index]
-        if column == "selected" {
-            let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleRow(_:))); check.tag = index; check.state = selectedRows.contains(index) ? .on : .off
-            check.setAccessibilityLabel(String(localized: "Synchronize \(item.relativePath)", comment: "Accessibility label for including a relative path in synchronization."))
-            return check
-        }
-        let label: NSTextField
-        if column == "category" {
-            let categoryName = category(item.difference)
-            let symbol: String
-            switch categoryName {
-            case "Equal": symbol = "✓"
-            case "Left only": symbol = "←"
-            case "Right only": symbol = "→"
-            default: symbol = "≠"
-            }
-            let title: String
-            switch categoryName {
-            case "Equal": title = String(localized: "Equal", comment: "Synchronization category for identical items.")
-            case "Left only": title = String(localized: "Left only", comment: "Synchronization category for items present only in the left pane.")
-            case "Right only": title = String(localized: "Right only", comment: "Synchronization category for items present only in the right pane.")
-            default: title = String(localized: "Different", comment: "Synchronization category for differing items.")
-            }
-            label = NSTextField(labelWithString: String.localizedStringWithFormat(String(localized: "%1$@ %2$@", comment: "A directory synchronization symbol followed by its category."), symbol, title))
-            switch categoryName {
-            case "Equal": label.textColor = .secondaryLabelColor
-            case "Left only": label.textColor = .systemOrange
-            case "Right only": label.textColor = .systemBlue
-            default: label.textColor = .systemRed
-            }
-        } else {
-            label = NSTextField(labelWithString: item.relativePath)
-        }
-        return label
-    }
-    @objc private func toggleRow(_ sender: NSButton) {
-        if sender.state == .on { selectedRows.insert(sender.tag) } else { selectedRows.remove(sender.tag) }
-    }
-    @objc private func filterChanged(_ sender: Any?) { reloadVisibleRows() }
-    @objc private func execute(_ sender: Any?) {
-        let comparisons = preview.comparisons.enumerated().map { index, item in
-            SyncComparison(relativePath: item.relativePath, difference: item.difference, leftURL: item.leftURL, rightURL: item.rightURL, isDirectory: item.isDirectory, selected: selectedRows.contains(index))
-        }
-        window?.close(); onExecute(comparisons)
-    }
-    @objc private func cancel(_ sender: Any?) { window?.close() }
 }
 private enum UtilityComparison: Sendable {
     case text([TextDiffLine])

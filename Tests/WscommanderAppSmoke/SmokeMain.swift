@@ -2581,10 +2581,6 @@ private final class AppKitSmoke {
                 open.performClick(nil)
                 return
             }
-            if let leftToRight = findView(content, identifier: "utility-sync-direction-left", as: NSButton.self) {
-                leftToRight.performClick(nil)
-                return
-            }
             if let hidden = findView(content, identifier: "utility-attribute-hidden", as: NSButton.self),
                let apply = findView(content, identifier: "utility-attribute-apply", as: NSButton.self) {
                 hidden.state = .on
@@ -9342,11 +9338,25 @@ private final class AppKitSmoke {
                 leftPane.goToLocation(.local(syncLeft)); rightPane.goToLocation(.local(syncRight)); return false
             }
             if !utilityDialogActionLaunched && !utilitySyncExecuted {
-                _ = launch("Synchronize Directories…", pane: leftPane, table: leftTable, names: [], answers: ["yes", "no", "0", ""])
+                _ = launch("Synchronize Directories…", pane: leftPane, table: leftTable, names: [])
                 return false
             }
             if !utilitySyncExecuted,
-               let planWindow = application.windows.first(where: { $0.title == "Synchronize Directories" }),
+               let window = application.windows.first(where: { $0.isVisible && $0.title == "Synchronize Directories" }),
+               let content = window.contentView,
+               let preview = findView(content, identifier: "sync-preview", as: NSButton.self),
+               preview.isEnabled,
+               let table = findView(content, identifier: "utility-sync-results-table", as: NSTableView.self),
+               table.numberOfRows == 0,
+               let field = findView(content, identifier: "sync-name", as: NSTextField.self),
+               let save = findView(content, identifier: "sync-save", as: NSButton.self) {
+                field.stringValue = "Fixture"
+                save.performClick(nil)
+                preview.performClick(nil)
+                return false
+            }
+            if !utilitySyncExecuted,
+               let planWindow = application.windows.first(where: { $0.isVisible && $0.title == "Synchronize Directories" }),
                let planContent = planWindow.contentView,
                let planTable = findView(planContent, identifier: "utility-sync-results-table", as: NSTableView.self),
                planTable.numberOfRows == 1,
@@ -9356,7 +9366,11 @@ private final class AppKitSmoke {
             }
             if utilitySyncExecuted {
                 let copied = FileManager.default.fileExists(atPath: syncRight.appendingPathComponent("sync-left-only.txt").path)
-                guard copied, mainWindow.attachedSheet == nil else { return false }
+                guard copied, mainWindow.attachedSheet == nil,
+                      let window = application.windows.first(where: { $0.isVisible && $0.title == "Synchronize Directories" }),
+                      let content = window.contentView,
+                      findView(content, identifier: "sync-preview", as: NSButton.self)?.isEnabled == true else { return false }
+                window.close()
                 utilitySyncExecuted = false
                 return settle(true, refresh: rightPane)
             }
@@ -14152,6 +14166,12 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     let settings = SettingsCoordinator(url: auditRoot.appendingPathComponent("settings.json"))
     let dispatcher = CommandDispatcher(registry: registry, settings: settings) { CommandAvailabilityContext() }
     let launcher = RecordingApplicationLauncher()
+    let syncRight = home.appendingPathComponent("SyncAuditRight", isDirectory: true)
+    try FileManager.default.createDirectory(at: syncRight, withIntermediateDirectories: true)
+    let syncStore = SyncProfileStore(directory: home.appendingPathComponent("SyncAuditProfiles"))
+    let syncWindow = SyncWindowController(left: auditRoot, right: syncRight, store: syncStore, refresh: {})
+    let syncProfile = SyncProfile(name: "Audit", left: auditRoot, right: syncRight)
+    syncWindow.show(try DirectorySync().preview(syncProfile, store: syncStore))
     let controllers: [NSWindowController] = [
         SettingsWindowController(settings: settings, registry: registry),
         CommandPaletteWindowController(registry: registry, dispatcher: dispatcher, settings: settings),
@@ -14164,13 +14184,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
                                           mountOperation: { _, _ in [] }, nearbyBrowser: FakeNearbyServiceBrowser()),
         RemoteConnectionWindowController(profiles: []),
         HotlistEditorWindowController(storeURL: auditRoot.appendingPathComponent("hotlist.json")),
-        UtilitySyncResultsWindowController(
-            preview: UtilitySyncPreview(
-                comparisons: [SyncComparison(relativePath: "accessible-result.txt", difference: .leftOnly,
-                                              leftURL: fixture, rightURL: nil, isDirectory: false)],
-                plan: SyncPlan(comparisons: [], actions: []), inaccessible: []
-            ), onExecute: { _ in }
-        ),
+        syncWindow,
         UtilityTextDiffWindowController(
             left: fixture, right: fixture,
             lines: [TextDiffLine(kind: .changed, left: "old accessible value", right: "new accessible value")]

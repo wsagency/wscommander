@@ -53,3 +53,16 @@ Choose **Commands > Synchronize Directories…** to compare two folders recursiv
 - The **Files** menu contains **Split File…**, **Combine Files…**, **Compare by Content…** (Option+Cmd+D) for binary and text files, and **Change Attributes…** (Option+Cmd+A).
 - Checksums cover CRC-32, MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-512, and BLAKE3.
 - The same menu creates symbolic links and hard links, and encodes or decodes Base64, UUE, and XXE.
+
+## Preview and run a folder sync
+
+Open a different local folder or mounted share in each pane. Choose **Commands > Synchronize Directories…** or find the command with Shift+Cmd+P. Check both paths before you choose a mode. The arrows point to the destination.
+
+- Choose **Update** to copy new and newer files and keep extra files. Choose **Mirror** to also replace differences and remove extras. Choose **Custom** to set a rule for each difference.
+- Choose **Two-way** to track changes since the last successful run. Enter a **Profile name** and click **Save profile** before the first preview. Select the same **Sync profile** on later runs to reuse the folders and history.
+- Compare by **Time and size**, **Content (BLAKE3)** or **Size only**. Two-way sync also checks file contents to detect edits on both sides.
+- Separate **Include** and **Exclude** patterns with `;`. Use `*.txt` for names, `photos/*.jpg` for paths and `.git/` for folders. **Max bytes** skips a pair if either file exceeds the limit.
+- Click **Preview**. Check the actions you want to run, including parent folders for new files. Hidden rows stay out of the run. Review both names of a rename. For a two-way file conflict, choose a direction under **Action** or leave **Skip** selected.
+- Click **Synchronize** to apply the selected changes and record matching paths for two-way sync. If the run stops, check completed files and preview again.
+
+> **Warning:** Replacements and removals start unchecked. Previous files move to `.wscommander-versions` under the affected root. Press Shift+Cmd+. in Finder to see them. To limit retention, save **Max versions** or **Max days** in a profile. Review the expired count on a later preview and select **Trash expired versions** to move them to the Trash.

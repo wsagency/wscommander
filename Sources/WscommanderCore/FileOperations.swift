@@ -1039,6 +1039,7 @@ public struct LocalFileOperations: FileOperations {
                             outcome: .partialOutput(backup, String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                         )
                     }
+                    Self.transferPaths?.copiedOutputs?.record(created.identity)
                 } catch {
                     // A staged replacement that is not put in place is removed, while its name
                     // still holds what this copy created. When it cannot be removed, or is not
@@ -1366,6 +1367,8 @@ public struct LocalFileOperations: FileOperations {
     struct TransferPaths: Sendable {
         let source: EntryAndParent?
         let destination: EntryVersion?
+        /// A staged sync copy must still be the entry the transfer actually created.
+        var copiedOutputs: StagedEntry.Manifest? = nil
     }
     @TaskLocal static var transferPaths: TransferPaths?
 
