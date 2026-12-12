@@ -1233,6 +1233,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 affectedIDs: cleared
             )
         }
+        // A cancelled batch may have completed folders since the last throttled refresh.
+        if notifyStatus, !cleared.isEmpty, displayedRecursiveSizes != recursiveSizes {
+            updateVisibleRows(origin: .ambient, showsProgress: false)
+        }
         if notifyStatus {
             displayStatus(String(localized: "Folder size calculation cancelled."))
         } else {
@@ -1279,7 +1283,6 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let targetIDs = Set(targets.map(\.entry.id))
         for id in targetIDs {
             recursiveSizes.removeValue(forKey: id)
-            displayedRecursiveSizes.removeValue(forKey: id)
         }
         calculatingRecursiveSizeIDs = targetIDs
         displayedCalculatingRecursiveSizeIDs = targetIDs
@@ -1291,6 +1294,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 progress: recursiveSizeProgress,
                 affectedIDs: targetIDs
             )
+        }
+        // Publish invalidated sizes together with the totals that use them. A later
+        // mark change must subtract the same size that contributed to its snapshot.
+        if displayedRecursiveSizes != recursiveSizes {
+            updateVisibleRows(origin: .ambient, showsProgress: false)
         }
         updateStatus()
 
@@ -2057,14 +2065,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 let prepared = await task.value
                 guard let self, self.visibleRowsRequestID == requestID else { return }
                 self.visibleRowsTask = nil
-                self.installVisibleRows(prepared, requestID: requestID, origin: origin)
+                self.installVisibleRows(prepared, measuredSizes: input.recursiveSizes, requestID: requestID, origin: origin)
             }
             return
         }
-        installVisibleRows(PaneVisibleRows.prepare(input), requestID: requestID, origin: origin)
+        installVisibleRows(PaneVisibleRows.prepare(input), measuredSizes: input.recursiveSizes, requestID: requestID, origin: origin)
     }
 
-    private func installVisibleRows(_ prepared: PaneVisibleRowsResult, requestID: UUID, origin: PaneViewChangeOrigin) {
+    private func installVisibleRows(_ prepared: PaneVisibleRowsResult, measuredSizes: [PaneEntryID: Int64],
+                                    requestID: UUID, origin: PaneViewChangeOrigin) {
         guard visibleRowsRequestID == requestID, !isUpdatingVisibleRows else { return }
         isUpdatingVisibleRows = true
         defer { isUpdatingVisibleRows = false }
@@ -2083,16 +2092,16 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         visibleEntries = prepared.entries
         visibleStatistics = prepared.statistics
         if !branchViewAdapter.isActive, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
-        if branchViewAdapter.isActive { visibleStatistics = PaneEntryStatistics(entries: visibleEntries, recursiveSizes: recursiveSizes) }
+        if branchViewAdapter.isActive { visibleStatistics = PaneEntryStatistics(entries: visibleEntries, recursiveSizes: measuredSizes) }
         let entriesUnchanged = sameLocationReload
             && !branchViewAdapter.isActive
             && origin == .ambient
             && visibleEntries == previousEntries
-            && displayedRecursiveSizes == recursiveSizes
+            && displayedRecursiveSizes == measuredSizes
             && displayedCalculatingRecursiveSizeIDs == calculatingRecursiveSizeIDs
             && pendingSelection == nil
         displayedLocation = branchViewAdapter.isActive ? nil : navigation.location
-        displayedRecursiveSizes = recursiveSizes
+        displayedRecursiveSizes = measuredSizes
         displayedCalculatingRecursiveSizeIDs = calculatingRecursiveSizeIDs
         if entriesUnchanged {
             updateStatus()

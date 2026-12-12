@@ -232,6 +232,7 @@ enum WscommanderAppSmoke {
                 try runPaneRestoreFallbackSmoke(home: home)
                 if requestedPhase == nil || requestedPhase == .paneStatus {
                     try runBackgroundListingStatusSmoke(home: home)
+                    try runCancelledFolderSizeSelectionSmoke(home: home)
                 }
                 try runOperationPresentationCoordinatorSmoke()
                 print("SMOKE_SETUP_PHASE_DURATION name=coordinators seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
@@ -13169,6 +13170,42 @@ private func runBackgroundListingStatusSmoke(home: URL) throws {
     }
     print("SMOKE ASSERT PASS: background listings preserve selection counts and permission errors until the next result")
     try verifyPaneSelectionChanges(pane)
+}
+
+@MainActor
+private func runCancelledFolderSizeSelectionSmoke(home: URL) throws {
+    let root = home.appendingPathComponent("cancelled-folder-size", isDirectory: true)
+    let folder = root.appendingPathComponent("measured", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data(repeating: 1, count: 800).write(to: folder.appendingPathComponent("payload"))
+    try Data(repeating: 2, count: 15).write(to: root.appendingPathComponent("a"))
+    try Data(repeating: 3, count: 35).write(to: root.appendingPathComponent("b"))
+    let pane = PaneViewController(paneID: "cancelled-folder-size", tabLocations: [.local(root)],
+                                  activeTabIndex: 0, sort: .nameAscending, showHidden: false, recents: [],
+                                  router: PaneLocationRouter(remote: RemotePaneLocationProvider(profiles: [])))
+    _ = pane.view
+    try waitForSmokeCondition("Folder size fixture did not finish listing.") {
+        !pane.isListingInProgress && pane.displayedEntries.count == 3
+    }
+    pane.selectAllVisibleEntries()
+    pane.toggleQuickLook()
+    let format = PanelSettings().sizeFormat
+    let measured = PaneStatusModel.formatSize(850, format: format)
+    try waitForSmokeCondition("The initial folder size did not contribute to the marked total.") {
+        !pane.isCalculatingRecursiveSizes && pane.currentStatusText.contains("Selected \(measured) of \(measured)")
+    }
+    // Cancel in the same main-actor turn, before any result or ambient refresh can arrive.
+    pane.toggleQuickLook()
+    guard pane.isCalculatingRecursiveSizes else { throw smokeError("Folder recalculation did not start.") }
+    pane.cancelRecursiveSizeCalculation(notifyStatus: true)
+    pane.selectGroup(pattern: "measured", selecting: false)
+    let remaining = PaneStatusModel.formatSize(50, format: format)
+    guard Set(pane.markedEntries.map(\.name)) == ["a", "b"],
+          pane.currentStatusText.contains("Selected \(remaining) of \(remaining)") else {
+        throw smokeError("Cancelling folder sizing left stale marked or visible bytes: \(pane.currentStatusText)")
+    }
+    print("SMOKE ASSERT PASS: cancelled folder sizing clears both marked and visible totals")
 }
 
 @MainActor
