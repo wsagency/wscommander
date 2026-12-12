@@ -241,6 +241,18 @@ public struct PaneFileOperations: Sendable {
                       remoteGenerations: transferGenerations(for: operation), beforeTransferItem: nil, progress: progress)
     }
 
+    /// Only a user transfer within one WebDAV account can run on the server.
+    /// The automation API retains its existing remote-to-remote restriction.
+    func isWebDAVTransfer(_ operation: PaneOperation) -> Bool {
+        guard operation.kind == .copy || operation.kind == .move, operation.protectedLocations == nil,
+              operation.name == nil, !operation.sources.isEmpty, case .remote(let id, _) = operation.destination,
+              remote.profile(profileID: id)?.protocolKind == .webdav else { return false }
+        return operation.sources.allSatisfy {
+            guard case .remote(let other, _) = $0 else { return false }
+            return other == id
+        }
+    }
+
     /// Capture in the launch turn. A lookup delayed by a conflict, pause, or background
     /// handoff can then use only the generation this task started with.
     func transferGenerations(for operation: PaneOperation) -> [String: Int]? {
@@ -1387,8 +1399,11 @@ public struct PaneFileOperations: Sendable {
             try OperationAuthority.current?.requireFileChanges()
             let fs = try await remoteFileSystem(id)
             try localEngine.requireTransferDestination(folder)
-            // A move sets its source aside first and downloads it from there.
-            let claim = move ? try await claimRemoteSource(path, fileSystem: fs) : nil
+            // FTP and SFTP set the source aside. HTTP can condition the final DELETE
+            // on a strong ETag obtained while comparing the delivered file.
+            let session = fs.base as? RemotePaneSession
+            let conditionalRemoval = session?.supportsConditionalRemoval == true
+            let claim = move && !conditionalRemoval ? try await claimRemoteSource(path, fileSystem: fs) : nil
             let remotePath = claim?.stagedPath ?? path
             let out: RemoteTransferOutcome
             do {
@@ -1405,6 +1420,15 @@ public struct PaneFileOperations: Sendable {
                 if let claim { try await restoreRemoteSource(claim) }
             }
             return CopyResult(reference: destination, skipped: out == .skipped, removeSource: {
+                if conditionalRemoval, let session {
+                    do {
+                        try await OperationAuthority.$current.withValue(fs.authority) {
+                            try await session.removeDownloadedFile(path, matching: target)
+                        }
+                    } catch is CancellationError { throw CancellationError() }
+                    catch { throw PaneOperationFailure.failed(Self.sourceKept(path, reason: error.localizedDescription)) }
+                    return nil
+                }
                 // Without the rename nothing shows that the file under the name is still the one
                 // that was downloaded, so it is not deleted.
                 guard let claim else { throw PaneOperationFailure.failed(Self.sourceKept(path, reason: Self.couldNotSetAside)) }
@@ -1489,6 +1513,37 @@ public struct PaneFileOperations: Sendable {
                 sourceURL, archiveURL: archiveURL, innerPath: innerPath,
                 conflict: conflict, move: move, protecting: protectedLocations, expecting: destinationVersion, progress: progress
             )
+        case (.remote(let id, let path), .remote(let other, let folder))
+            where id == other && protectedLocations == nil && OperationAuthority.current == nil &&
+                  remote.profile(profileID: id)?.protocolKind == .webdav:
+            let fs = try await remoteFileSystem(id)
+            guard let session = fs.base as? RemotePaneSession else { throw RemoteFileSystemError.unsupported("WebDAV") }
+            let name = (path as NSString).lastPathComponent
+            var target = Self.join(folder, name)
+            guard !target.hasPrefix(path + "/") else { throw RemoteFileSystemError.conflict(target) }
+            var reserved = batchNames
+            for _ in 0..<64 {
+                let destination = PaneEntryReference.remote(profileID: id, path: target)
+                do {
+                    if path == target { throw RemoteFileSystemError.conflict(target) }
+                    try await session.transferOnServer(from: path, to: target, move: move)
+                    return CopyResult(reference: destination, skipped: false, sourceHandled: move)
+                } catch RemoteFileSystemError.conflict {
+                    let question = PaneFileConflict(source: source, destination: destination,
+                                                    allowsKeepBoth: true, allowsOverwrite: false)
+                    switch await conflict(question) {
+                    case .keepBoth, .keepBothAll:
+                        reserved.formUnion(try await fs.list(path: folder).map(\.name))
+                        reserved.insert((target as NSString).lastPathComponent)
+                        let directory = try await remoteEntry(path, fileSystem: fs)?.isDirectory == true
+                        target = Self.join(folder, ConflictNaming.keepBothName(for: name, isDirectory: directory) { reserved.contains($0) })
+                    case .skip, .skipAll: return CopyResult(reference: destination, skipped: true)
+                    case .cancelRemaining: throw CancellationError()
+                    default: throw RemoteFileSystemError.conflict(target)
+                    }
+                }
+            }
+            throw RemoteFileSystemError.conflict(target)
         case (.remote, .remote): throw PaneOperationFailure.unsupported(String(localized: "Remote-to-remote copy is unsupported", bundle: .main, comment: "Pane operation error."))
         case (_, .archive): throw PaneOperationFailure.unsupported(String(localized: "Copying this source into an archive location is unsupported", bundle: .main, comment: "Pane operation error."))
         }

@@ -208,7 +208,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             let raw = displayString?(location) ?? ""
             let parsedURL = URL(string: raw)
             let proto = parsedURL?.scheme?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let protoLabel = (proto?.isEmpty == false) ? proto?.uppercased() : nil
+            let protoLabel = proto == "webdav" ? "WebDAV" : ((proto?.isEmpty == false) ? proto?.uppercased() : nil)
             var hostPart: String?
             if let urlHost = NetworkVolumeMounter.normalizedHostName(parsedURL?.host), !urlHost.isEmpty {
                 hostPart = urlHost
@@ -232,7 +232,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         case "smb": return "SMB"
         case "afp": return "AFP"
         case "nfs": return "NFS"
-        case "http", "https": return "WebDAV"
+        case "http", "https", "webdav": return "WebDAV"
         case "sftp": return "SFTP"
         case "ftp": return "FTP"
         default: return url.scheme?.uppercased() ?? "SMB"

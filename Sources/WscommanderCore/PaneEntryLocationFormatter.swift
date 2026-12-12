@@ -24,7 +24,11 @@ public enum PaneEntryLocationFormatter {
                                   localVolumeNames: localVolumeNames, homeDirectory: homeDirectory)
         case .remote(let profileID, let path):
             if let profile = remoteProfile {
-                let proto = profile.protocolKind.rawValue.uppercased()
+                let proto = profile.protocolKind.title
+                if profile.protocolKind.usesHTTPS {
+                    return PaneEntryLocationDisplay(text: "\(profile.protocolKind == .s3 ? profile.remoteLabel : profile.host) · \(proto)",
+                                                    toolTip: profile.httpDisplayPath(path))
+                }
                 let defaultPort = profile.protocolKind == .ftp ? 21 : 22
                 let host = profile.port == defaultPort ? profile.host : "\(profile.host):\(profile.port)"
                 let user = profile.username.isEmpty ? "" : "\(profile.username)@"

@@ -105,7 +105,7 @@ public actor PaneOperationQueue {
     /// Starts one ordinary Copy/Move immediately when its access is disjoint from active work.
     public func startForeground(_ operation: PaneOperation) -> ForegroundTransferStartResult {
         guard !admission.isFrozen else { return .stopped }
-        guard operation.isForegroundTransfer, !entries.contains(where: { $0.id == operation.id }) else { return .ineligible }
+        guard operation.isForegroundTransfer || executor.isWebDAVTransfer(operation), !entries.contains(where: { $0.id == operation.id }) else { return .ineligible }
         observeAdmission()
         let result = admission.startForeground(operation.id, scope: AdmittedOperation.pane(operation).scope)
         if result == .started {

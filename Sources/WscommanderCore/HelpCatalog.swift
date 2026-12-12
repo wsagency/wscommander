@@ -321,8 +321,8 @@ public enum HelpCatalog {
             symbolName: "externaldrive.connected.to.line.below",
             keywords: [
                 "zip", "tar", "tar.gz", "7z", "rar", "pack", "unpack", "alt+f5", "alt+f9", "sftp",
-                "ftp", "ftps", "smb", "afp", "nfs", "webdav", "bonjour", "connect to server",
-                "network volumes", "keychain", "posix-rename"
+                "ftp", "ftps", "smb", "afp", "nfs", "webdav", "s3", "r2", "bonjour",
+                "connect to server", "network volumes", "keychain", "posix-rename"
             ],
             sections: [
                 HelpSection(
@@ -345,6 +345,21 @@ public enum HelpCatalog {
                     ],
                     callouts: [
                         HelpCallout(kind: .note, text: "WS Commander warns you when an FTP server does not support MLST or MLSD, which it relies on to transfer files safely.")
+                    ]
+                ),
+                HelpSection(
+                    heading: "Browse an S3 bucket or WebDAV folder",
+                    anchor: "browse-an-s3-bucket-or-webdav-folder",
+                    body: "Press Ctrl+F and select S3 / R2 or WebDAV. Enter the HTTPS endpoint without credentials or query parameters. Use the final server address because WS Commander refuses redirects. Leave Initial path at / to open the bucket or WebDAV folder itself.",
+                    bullets: [
+                        "For Amazon S3, enter the regional endpoint such as https://s3.eu-west-1.amazonaws.com, the bucket name, and the signing region such as eu-west-1. Select Virtual host to put the bucket name before the server name.",
+                        "For Cloudflare R2, use your account’s S3 endpoint, Path style, and the signing region auto. For other S3 services, use the endpoint and region from your provider. Enter the access key ID and secret access key.",
+                        "For WebDAV, include the folder in the endpoint. Select Basic for a username and password or Bearer for a token.",
+                        "To require a specific certificate in addition to macOS verification, enter its 64-digit hexadecimal SHA-256 fingerprint. To save your secret, select Remember secret in Keychain.",
+                        "Choose Connect. Press F5 to copy a file or F6 to move it. When the server cannot verify an upload with a supported checksum, F6 keeps the local source. Moving a file from the server requires a strong ETag."
+                    ],
+                    callouts: [
+                        HelpCallout(kind: .note, text: "S3 uploads use up to 10,000 parts of 8 MiB each. S3 folder names represent prefixes. You can rename individual objects. To copy or move within one WebDAV account, open the same profile in both panes. WebDAV uploads require a strong ETag on the temporary file and support for MOVE.")
                     ]
                 )
             ]

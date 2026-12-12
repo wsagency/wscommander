@@ -177,7 +177,7 @@ public struct AutomationRemoteProfile: Sendable {
 
     public init(profile: RemoteConnectionProfile, isConnected: Bool) {
         self.init(id: profile.id, protocolName: profile.protocolKind.rawValue, host: profile.host,
-                  port: Int(profile.port), username: profile.username, isConnected: isConnected)
+                  port: Int(profile.port), username: profile.protocolKind == .s3 ? "" : profile.username, isConnected: isConnected)
     }
 
     public var json: JSONValue {

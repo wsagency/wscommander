@@ -326,10 +326,7 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
         self.profiles = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
         self.sessions = sessions
         self.factory = factory ?? { profile in
-            switch profile.protocolKind {
-            case .ftp: return FTPClient(profile: profile, credentials: credentials)
-            case .sftp: return SFTPClient(profile: profile, remoteSettings: .init(), credentials: credentials)
-            }
+            try await profile.makeFileSystem(credentials: credentials)
         }
     }
     public func supports(_ location: PaneLocation) -> Bool { if case .remote = location { true } else { false } }
@@ -640,6 +637,21 @@ final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
     func list(path: String) async throws -> [RemoteEntry] {
         try await admitted { try await self.fileSystem.list(path: path) }
     }
+    func transferOnServer(from source: String, to destination: String, move: Bool) async throws {
+        guard let client = fileSystem as? WebDAVClient else { throw RemoteFileSystemError.unsupported("WebDAV") }
+        try await admitted {
+            if move { try await client.rename(from: source, to: destination) }
+            else { try await client.copy(from: source, to: destination) }
+        }
+    }
+
+    var supportsConditionalRemoval: Bool { fileSystem is any HTTPFileSystem }
+
+    func removeDownloadedFile(_ path: String, matching local: URL) async throws {
+        guard let client = fileSystem as? any HTTPFileSystem else { throw RemoteFileSystemError.unsupported("HTTP") }
+        try await admitted { try await client.removeDownloadedFile(path, matching: local) }
+    }
+
     func listForPane(path: String) async throws -> [RemoteEntry] {
         let entries = try await list(path: path)
         // Bound the metadata kept in addition to the pane's own listing.
@@ -769,6 +781,7 @@ public struct PaneLocationRouter: Sendable {
         case .archive(let url, let inner): return inner.isEmpty ? "\(url.lastPathComponent)!/" : "\(url.lastPathComponent)!/\(inner)"
         case .remote(let profileID, let path):
             let p = remote.profile(profileID: profileID)
+            if let p, p.protocolKind.usesHTTPS { return p.httpDisplayPath(RemotePaneLocationProvider.normalize(path)) }
             return "\(p?.protocolKind.rawValue ?? "remote")://\(p?.username.isEmpty == false ? "\(p!.username)@" : "")\(p?.host ?? profileID)\(RemotePaneLocationProvider.normalize(path))"
         }
     }

@@ -560,7 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alert.addButton(withTitle: String(localized: "OK"))
         alert.beginSheetModal(for: window)
     }
-    private func locationRouter(sftpPassword: String? = nil) -> PaneLocationRouter {
+    private func locationRouter(password: String? = nil, for profileID: String? = nil) -> PaneLocationRouter {
         let remoteSettings = settingsCoordinator.settings.remote
         let factory: RemotePaneLocationProvider.FileSystemFactory
         if let remoteFileSystemFactory {
@@ -568,12 +568,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         } else {
             let credentials = remoteCredentials
             factory = { profile in
-                switch profile.protocolKind {
-                case .ftp: return FTPClient(profile: profile, credentials: credentials, remoteSettings: remoteSettings)
-                case .sftp:
-                    return SFTPClient(profile: profile, remoteSettings: remoteSettings,
-                                      credentials: credentials, password: sftpPassword)
-                }
+                try await profile.makeFileSystem(credentials: credentials, settings: remoteSettings,
+                                                 password: profile.id == profileID ? password : nil)
             }
         }
         let remote = RemotePaneLocationProvider(profiles: loadRemoteProfiles(), sessions: remoteSessions,
@@ -690,16 +686,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 try Task.checkCancellation()
                 if let password, !password.isEmpty,
                    profile.protocolKind == .ftp || rememberPassword {
-                    try await remoteCredentials.setPassword(password, for: profile.id)
+                    try await remoteCredentials.setPassword(password, for: profile.credentialID)
                 }
                 try Task.checkCancellation()
                 try remoteProfileStore.upsert(profile)
-                let router = locationRouter(sftpPassword: profile.protocolKind == .sftp ? password : nil)
+                // Keep one-time credentials in the connection attempt and its
+                // session only. Pane and queue factories outlive disconnects.
+                let connection = locationRouter(password: password, for: profile.id).remote
+                let router = locationRouter()
                 leftPane.router = router
                 rightPane.router = router
                 await operationPresenter.updatePaneExecutor(PaneFileOperations(remote: router.remote))
                 do {
-                    try await router.remote.connect(profileID: profile.id)
+                    try await connection.connect(profileID: profile.id)
                 } catch let error as RemoteFileSystemError {
                     guard case .hostKeyConfirmationRequired(let host, let port) = error else { throw error }
                     do {
@@ -711,7 +710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                         }
                         try Task.checkCancellation()
                         try SSHHostKeySupport.trust(scanned)
-                        try await router.remote.connect(profileID: profile.id)
+                        try await connection.connect(profileID: profile.id)
                     } catch {
                         controller?.showValidation(error.localizedDescription)
                         throw error

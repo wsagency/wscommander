@@ -20,9 +20,24 @@ struct RemoteProfileStore: Sendable {
             )
         }
         let data = try Data(contentsOf: fileURL)
-        return try JSONDecoder().decode([RemoteConnectionProfile].self, from: data)
+        let profiles = try JSONDecoder().decode([RemoteConnectionProfile].self, from: data)
+        try validate(profiles)
+        return profiles
+    }
+    private func validate(_ profiles: [RemoteConnectionProfile]) throws {
+        var ids = Set<String>()
+        for profile in profiles {
+            guard ids.insert(profile.id).inserted else { throw CocoaError(.fileReadCorruptFile) }
+            if profile.protocolKind.usesHTTPS {
+                try profile.validateHTTPS()
+            } else if profile.id.hasPrefix("https-") && profile.id.count == 70 {
+                // A legacy profile must not address an HTTPS credential by its derived key.
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
     }
     func save(_ profiles: [RemoteConnectionProfile]) throws {
+        try validate(profiles)
         let data = try JSONEncoder().encode(profiles)
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: fileURL, options: .atomic)

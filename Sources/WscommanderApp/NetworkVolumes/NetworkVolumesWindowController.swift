@@ -16,14 +16,14 @@ enum ConnectedNetworkLocation {
     var name: String {
         switch self {
         case .mounted(let volume): volume.name
-        case .remote(let profile): profile.initialPath == "/" ? profile.username : "\(profile.username) · \(profile.initialPath)"
+        case .remote(let profile): profile.initialPath == "/" ? profile.remoteLabel : "\(profile.remoteLabel) · \(profile.initialPath)"
         }
     }
 
     var protocolName: String {
         switch self {
         case .mounted(let volume): volume.protocolName ?? String(localized: "Unknown")
-        case .remote(let profile): profile.protocolKind.rawValue.uppercased()
+        case .remote(let profile): profile.protocolKind.title
         }
     }
 
@@ -32,6 +32,7 @@ enum ConnectedNetworkLocation {
         switch self {
         case .mounted(let volume): url = volume.serverURL
         case .remote(let profile):
+            if profile.protocolKind.usesHTTPS { return URLComponents(string: profile.httpDisplayPath("/")) }
             url = BonjourAddressFormatter.url(for: profile.protocolKind == .ftp ? .ftp : .sftp,
                                               host: profile.host, port: profile.port)
         }

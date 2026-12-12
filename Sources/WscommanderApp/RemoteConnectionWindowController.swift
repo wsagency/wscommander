@@ -6,16 +6,17 @@ private struct RemoteAccount: Equatable {
     let host: String
     let port: UInt16
     let username: String
+    var http: RemoteHTTPOptions?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.kind == rhs.kind && lhs.port == rhs.port && lhs.username.utf8.elementsEqual(rhs.username.utf8) &&
-            ResolvedNearbyService.sameHost(lhs.host, rhs.host)
+        lhs.kind == rhs.kind && lhs.http == rhs.http && lhs.port == rhs.port && lhs.username.utf8.elementsEqual(rhs.username.utf8) &&
+            (lhs.kind.usesHTTPS ? lhs.host == rhs.host : ResolvedNearbyService.sameHost(lhs.host, rhs.host))
     }
 }
 
 extension RemoteConnectionProfile {
     fileprivate var account: RemoteAccount {
-        RemoteAccount(kind: protocolKind, host: host, port: port, username: username)
+        RemoteAccount(kind: protocolKind, host: host, port: port, username: username, http: http)
     }
 
     func matchesAccount(_ other: Self) -> Bool { account == other.account }
@@ -33,6 +34,18 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     private let protocolPicker = NSPopUpButton()
     private var tlsRow: NSStackView?
     private var sftpAuthenticationRow: NSStackView?
+    private let kinds: [RemoteProtocol] = [.ftp, .sftp, .s3, .webdav]
+    private let bucket = NSTextField()
+    private let region = NSTextField()
+    private let pin = NSTextField()
+    private let addressing = NSPopUpButton()
+    private let webAuthentication = NSPopUpButton()
+    private var hostRow: NSStackView?
+    private var portRow: NSStackView?
+    private var usernameRow: NSStackView?
+    private var s3Rows: [NSStackView] = []
+    private var webAuthenticationRow: NSStackView?
+    private var pinRow: NSStackView?
     private let host = NSTextField()
     private let port = NSTextField()
     private let username = NSTextField()
@@ -62,7 +75,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         self.savedProfiles = profiles
         self.credentialStore = credentialStore
         self.remoteSettings = remoteSettings
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 480), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 520), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = String(localized: "Connect to Remote Server", comment: "Remote server connection window title.")
         super.init(window: window)
         window.delegate = self
@@ -79,7 +92,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
 
     private func prefill(_ address: URL) {
         guard let components = URLComponents(url: address, resolvingAgainstBaseURL: false),
-              let scheme = components.scheme, let kind = RemoteProtocol(rawValue: scheme),
+              let scheme = components.scheme, let kind = RemoteProtocol(rawValue: scheme), !kind.usesHTTPS,
               let server = address.host,
               let portNumber = UInt16(exactly: components.port ?? (kind == .ftp ? 21 : 22)) else { return }
         let suppliedUser = components.user
@@ -107,11 +120,27 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         guard let window, let content = window.contentView else { return }
         saved.addItem(withTitle: String(localized: "New Connection", comment: "Start creating a new remote connection profile."))
         for profile in savedProfiles {
-            let title = "\(profile.protocolKind.rawValue.uppercased()) · \(profile.username)@\(profile.host):\(profile.port)"
+            let title = profile.protocolKind.usesHTTPS
+                ? "\(profile.protocolKind.title) · \(profile.remoteLabel) · \(profile.endpoint)"
+                : "\(profile.protocolKind.title) · \(profile.username)@\(profile.host):\(profile.port)"
             saved.menu?.addItem(NSMenuItem(title: title, action: nil, keyEquivalent: ""))
         }
         saved.target = self; saved.action = #selector(selectSavedProfile(_:))
-        protocolPicker.addItems(withTitles: ["FTP", "SFTP"])
+        protocolPicker.addItems(withTitles: ["FTP", "SFTP", "S3 / R2", "WebDAV"])
+        bucket.setAccessibilityIdentifier("remote-bucket")
+        region.setAccessibilityIdentifier("remote-region")
+        pin.setAccessibilityIdentifier("remote-pin")
+        addressing.setAccessibilityIdentifier("remote-addressing")
+        webAuthentication.setAccessibilityIdentifier("remote-web-authentication")
+        region.stringValue = "us-east-1"
+        region.placeholderString = String(localized: "us-east-1 (AWS) or auto (R2)")
+        addressing.addItems(withTitles: [String(localized: "Path style"), String(localized: "Virtual host")])
+        webAuthentication.addItems(withTitles: ["Basic", "Bearer"])
+        for control in [bucket, region, pin] { control.delegate = self }
+        for picker in [addressing, webAuthentication] {
+            picker.target = self
+            picker.action = #selector(httpOptionsChanged(_:))
+        }
         protocolPicker.selectItem(at: 0)
         saved.setAccessibilityIdentifier("remote-profile-picker")
         saved.setAccessibilityLabel(String(localized: "Saved profile", comment: "Accessibility label for selecting a saved remote profile."))
@@ -153,6 +182,9 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         let passwordLabel = NSTextField(labelWithString: String(localized: "Password", comment: "Password field label."))
         passwordRow.addArrangedSubview(passwordLabel)
         passwordRow.addArrangedSubview(password)
+        passwordRow.spacing = 12
+        passwordLabel.widthAnchor.constraint(equalToConstant: 170).isActive = true
+        password.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
         sftpNote.isHidden = true
         validation.textColor = .systemRed
         validation.setAccessibilityIdentifier("remote-validation")
@@ -164,9 +196,15 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         form.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 12, right: 18)
         addRow(String(localized: "Saved profile", comment: "Label for selecting a saved remote profile."), saved, to: form)
         addRow(String(localized: "Protocol", comment: "Label for selecting FTP or SFTP."), protocolPicker, to: form)
-        addRow(String(localized: "Host", comment: "Label for the remote server host name."), host, to: form)
-        addRow(String(localized: "Port", comment: "Label for the remote server port."), port, to: form)
-        addRow(String(localized: "Username", comment: "Label for the remote account username."), username, to: form)
+        hostRow = addRow(String(localized: "Host", comment: "Label for the remote server host name."), host, to: form)
+        portRow = addRow(String(localized: "Port", comment: "Label for the remote server port."), port, to: form)
+        s3Rows = [addRow(String(localized: "Bucket"), bucket, to: form),
+                  addRow(String(localized: "Signing region"), region, to: form),
+                  addRow(String(localized: "Bucket addressing"), addressing, to: form)]
+        webAuthenticationRow = addRow(String(localized: "Authentication"), webAuthentication, to: form)
+        pinRow = addRow(String(localized: "Certificate SHA-256"), pin, to: form)
+        pin.placeholderString = String(localized: "Optional, in addition to system trust")
+        usernameRow = addRow(String(localized: "Username", comment: "Label for the remote account username."), username, to: form)
         addRow(String(localized: "Initial path", comment: "Label for the initial directory on the remote server."), path, to: form)
         tlsRow = addRow(String(localized: "FTP TLS", comment: "Label for the FTP TLS security mode."), tls, to: form)
         sftpAuthenticationRow = addRow(String(localized: "SFTP authentication", comment: "Label for the SFTP authentication method."), sftpAuthentication, to: form)
@@ -194,7 +232,12 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         saved.nextKeyView = protocolPicker
         protocolPicker.nextKeyView = host
         host.nextKeyView = port
-        port.nextKeyView = username
+        port.nextKeyView = bucket
+        bucket.nextKeyView = region
+        region.nextKeyView = addressing
+        addressing.nextKeyView = webAuthentication
+        webAuthentication.nextKeyView = pin
+        pin.nextKeyView = username
         username.nextKeyView = path
         path.nextKeyView = passive
         passive.nextKeyView = tls
@@ -231,19 +274,55 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         let kind = protocolKind
         let isFTP = kind == .ftp
         if kind != displayedProtocol {
-            let previousDefaultPort = displayedProtocol == .ftp ? "21" : "22"
-            if port.stringValue == previousDefaultPort { port.stringValue = isFTP ? "21" : "22" }
+            let previousDefaultPort = String(displayedProtocol.defaultPort)
+            if sender != nil, displayedProtocol.usesHTTPS || kind.usesHTTPS {
+                password.stringValue = ""
+                username.stringValue = ""
+                if displayedProtocol.usesHTTPS != kind.usesHTTPS { host.stringValue = "" }
+                rememberPassword.state = .off
+            }
+            if port.stringValue == previousDefaultPort { port.stringValue = String(kind.defaultPort) }
             displayedProtocol = kind
             if sender != nil { accountChanged() }
         }
         tls.isHidden = !isFTP
         passive.isHidden = !isFTP
         tlsRow?.isHidden = !isFTP
-        sftpAuthenticationRow?.isHidden = isFTP
-        sftpAuthentication.isHidden = isFTP
-        sftpNote.isHidden = isFTP
+        sftpAuthenticationRow?.isHidden = kind != .sftp
+        sftpAuthentication.isHidden = kind != .sftp
+        sftpNote.isHidden = kind != .sftp
+        portRow?.isHidden = kind.usesHTTPS
+        s3Rows.forEach { $0.isHidden = kind != .s3 }
+        webAuthenticationRow?.isHidden = kind != .webdav
+        pinRow?.isHidden = !kind.usesHTTPS
+        host.placeholderString = kind == .s3 ? "https://s3.us-east-1.amazonaws.com" :
+            (kind == .webdav ? "https://example.com/remote.php/dav/files/user/" : nil)
+        updateHTTPLabels()
         updatePasswordVisibility()
         updatePlaintextConfirmationVisibility()
+    }
+
+    private var bearer: Bool { protocolKind == .webdav && webAuthentication.indexOfSelectedItem == 1 }
+
+    @objc private func httpOptionsChanged(_ sender: Any?) {
+        password.stringValue = ""
+        accountChanged()
+        updateHTTPLabels()
+    }
+
+    private func updateHTTPLabels() {
+        func label(_ row: NSStackView?, _ field: NSTextField, _ title: String) {
+            (row?.arrangedSubviews.first as? NSTextField)?.stringValue = title
+            field.setAccessibilityLabel(title)
+        }
+        let s3 = protocolKind == .s3
+        usernameRow?.isHidden = bearer
+        label(hostRow, host, protocolKind.usesHTTPS ? String(localized: "HTTPS endpoint") : String(localized: "Host"))
+        label(usernameRow, username, s3 ? String(localized: "Access key ID") : String(localized: "Username"))
+        label(passwordRow, password, s3 ? String(localized: "Secret access key") :
+                (bearer ? String(localized: "Bearer token") : String(localized: "Password")))
+        rememberPassword.title = protocolKind.usesHTTPS ? String(localized: "Remember secret in Keychain") :
+            String(localized: "Remember password in Keychain")
     }
 
     @objc private func authenticationChanged(_ sender: Any?) {
@@ -251,11 +330,11 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     }
 
     private func updatePasswordVisibility() {
-        let isFTP = protocolPicker.indexOfSelectedItem == 0
+        let needsSecret = protocolKind != .sftp
         let passwordSelected = sftpAuthentication.indexOfSelectedItem == 1
-        passwordRow.isHidden = !isFTP && !passwordSelected
-        rememberPassword.isHidden = !isFTP && !passwordSelected
-        password.isEnabled = isFTP || passwordSelected
+        passwordRow.isHidden = !needsSecret && !passwordSelected
+        rememberPassword.isHidden = !needsSecret && !passwordSelected
+        password.isEnabled = needsSecret || passwordSelected
     }
 
     @objc private func tlsChanged(_ sender: Any?) {
@@ -271,7 +350,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         if field === password {
             credentialLoad?.cancel()
             passwordIsFromStore = false
-        } else if field === host || field === port || field === username {
+        } else if field === host || field === port || field === username || field === pin || field === region || field === bucket {
             accountChanged()
         }
     }
@@ -306,8 +385,13 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         password.stringValue = ""
         guard saved.indexOfSelectedItem > 0 else { return }
         let profile = savedProfiles[saved.indexOfSelectedItem - 1]
-        protocolPicker.selectItem(at: profile.protocolKind == .ftp ? 0 : 1)
-        host.stringValue = profile.host
+        protocolPicker.selectItem(at: kinds.firstIndex(of: profile.protocolKind) ?? 0)
+        host.stringValue = profile.protocolKind.usesHTTPS ? profile.endpoint : profile.host
+        bucket.stringValue = profile.http?.bucket ?? ""
+        region.stringValue = profile.protocolKind == .s3 ? profile.http?.region ?? "" : "us-east-1"
+        pin.stringValue = profile.http?.certificateSHA256 ?? ""
+        addressing.selectItem(at: profile.http?.virtualHost == true ? 1 : 0)
+        webAuthentication.selectItem(at: profile.http?.authentication == .bearer ? 1 : 0)
         username.stringValue = profile.username; path.stringValue = profile.initialPath
         passive.state = profile.passive ? .on : .off
         tls.selectItem(at: profile.tlsMode == .none ? 0 : (profile.tlsMode == .explicit ? 1 : 2))
@@ -319,7 +403,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         port.stringValue = String(profile.port)
         previousAccount = currentAccount
         credentialLoad = Task { [weak self, credentialStore] in
-            let stored = try? await credentialStore.password(for: profile.id)
+            let stored = try? await credentialStore.password(for: profile.credentialID)
             guard let self, !Task.isCancelled, currentAccount == profile.account else { return }
             password.stringValue = stored ?? ""
             passwordIsFromStore = stored != nil
@@ -364,9 +448,19 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         }
     }
 
-    private var protocolKind: RemoteProtocol { protocolPicker.indexOfSelectedItem == 0 ? .ftp : .sftp }
+    private var protocolKind: RemoteProtocol { kinds[protocolPicker.indexOfSelectedItem] }
+
+    private func httpProfile(id: String = UUID().uuidString, initialPath: String = "/") -> RemoteConnectionProfile? {
+        let s3 = protocolKind == .s3
+        let options = RemoteHTTPOptions(bucket: s3 ? bucket.stringValue : "", region: s3 ? region.stringValue : "",
+                                        virtualHost: s3 && addressing.indexOfSelectedItem == 1,
+                                        authentication: bearer ? .bearer : .basic, certificateSHA256: pin.stringValue)
+        return try? .https(id: id, kind: protocolKind, endpoint: host.stringValue,
+                           username: bearer ? "" : username.stringValue, options: options, initialPath: initialPath)
+    }
 
     private var currentAccount: RemoteAccount? {
+        if protocolKind.usesHTTPS { return httpProfile()?.account }
         let server = host.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let user = username.stringValue
         guard !server.isEmpty, !server.hasPrefix("-"), !server.contains(where: \.isWhitespace),
@@ -388,6 +482,18 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
 
     private func makeProfile() -> RemoteConnectionProfile? {
         validation.stringValue = ""
+        if protocolKind.usesHTTPS {
+            let id = matchingProfile(in: savedProfiles)?.id ?? UUID().uuidString
+            guard let profile = httpProfile(id: id, initialPath: path.stringValue) else {
+                validation.stringValue = String(localized: "Check the HTTPS endpoint, account, path and TLS settings.")
+                return nil
+            }
+            guard !password.stringValue.isEmpty else {
+                validation.stringValue = String(localized: "Enter the password, secret key or token.")
+                return nil
+            }
+            return profile
+        }
         guard let account = currentAccount else {
             validation.stringValue = String(localized: "Enter a host, username, and valid port.", comment: "Validation error for missing or invalid remote connection details."); return nil
         }

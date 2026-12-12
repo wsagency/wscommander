@@ -489,13 +489,15 @@ export const GUIDE_TOPICS: GuideTopic[] = [
       "afp",
       "nfs",
       "webdav",
+      "s3",
+      "r2",
       "bonjour",
       "connect to server",
       "network volumes",
       "keychain",
       "posix-rename"
     ],
-    "summary": "Browse and change ZIP and TAR archives like folders, pack and unpack with Option+F5 and Option+F9, and connect to SMB, AFP, NFS, WebDAV, SFTP, and FTP servers with Keychain-stored credentials.",
+    "summary": "Browse and change ZIP and TAR archives like folders, pack and unpack with Option+F5 and Option+F9, and connect to SMB, AFP, NFS, WebDAV, S3, R2, SFTP, and FTP servers with Keychain-stored credentials.",
     "anchor": "guide-archives-network",
     "path": "/docs/archives-network",
     "url": "https://wscommander.com/docs/archives-network",
@@ -543,9 +545,38 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         ],
         "code": null,
         "codeLanguage": null
+      },
+      {
+        "heading": "Browse an S3 bucket or WebDAV folder",
+        "anchor": "browse-an-s3-bucket-or-webdav-folder",
+        "body": "Press Ctrl+F and select S3 / R2 or WebDAV. Enter the HTTPS endpoint without credentials or query parameters. Use the final server address because WS Commander refuses redirects. Leave Initial path at / to open the bucket or WebDAV folder itself.",
+        "bodyHtml": "Press Ctrl+F and select <strong>S3 / R2</strong> or <strong>WebDAV</strong>. Enter the <strong>HTTPS endpoint</strong> without credentials or query parameters. Use the final server address because WS Commander refuses redirects. Leave <strong>Initial path</strong> at <code>/</code> to open the bucket or WebDAV folder itself.",
+        "bullets": [
+          "For Amazon S3, enter the regional endpoint such as https://s3.eu-west-1.amazonaws.com, the bucket name, and the signing region such as eu-west-1. Select Virtual host to put the bucket name before the server name.",
+          "For Cloudflare R2, use your account’s S3 endpoint, Path style, and the signing region auto. For other S3 services, use the endpoint and region from your provider. Enter the access key ID and secret access key.",
+          "For WebDAV, include the folder in the endpoint. Select Basic for a username and password or Bearer for a token.",
+          "To require a specific certificate in addition to macOS verification, enter its 64-digit hexadecimal SHA-256 fingerprint. To save your secret, select Remember secret in Keychain.",
+          "Choose Connect. Press F5 to copy a file or F6 to move it. When the server cannot verify an upload with a supported checksum, F6 keeps the local source. Moving a file from the server requires a strong ETag."
+        ],
+        "bulletsHtml": [
+          "For Amazon S3, enter the regional endpoint such as <code>https://s3.eu-west-1.amazonaws.com</code>, the bucket name, and the signing region such as <code>eu-west-1</code>. Select <strong>Virtual host</strong> to put the bucket name before the server name.",
+          "For Cloudflare R2, use your account’s S3 endpoint, <strong>Path style</strong>, and the signing region <code>auto</code>. For other S3 services, use the endpoint and region from your provider. Enter the access key ID and secret access key.",
+          "For WebDAV, include the folder in the endpoint. Select <strong>Basic</strong> for a username and password or <strong>Bearer</strong> for a token.",
+          "To require a specific certificate in addition to macOS verification, enter its 64-digit hexadecimal SHA-256 fingerprint. To save your secret, select <strong>Remember secret in Keychain</strong>.",
+          "Choose <strong>Connect</strong>. Press F5 to copy a file or F6 to move it. When the server cannot verify an upload with a supported checksum, F6 keeps the local source. Moving a file from the server requires a strong ETag."
+        ],
+        "callouts": [
+          {
+            "kind": "note",
+            "text": "S3 uploads use up to 10,000 parts of 8 MiB each. S3 folder names represent prefixes. You can rename individual objects. To copy or move within one WebDAV account, open the same profile in both panes. WebDAV uploads require a strong ETag on the temporary file and support for MOVE.",
+            "html": "S3 uploads use up to 10,000 parts of 8 MiB each. S3 folder names represent prefixes. You can rename individual objects. To copy or move within one WebDAV account, open the same profile in both panes. WebDAV uploads require a strong ETag on the temporary file and support for MOVE."
+          }
+        ],
+        "code": null,
+        "codeLanguage": null
       }
     ],
-    "plainText": "Browse and change archives\nPress Return on a supported archive to open it in the pane like a folder. WS Commander writes changes to ZIP and TAR-family archives in place, so you do not unpack them first.\n- Press Option+F5 to pack the selected local items into the other pane, and Option+F9 to unpack the selected archives.\n- Find Files (Cmd+F) can search inside ZIP, TAR, TAR.GZ, and 7z archives, and reads up to 16 MiB of text per entry.\n\nConnect to servers and network volumes\nChoose File > Connect to Server… (Ctrl+K) to mount SMB, AFP, NFS, and WebDAV shares. To see active mounts and the servers found with Bonjour, choose Network Volumes… from the location menu of either pane.\n- Press Ctrl+F to open a one-time SFTP or FTP connection, or Ctrl+N to connect with a saved profile.\n- Passwords are stored in the macOS Keychain, never in the workspace JSON file.\n- SFTP transfers use the posix-rename@openssh.com extension and the server checksum extensions when the server offers them.\nNote: WS Commander warns you when an FTP server does not support MLST or MLSD, which it relies on to transfer files safely."
+    "plainText": "Browse and change archives\nPress Return on a supported archive to open it in the pane like a folder. WS Commander writes changes to ZIP and TAR-family archives in place, so you do not unpack them first.\n- Press Option+F5 to pack the selected local items into the other pane, and Option+F9 to unpack the selected archives.\n- Find Files (Cmd+F) can search inside ZIP, TAR, TAR.GZ, and 7z archives, and reads up to 16 MiB of text per entry.\n\nConnect to servers and network volumes\nChoose File > Connect to Server… (Ctrl+K) to mount SMB, AFP, NFS, and WebDAV shares. To see active mounts and the servers found with Bonjour, choose Network Volumes… from the location menu of either pane.\n- Press Ctrl+F to open a one-time SFTP or FTP connection, or Ctrl+N to connect with a saved profile.\n- Passwords are stored in the macOS Keychain, never in the workspace JSON file.\n- SFTP transfers use the posix-rename@openssh.com extension and the server checksum extensions when the server offers them.\nNote: WS Commander warns you when an FTP server does not support MLST or MLSD, which it relies on to transfer files safely.\n\nBrowse an S3 bucket or WebDAV folder\nPress Ctrl+F and select S3 / R2 or WebDAV. Enter the HTTPS endpoint without credentials or query parameters. Use the final server address because WS Commander refuses redirects. Leave Initial path at / to open the bucket or WebDAV folder itself.\n- For Amazon S3, enter the regional endpoint such as https://s3.eu-west-1.amazonaws.com, the bucket name, and the signing region such as eu-west-1. Select Virtual host to put the bucket name before the server name.\n- For Cloudflare R2, use your account’s S3 endpoint, Path style, and the signing region auto. For other S3 services, use the endpoint and region from your provider. Enter the access key ID and secret access key.\n- For WebDAV, include the folder in the endpoint. Select Basic for a username and password or Bearer for a token.\n- To require a specific certificate in addition to macOS verification, enter its 64-digit hexadecimal SHA-256 fingerprint. To save your secret, select Remember secret in Keychain.\n- Choose Connect. Press F5 to copy a file or F6 to move it. When the server cannot verify an upload with a supported checksum, F6 keeps the local source. Moving a file from the server requires a strong ETag.\nNote: S3 uploads use up to 10,000 parts of 8 MiB each. S3 folder names represent prefixes. You can rename individual objects. To copy or move within one WebDAV account, open the same profile in both panes. WebDAV uploads require a strong ETag on the temporary file and support for MOVE."
   },
   {
     "id": "search-utilities",

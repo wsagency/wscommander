@@ -7,6 +7,12 @@ public enum RemoteProtocol: String, Codable, Sendable {
     case ftp
     /// SFTP version 3 carried over an SSH session.
     case sftp
+    case s3
+    case webdav
+
+    public var usesHTTPS: Bool { self == .s3 || self == .webdav }
+    public var defaultPort: UInt16 { usesHTTPS ? 443 : (self == .ftp ? 21 : 22) }
+    public var title: String { self == .webdav ? "WebDAV" : rawValue.uppercased() }
 
 }
 /// Authentication method for an SFTP connection.
@@ -47,6 +53,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
     public var tlsMode: RemoteTLSMode
     /// Whether the user explicitly confirmed unencrypted FTP for this profile.
     public var allowsInsecureFTP: Bool
+    public var http: RemoteHTTPOptions?
 
     public init(
         id: String = UUID().uuidString,
@@ -68,7 +75,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
             sftpAuthentication: sftpAuthentication,
             initialPath: initialPath,
             passive: passive,
-            tlsMode: protocolKind == .ftp ? .explicit : .none,
+            tlsMode: protocolKind.usesHTTPS ? .implicit : (protocolKind == .ftp ? .explicit : .none),
             allowsInsecureFTP: allowsInsecureFTP
         )
     }
@@ -87,7 +94,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
     ) {
         self.id = id
         self.host = host
-        self.port = port ?? (protocolKind == .sftp ? 22 : 21)
+        self.port = port ?? protocolKind.defaultPort
         self.username = username
         self.protocolKind = protocolKind
         self.sftpAuthentication = sftpAuthentication
@@ -98,7 +105,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, host, port, username, protocolKind, sftpAuthentication, initialPath, passive, tlsMode, allowsInsecureFTP
+        case id, host, port, username, protocolKind, sftpAuthentication, initialPath, passive, tlsMode, allowsInsecureFTP, http
     }
 
     public init(from decoder: Decoder) throws {
@@ -112,6 +119,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
         initialPath = try values.decode(String.self, forKey: .initialPath)
         passive = try values.decode(Bool.self, forKey: .passive)
         tlsMode = try values.decodeIfPresent(RemoteTLSMode.self, forKey: .tlsMode) ?? .explicit
+        http = try values.decodeIfPresent(RemoteHTTPOptions.self, forKey: .http)
         allowsInsecureFTP = try values.decodeIfPresent(Bool.self, forKey: .allowsInsecureFTP) ?? false
     }
 }

@@ -367,6 +367,7 @@ func runNetworkVolumesSmoke(home: URL) throws {
     }
     try expect(!app.window.isVisible, "The workspace did not close.")
     try checkSavedCredentialEdits()
+    try checkHTTPForms(home: home)
     print("SMOKE NETWORK ASSERT PASS: delayed Nearby Connect keeps its click-time origin and cancels on close")
     print("SMOKE NETWORK ASSERT PASS: named mounts, pane swaps and close, endpoint matching, exact disconnect and replacement, URL prefill, and preview provenance")
 }
@@ -467,6 +468,67 @@ private func checkManualRemoteForms(in browser: NSWindow, app: AppDelegate, pane
                rowIndex("ssh-user · /home/ssh-user", column: "name", in: connected) >= 0,
                "The form disconnected a session at another endpoint.")
     form.close()
+}
+
+@MainActor
+private func checkHTTPForms(home: URL) throws {
+    let store = RemoteProfileStore(fileURL: home.appendingPathComponent("http-profiles.json"))
+    let credentials = SmokeInjectedCredentialStore(password: "fixture-secret")
+    let controller = RemoteConnectionWindowController(profiles: [], credentialStore: credentials)
+    guard let form = controller.window else { throw smokeError("Missing connection form.") }
+    controller.showWindow(nil)
+    defer { controller.close() }
+    let kind: NSPopUpButton = try control("remote-protocol-picker", in: form)
+    kind.selectItem(at: 2)
+    try sendAction(kind)
+    form.contentView?.layoutSubtreeIfNeeded()
+    let endpoint: NSTextField = try control("remote-host", in: form)
+    let user: NSTextField = try control("remote-username", in: form)
+    let secret: NSSecureTextField = try control("remote-password", in: form)
+    let bucket: NSTextField = try control("remote-bucket", in: form)
+    let region: NSTextField = try control("remote-region", in: form)
+    var captured: RemoteConnectionProfile?
+    controller.onConnect = { profile, password, _ in
+        if password == "fixture-secret" { captured = profile }
+    }
+    endpoint.stringValue = "https://files.example:9443"
+    user.stringValue = "fixture-id"
+    bucket.stringValue = "fixture"
+    region.stringValue = "auto"
+    secret.stringValue = "fixture-secret"
+    try click("remote-connect", in: form)
+    guard let profile = captured, profile.protocolKind == .s3, profile.http?.region == "auto", profile.port == 9443 else {
+        throw smokeError("S3 fields did not reach the connection callback.")
+    }
+    try store.upsert(profile)
+    captured = nil
+    kind.selectItem(at: 3)
+    try sendAction(kind)
+    try expect(secret.stringValue.isEmpty, "A protocol switch retained an S3 secret.")
+    form.contentView?.layoutSubtreeIfNeeded()
+    let auth: NSPopUpButton = try control("remote-web-authentication", in: form)
+    auth.selectItem(at: 1)
+    try sendAction(auth)
+    endpoint.stringValue = "http://files.example/dav/"
+    secret.stringValue = "fixture-secret"
+    try click("remote-connect", in: form)
+    try expect(captured == nil, "The form accepted cleartext WebDAV.")
+    endpoint.stringValue = "https://files.example/dav/"
+    try click("remote-connect", in: form)
+    guard let web = captured, web.protocolKind == .webdav, web.http?.authentication == .bearer,
+          web.http?.root == "/dav", web.username.isEmpty else { throw smokeError("WebDAV profile was not captured.") }
+    try store.upsert(web)
+    try expect(try store.load() == [profile, web], "HTTPS profile store round trip failed.")
+    let restored = RemoteConnectionWindowController(profiles: [profile], credentialStore: credentials)
+    restored.showWindow(nil)
+    defer { restored.close() }
+    guard let window = restored.window else { throw smokeError("Missing restored form.") }
+    let savedSecret: NSSecureTextField = try control("remote-password", in: window)
+    let savedBucket: NSTextField = try control("remote-bucket", in: window)
+    try waitForSmokeCondition("Saved HTTPS secret wasn't loaded.") { savedSecret.stringValue == "fixture-secret" }
+    savedBucket.stringValue = "another"
+    restored.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: savedBucket))
+    try expect(savedSecret.stringValue.isEmpty, "A saved secret followed an edited bucket.")
 }
 
 @MainActor

@@ -32,6 +32,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \
 | `archive` | `archive`, `path` | `archive` follows the local rules. `path` is relative inside the archive, without leading `/`, `.`/`..`, or empty components; `""` is the archive root (or the whole archive as an operation source). |
 | `remote` | `profile`, `path` | `profile` is a saved profile id. `path` is absolute and normalized. The profile must already be connected in the app, and still be when the operation runs: after Disconnect Remote nothing reconnects it but the user's Connect, and only once that Connect's first listing has succeeded. While a Connect is under way the profile is not connected. |
 
+For native S3 and WebDAV profiles, the remote root is the configured bucket or HTTPS folder. Use decoded names in `path`. The client encodes them for HTTP. `remote.profiles` reports the protocol as `s3` or `webdav`. The username is empty for S3 and Bearer authentication. Access key IDs, secret keys, passwords and tokens are excluded from these responses.
+
 **Pane selector:** `"left"`, `"right"`, `"active"`, or `"inactive"`.
 
 **Entry:** `{"name","kind":"file|directory|symbolicLink","size"?,"modified"? (ISO 8601),"attributes"?,"path":TypedPath}`.
@@ -223,6 +225,8 @@ A stopped operation ends as `failed`. Each item it did not complete has the mess
 ## Moves
 
 A move that cannot rename (between volumes, or between a local folder, an archive, and a remote) copies and then removes the source. The removal takes only what the copy read: an archive entry is removed only from the archive file in the version it was extracted from (device, inode, size, modification and change times); local files moved into an archive or to a remote are removed only if they are unchanged since they were recorded before that read (device, inode, size, modification and change times), folders only when empty. Otherwise the copy stays, the source stays, and the item fails with a message naming what changed. A move keeps its whole source when a conflict inside it was skipped. Folders are removed through descriptors the operation holds open; a folder that is moved onto a protected location while it is being emptied stops the removal and fails the item.
+
+A move from S3 or WebDAV compares the downloaded file with a second GET. Only a byte-for-byte match with a strong ETag allows DELETE, which carries that ETag in `If-Match`. WebDAV also checks that the resource is a file and still has the same ETag. A move to either service keeps the source unless the server supplies a matching whole-file SHA-256 checksum. An ETag alone cannot verify an upload. Multipart S3 uploads publish on completion, and WebDAV uploads publish by moving a staged file. Each publication checks the operation’s permission and overwrite decision again. A single S3 PUT of up to 8 MiB writes directly under a conditional final name and may finish after a switch changes.
 
 A move from FTP or SFTP sets its source aside first: it renames the remote file to `.ws-` and six random characters in the same folder, downloads it from there, and deletes that name once the local copy is in place. A file another client writes under the source's own name during the move is therefore never deleted. The staged name is ten bytes, never longer than a name of ten bytes or more, so the staged path fits wherever the file's own does. For a shorter name the server may refuse the longer path; a dot and random characters as long as the name are then tried (two bytes for a one-byte name). Uploads use staged names of the same form.
 
