@@ -647,6 +647,9 @@ final class RemoteTransferSafetyTests: XCTestCase {
     }
 
     private func exerciseEditRace(_ race: EditRaceTransport.Race, digest: Bool, hidePosixRename: Bool = false) async throws {
+        // The last READ exists only on connections without a digest. Conversely,
+        // losing a rollback reply requires a server that can authorize rollback.
+        if digest && race == .lastRead || !digest && race == .lostRollbackOffline { return }
         let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path))
         let folder = fixture.left.appendingPathComponent(UUID().uuidString)
@@ -671,38 +674,71 @@ final class RemoteTransferSafetyTests: XCTestCase {
         let queue = PaneOperationQueue(executor: .init(remote: provider))
         let id = await queue.enqueue(upload.operation.withSettings(.init()))
         await queue.waitUntilFinished(id)
-        let report = await queue.snapshot().operations.first?.report
+        let operation = await queue.snapshot().operations.first
+        let report = operation?.report
         let injected = await hook.fired
         let label = "race=\(race), digest=\(digest), hidePosixRename=\(hidePosixRename)"
         XCTAssertEqual(injected, race != .none, label)
-        XCTAssertEqual(report?.succeeded, race == .none, label)
-        if race == .none {
+        XCTAssertEqual(report?.succeeded, race == .none && digest, label)
+        XCTAssertEqual(try Data(contentsOf: session.fileURL), mine, label)
+        if race == .none && digest {
             guard case .uploaded = upload.result else { return XCTFail(label) }
-            XCTAssertEqual(upload.needsLocalRecovery, !digest, label)
+            XCTAssertFalse(upload.needsLocalRecovery, label)
+        } else if race == .none || race == .lastRead {
+            guard case .unconfirmed = upload.result, case .uploadUnconfirmed = report?.items.first?.outcome else { return XCTFail(label) }
+            XCTAssertTrue(upload.needsLocalRecovery, label)
+            guard case .failed = operation?.state else { return XCTFail("Unconfirmed save reported as completed: \(label)") }
         } else {
             XCTAssertNil(upload.result, label)
-            XCTAssertEqual(try Data(contentsOf: session.fileURL), mine, label)
         }
+        let rollbackAttempts = await hook.rollbackAttempts
+        let backupPath = await hook.backup
+        if !digest { XCTAssertEqual(rollbackAttempts, 0, label) }
         let remaining = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix(".ws-") }
         func expectNamedBackup(_ bytes: Data) throws {
-            let backup = try XCTUnwrap(remaining.first, label)
+            let backup = try XCTUnwrap(backupPath, label)
+            XCTAssertEqual(upload.backupToCheck ?? upload.retainedBackup, backup.path, label)
             XCTAssertEqual(try Data(contentsOf: backup), bytes, label)
             guard case .failed(let reason) = report?.items.first?.outcome else { return XCTFail(label) }
             XCTAssertTrue(reason.contains(backup.lastPathComponent), label)
         }
         let external = Data("external".utf8)
-        if race == .rollbackSubstitution {
+        if race == .rollbackSubstitution || race == .earlySubstitution {
+            XCTAssertEqual(rollbackAttempts, 0, label)
             XCTAssertFalse(FileManager.default.fileExists(atPath: document.path), label)
             XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("movedOriginal")), original, label)
             try expectNamedBackup(external)
             return
         }
+        if !digest && [.originalSwap, .stageSwap, .stageSwapAfterClaim, .stageMode, .stageModeAfterClaim, .lostRollback].contains(race) {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: document.path), label)
+            try expectNamedBackup(race == .originalSwap ? external : original)
+            if race == .stageSwap || race == .stageSwapAfterClaim {
+                let staged = try XCTUnwrap(remaining.first { $0.lastPathComponent != backupPath?.lastPathComponent }, label)
+                XCTAssertEqual(try Data(contentsOf: staged), Data("else".utf8), label)
+            }
+            return
+        }
+        if race == .lostRollback || race == .lostRollbackOffline {
+            XCTAssertEqual(rollbackAttempts, 1, label)
+            let path = try XCTUnwrap(backupPath, label)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path.path), label)
+            guard case .failed(let reason) = report?.items.first?.outcome else { return XCTFail(label) }
+            XCTAssertFalse(reason.contains("nothing was put back"), label)
+            XCTAssertEqual(reason.contains(path.lastPathComponent), race == .lostRollbackOffline, label)
+            XCTAssertEqual(upload.backupToCheck != nil, race == .lostRollbackOffline, label)
+            if race == .lostRollbackOffline {
+                XCTAssertTrue(reason.contains("did not arrive"), label)
+                XCTAssertEqual(try Data(contentsOf: document), original, label)
+                return
+            }
+        }
         let expected: Data
         switch race {
         case .none, .publishedMode, .heldBackup, .backupSwap: expected = mine
         case .originalSwap, .fillGap, .publishedSwap: expected = external
-        case .finalSwap: expected = Data("else".utf8)
+        case .finalSwap, .lastRead: expected = Data("else".utf8)
         default: expected = original
         }
         XCTAssertEqual(try Data(contentsOf: document), expected, label)
@@ -715,7 +751,7 @@ final class RemoteTransferSafetyTests: XCTestCase {
             try expectNamedBackup(external)
         case .stageSwap, .stageSwapAfterClaim:
             XCTAssertEqual(try Data(contentsOf: XCTUnwrap(remaining.first)), Data("else".utf8), label)
-        case .none, .finalSwap:
+        case .none, .finalSwap, .lastRead:
             if digest {
                 XCTAssertNil(upload.retainedBackup, label)
                 XCTAssertTrue(remaining.isEmpty, label)
@@ -1064,6 +1100,7 @@ private actor EditRaceTransport: SFTPByteTransport {
         case none, originalSwap, stageSwap, stageMode, stageSwapAfterClaim, stageModeAfterClaim
         case fillGap, publishedSwap, publishedMode
         case heldBackup, backupSwap, finalSwap, rollbackSubstitution
+        case earlySubstitution, lastRead, lostRollback, lostRollbackOffline
     }
     private let base: SFTPProcessTransport
     private let document: URL
@@ -1072,7 +1109,11 @@ private actor EditRaceTransport: SFTPByteTransport {
     private var reading: String?
     private var claimed = false
     private var published = false
-    private var backup: URL?
+    private(set) var backup: URL?
+    private(set) var rollbackAttempts = 0
+    private var loseReply = false
+    private var offline = false
+    private var publishedReads = 0
     private var held: FileHandle?
     private var writeAfterReply = false
     private var checkedBackupAfterPublication = false
@@ -1085,10 +1126,18 @@ private actor EditRaceTransport: SFTPByteTransport {
         base = SFTPProcessTransport(executableURL: server, arguments: ["-d", document.deletingLastPathComponent().path])
     }
 
-    func start() async throws { try await base.start() }
+    func start() async throws {
+        if offline { throw RemoteFileSystemError.connectionLost("fixture") }
+        try await base.start()
+    }
     func close() async { await base.close() }
     func readPacket() async throws -> SFTPPacket {
         let reply = try await base.readPacket()
+        if loseReply {
+            loseReply = false
+            offline = race == .lostRollbackOffline
+            throw RemoteFileSystemError.connectionLost("fixture")
+        }
         if writeAfterReply, reply.type == 103, let held {
             writeAfterReply = false
             try held.write(contentsOf: Data("external".utf8))
@@ -1127,18 +1176,28 @@ private actor EditRaceTransport: SFTPByteTransport {
                 let size = packet[offset..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
                 let start = offset + 4
                 backup = URL(fileURLWithPath: String(decoding: packet[start..<(start + size)], as: UTF8.self))
-            }
-            else if path == stage?.path {
+            } else if path == backup?.path {
+                rollbackAttempts += 1
+                loseReply = race == .lostRollback || race == .lostRollbackOffline
+            } else if path == stage?.path {
                 if race == .fillGap { try replace(document, with: "external") }
                 published = true
             }
         }
-        if !fired, let stage, let backup, type == 8, race == .rollbackSubstitution {
-            try FileManager.default.moveItem(at: backup, to: document.deletingLastPathComponent().appendingPathComponent("movedOriginal"))
-            try replace(backup, with: "external")
+        if !fired, let stage, backup != nil, type == 8, race == .lostRollback || race == .lostRollbackOffline {
             try widen(stage)
         }
+        if !fired, let stage, let backup,
+           (type == 8 && race == .rollbackSubstitution) || (type == 7 && race == .earlySubstitution) {
+            try FileManager.default.moveItem(at: backup, to: document.deletingLastPathComponent().appendingPathComponent("movedOriginal"))
+            try replace(backup, with: "external")
+            if race == .rollbackSubstitution { try widen(stage) }
+        }
         if !fired, let stage, type == 5, let reading, reading != stage.path {
+            if published && reading == document.path {
+                publishedReads += 1
+                if race == .lastRead && publishedReads == 3 { try replace(document, with: "else") }
+            }
             if reading == document.path && !claimed {
                 switch race {
                 case .originalSwap: try replace(document, with: "external")

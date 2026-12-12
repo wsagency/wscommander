@@ -249,6 +249,8 @@ public enum AutomationOperationReport: Sendable {
                 case .cancelled: (outcome, message) = ("cancelled", nil)
                 case .failed(let reason): (outcome, message) = ("failed", reason)
                 case .unsupported(let reason): (outcome, message) = ("unsupported", reason)
+                // Remote edits are UI-only. Never expose an unverified save as completed.
+                case .uploadUnconfirmed: (outcome, message) = ("failed", nil)
                 // A move that only copied: the copy is in place and the source was kept.
                 case .copied(let reason): (outcome, message) = ("copied", reason)
                 }

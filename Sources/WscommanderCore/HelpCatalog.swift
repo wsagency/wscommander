@@ -280,23 +280,24 @@ public enum HelpCatalog {
                     anchor: "edit-a-remote-text-file",
                     body: "In a connected SFTP or FTP pane, select a text file up to 32 MiB and press F4. The built-in editor opens a private working copy. Press F4 again on the same file to return to that window.",
                     bullets: [
-                        "On SFTP, press Cmd+S to queue your changes. Follow the transfer in Window > Show/Hide Operations. Wait for Uploaded before disconnecting.",
+                        "On SFTP, press Cmd+S to queue your changes. Follow the transfer in Window > Show/Hide Operations. Wait for the result in the editor title bar before disconnecting. Uploaded means the server confirmed the saved contents with a checksum.",
                         "If the remote file changed, choose Overwrite Remote to replace the version you reviewed. WS Commander checks it again when the upload starts.",
                         "Choose Save Copy… to continue editing a local file, or Cancel to keep your changes in the editor without replacing the server file.",
                         "On FTP and FTPS, press Cmd+S and choose a local destination. The available FTP commands cannot guarantee private staging, preserve permissions, and prevent overwriting another writer’s changes."
                     ],
                     callouts: [
-                        HelpCallout(kind: .note, text: "During an SFTP save, the file name can briefly disappear while WS Commander sets the original aside. The editor checks the displaced file and verifies the uploaded contents and permissions. SFTP v3 cannot prevent another writer from changing either file after a check.")
+                        HelpCallout(kind: .note, text: "During an SFTP save, the file name can briefly disappear while WS Commander sets the original aside. The editor checks the displaced file, the uploaded contents and the permissions. SFTP v3 cannot prevent another writer from changing either file after a check.")
                     ]
                 ),
                 HelpSection(
                     heading: "Recover a remote edit",
                     anchor: "recover-a-remote-edit",
-                    body: "If an upload fails or you remove it from the queue, keep the editor open and press Cmd+S to retry on the same connection. If you disconnected, use Save Copy… to keep your changes locally.",
+                    body: "If you remove a save from the queue, keep the editor open and press Cmd+S to retry on the same connection. If you disconnected or the result is uncertain, use Save Copy… to keep your changes locally.",
                     bullets: [
-                        "If another file takes the original name during an upload, leave it in place. Check the error for the backup path on the server.",
-                        "If the server cannot provide a current checksum, look for the backup path in the editor title bar. Each replacement keeps a hidden backup on the server. On close, the editor lists the backup paths and keeps a local copy of your latest save.",
-                        "Before removing a backup, compare it with the current file. Another writer may have continued saving to the original after it moved.",
+                        "Upload unconfirmed means the editor read back your changes but could not verify the file now under that name. Without a server checksum, a read can finish on a file that someone else has already replaced. Each replacement keeps a hidden backup on the server. On close, the editor lists the paths and keeps a local copy of your latest save.",
+                        "After a failed save, the original name may be missing. WS Commander tries to restore the original only when the name is free and the server checksum and metadata still match the approved version. If the reply is lost, the app checks both names when it can.",
+                        "Refresh the remote folder and show hidden files. Check the paths in the alert. Compare the current file, the hidden backup and your local copy. Another writer may have changed the backup or replaced it with a different file.",
+                        "Restore a verified backup only if the original name is free. If another file has taken that name, keep both files and resolve the differences before removing either one.",
                         "If you close the editor with changes still waiting for upload, note the local copy’s path in the alert. Open that file to recover your text.",
                         "To stop pending uploads when quitting, choose Keep Copies and Quit. The app shows the paths of the verified copies.",
                         "If the app cannot verify a local copy, it keeps your edits in memory and blocks quitting. Free disk space and choose Retry or save a copy from the open editor."

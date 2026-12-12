@@ -397,7 +397,7 @@ public actor PaneOperationQueue {
             entries[index].terminalState = .cancelled
         } else if report.items.contains(where: { item in
             switch item.outcome {
-            case .failed, .unsupported: return true
+            case .failed, .unsupported, .uploadUnconfirmed: return true
             default: return false
             }
         }) {

@@ -187,6 +187,8 @@ public struct RemoteEditSession: Sendable {
 public final class RemoteEditUpload: Sendable {
     public enum Result: Sendable {
         case uploaded(RemoteEditSession.Version)
+        /// The readback matched, but no server digest bound those bytes to the name.
+        case unconfirmed(RemoteEditSession.Version)
         case conflict(RemoteEditSession.Version)
     }
     private let session: RemoteEditSession
@@ -213,9 +215,12 @@ public final class RemoteEditUpload: Sendable {
     @TaskLocal static var active: RemoteEditUpload?
     var approvedEntry: RemoteEntry { expected.entry }
 
-    private let recovery = OSAllocatedUnfairLock<(backup: String?, readBackOnly: Bool)>(initialState: (nil, false))
+    private let recovery = OSAllocatedUnfairLock<(backup: String?, candidate: String?, readBackOnly: Bool)>(initialState: (nil, nil, false))
     public var retainedBackup: String? { recovery.withLock { $0.backup } }
-    public var needsLocalRecovery: Bool { recovery.withLock { $0.readBackOnly || $0.backup != nil } }
+    /// A failed rename or an unverified occupant. Never describe this as a known copy.
+    public var backupToCheck: String? { recovery.withLock { $0.candidate } }
+    public var needsLocalRecovery: Bool { recovery.withLock { $0.readBackOnly || $0.backup != nil || $0.candidate != nil } }
+    func checkBackup(at path: String) { recovery.withLock { $0.candidate = path } }
     func retainBackup(at path: String) { recovery.withLock { $0.backup = path } }
 
     func perform(_ operation: PaneOperation, provider: RemotePaneLocationProvider,
@@ -283,7 +288,12 @@ public final class RemoteEditUpload: Sendable {
                 throw RemoteFileSystemError.conflict(session.path)
             }
             try Task.checkCancellation()
-            outcome.withLock { $0 = .uploaded(.init(entry: final, hash: hash)) }
+            let version = RemoteEditSession.Version(entry: final, hash: hash)
+            if needsLocalRecovery {
+                outcome.withLock { $0 = .unconfirmed(version) }
+                return report(.uploadUnconfirmed)
+            }
+            outcome.withLock { $0 = .uploaded(version) }
             return report(.completed)
         } catch is CancellationError {
             return report(.cancelled)
