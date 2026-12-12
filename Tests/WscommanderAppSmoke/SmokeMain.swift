@@ -15097,6 +15097,12 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
         try waitFor("UTF-8 text ending at a character boundary") {
             mode.selectedSegment == 0 && textView.string == firstLine + String(repeating: "a", count: padding)
         }
+        controller.loadNextInspectorPage()
+        try waitFor("Page Down preserving a split UTF-8 character") { textView.string == "čitanje ostatka" }
+        controller.loadPreviousInspectorPage()
+        try waitFor("Page Up restoring the UTF-8 prefix") {
+            textView.string == firstLine + String(repeating: "a", count: padding)
+        }
         guard !usedFallback else { throw smokeError("A split UTF-8 character triggered automatic fallback.") }
     }
     let extensionless = fixtureDirectory.appendingPathComponent("extensionless")
@@ -15116,6 +15122,15 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
         try waitFor("a split UTF-16 surrogate pair") {
             mode.selectedSegment == 0 && textView.string == prefix && status.stringValue.contains("UTF-16")
         }
+        controller.loadNextInspectorPage()
+        try waitFor("Page Down preserving a split UTF-16 surrogate pair") { textView.string == "🙂end" }
+        controller.loadNextInspectorPage()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        guard textView.string == "🙂end" else { throw smokeError("Page Down cleared the last text page.") }
+        controller.loadPreviousInspectorPage()
+        try waitFor("Page Up restoring the UTF-16 prefix") { textView.string == prefix }
+        guard controller.navigateInspector(toOffset: "65537") else { throw smokeError("Offset navigation failed.") }
+        try waitFor("an offset inside the UTF-16 low surrogate") { textView.string == "🙂end" }
     }
 
     var fallbackURLs: [URL] = []

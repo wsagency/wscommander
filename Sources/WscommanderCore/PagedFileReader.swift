@@ -77,6 +77,61 @@ public final class PagedFileReader: @unchecked Sendable {
         try read(offset: offset, count: pageSize)
     }
 
+    /// Each nominal byte boundary belongs to the scalar containing it. Rounding
+    /// both ends toward that scalar's start makes adjacent pages meet exactly,
+    /// regardless of direction. Keep incomplete or malformed bytes at true EOF.
+    public func readTextPage(at offset: UInt64, pageSize: Int = PagedFileReader.defaultPageSize,
+                             encoding: InspectorTextEncoding? = nil) throws -> (offset: UInt64, data: Data) {
+        guard pageSize >= 4, pageSize <= Int.max - 6 else { throw FileInspectionError.invalidPrefixLimit }
+        guard offset < fileSize else { return (fileSize, Data()) }
+        let behind = Int(min(offset, 3))
+        let windowStart = offset - UInt64(behind)
+        let bytes = try read(offset: windowStart, count: behind + pageSize + 3)
+        let selected: InspectorTextEncoding
+        if let encoding {
+            selected = encoding
+        } else {
+            // The lookbehind can start on an odd byte. Detect byte order only
+            // from the file's actual beginning, even for direct offset jumps.
+            let sample = windowStart == 0 && (bytes.count >= 128 || bytes.count == fileSize)
+                ? bytes : try read(offset: 0, count: 128)
+            selected = Self.utf16Encoding(in: sample) ?? .utf8
+        }
+
+        func aligned(_ index: Int) -> Int {
+            guard index > 0, index < bytes.count else { return index }
+            switch selected {
+            case .utf16LittleEndian, .utf16BigEndian:
+                let unit = index - Int((windowStart + UInt64(index)) % 2)
+                guard unit >= 2, unit + 1 < bytes.count else { return unit }
+                let highByte = unit + (selected == .utf16LittleEndian ? 1 : 0)
+                if (0xd8...0xdb).contains(bytes[highByte - 2]), (0xdc...0xdf).contains(bytes[highByte]) {
+                    return unit - 2
+                }
+                return unit
+            case .utf8:
+                guard bytes[index] & 0xc0 == 0x80 else { return index }
+                var lead = index
+                while lead > 0, index - lead < 3, bytes[lead] & 0xc0 == 0x80 { lead -= 1 }
+                let length: Int
+                switch bytes[lead] {
+                case 0xc2...0xdf: length = 2
+                case 0xe0...0xef: length = 3
+                case 0xf0...0xf4: length = 4
+                default: return index
+                }
+                guard lead + length > index, lead + length <= bytes.count,
+                      String(data: bytes[lead..<(lead + length)], encoding: .utf8) != nil else { return index }
+                return lead
+            default: return index
+            }
+        }
+
+        let start = aligned(min(behind, bytes.count))
+        let end = aligned(min(behind + pageSize, bytes.count))
+        return (windowStart + UInt64(start), bytes.subdata(in: start..<end))
+    }
+
     /// Streams a file in bounded chunks and returns the byte range of the first matching text or byte pattern.
     public func search(_ query: String, from startOffset: UInt64 = 0, backwards: Bool = false,
                        options: InspectorSearchOptions = .init(),
@@ -413,9 +468,11 @@ public final class PagedFileReader: @unchecked Sendable {
                                                   caseSensitive: caseSensitive, chunkSize: chunkSize))?.byteRange.lowerBound
     }
 
-    public func offset(forLine line: UInt64, chunkSize: Int = 256 * 1024) throws -> UInt64 {
+    public func offset(forLine line: UInt64, chunkSize: Int = 256 * 1024,
+                       encoding: InspectorTextEncoding? = nil) throws -> UInt64 {
         guard line > 1 else { return 0 }
-        let capacity = max(1, chunkSize)
+        let utf16 = encoding == .utf16LittleEndian || encoding == .utf16BigEndian
+        let capacity = utf16 ? max(2, chunkSize / 2 * 2) : max(1, chunkSize)
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
         defer { buffer.deallocate() }
         var offset: UInt64 = 0
@@ -425,6 +482,18 @@ public final class PagedFileReader: @unchecked Sendable {
             let amount = min(capacity, Int(min(UInt64(Int.max), fileSize - offset)))
             let count = try preadIntoBuffer(buffer, count: amount, offset: offset)
             if count <= 0 { break }
+            if utf16 {
+                let wholeBytes = count / 2 * 2
+                guard wholeBytes > 0 else { break }
+                let low = encoding == .utf16LittleEndian ? 0 : 1
+                for index in stride(from: 0, to: wholeBytes, by: 2)
+                    where buffer[index + low] == 0x0a && buffer[index + 1 - low] == 0 {
+                    current += 1
+                    if current == line { return offset + UInt64(index + 2) }
+                }
+                offset += UInt64(wholeBytes)
+                continue
+            }
             var scan = UnsafeMutableRawPointer(buffer)
             let end = UnsafeMutableRawPointer(buffer.advanced(by: count))
             while scan < end, let hit = Darwin.memchr(scan, 0x0a, end - scan) {
@@ -449,36 +518,36 @@ public final class PagedFileReader: @unchecked Sendable {
             if index.isMultiple(of: 2) { even += 1 } else { odd += 1 }
         }
         // A non-ASCII scalar (including an emoji's low surrogate) can itself
-        // have a zero low byte. Require a clear bias, not perfect alternation.
+        // have a zero low byte. Three aligned high zeros and one low zero
+        // are enough for short assignments like "A=Ā\n" or "A=😀\n".
         let minimum = max(2, sample.count / 4 + 1)
-        if even >= minimum && even >= 4 * odd { return .utf16BigEndian }
-        if odd >= minimum && odd >= 4 * even { return .utf16LittleEndian }
+        if even >= minimum && even >= 3 * odd { return .utf16BigEndian }
+        if odd >= minimum && odd >= 3 * even { return .utf16LittleEndian }
         return nil
     }
 
-    public static func decode(_ data: Data, encoding: InspectorTextEncoding? = nil) -> (text: String, encoding: InspectorTextEncoding) {
+    public static func decode(_ data: Data, encoding: InspectorTextEncoding? = nil,
+                              atFileStart: Bool = true) -> (text: String, encoding: InspectorTextEncoding) {
         let detected: InspectorTextEncoding
         if let encoding { detected = encoding }
         else if data.starts(with: [0xef, 0xbb, 0xbf]) { detected = .utf8 }
         else if let utf16 = utf16Encoding(in: data) { detected = utf16 }
         else if String(data: data, encoding: .utf8) != nil { detected = .utf8 }
         else { detected = .windowsCP1252 }
-        let bomLength: Int
-        if detected == .utf8 && data.starts(with: [0xef, 0xbb, 0xbf]) { bomLength = 3 }
-        else if (detected == .utf16LittleEndian && data.starts(with: [0xff, 0xfe])) || (detected == .utf16BigEndian && data.starts(with: [0xfe, 0xff])) { bomLength = 2 }
-        else { bomLength = 0 }
-        let payload = bomLength > 0 ? data.dropFirst(bomLength) : data[...]
-        let enc: String.Encoding
-        switch detected {
-        case .utf8: enc = .utf8
-        case .windowsCP1252: enc = .windowsCP1252
-        case .isoLatin1: enc = .isoLatin1
-        case .utf16LittleEndian: enc = .utf16LittleEndian
-        case .utf16BigEndian: enc = .utf16BigEndian
-        case .windowsCP1250: enc = .windowsCP1250
-        case .macRoman: enc = .macOSRoman
+        // Foundation can drop a leading U+FEFF even with an explicit byte
+        // order. Only the very first marker in the file is a BOM.
+        let mark = TextDocumentFormat.byteOrderMark(for: detected)
+        var payload = data[...]
+        var markers = 0
+        if !mark.isEmpty {
+            while payload.starts(with: mark) {
+                markers += 1
+                payload = payload.dropFirst(mark.count)
+            }
         }
-        return (String(data: Data(payload), encoding: enc) ?? String(decoding: payload, as: UTF8.self), detected)
+        let text = String(data: payload, encoding: detected.foundationEncoding) ?? String(decoding: payload, as: UTF8.self)
+        let retained = atFileStart ? max(0, markers - 1) : markers
+        return (retained == 0 ? text : String(repeating: "\u{feff}", count: retained) + text, detected)
     }
 
     public static func formatHexRow(_ data: Data, offset: UInt64) -> String {

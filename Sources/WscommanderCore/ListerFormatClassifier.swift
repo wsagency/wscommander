@@ -28,7 +28,9 @@ public enum ListerFormatClassifier {
     }
 
     private static let textNames = FileNamePattern.Matcher(patterns:
-        ".env;.env.*;.npmrc;.eslintrc;.zshrc;.bashrc;.bash_profile;.profile;.gitignore;.gitattributes;.gitconfig;.editorconfig;Dockerfile*;Makefile*;GNUmakefile;Jenkinsfile;Procfile;*.conf.j2;*.tfstate;*.log.?;*.sql.bak")
+        ".env;.env.*;.npmrc;.eslintrc;.zshrc;.bashrc;.bash_profile;.profile;.gitignore;.gitattributes;.gitconfig;.editorconfig;GNUmakefile;Jenkinsfile;Procfile;*.conf.j2;*.tfstate;*.log.?;*.sql.bak")
+
+    private static let projectNames = FileNamePattern.Matcher(patterns: "Dockerfile*;Makefile*")
 
     public static func mode(for url: URL, prefix: Data? = nil, forceText: Bool = false) -> ListerFormat {
         guard let prefix else { return forceText ? .text : namedFormat(url) ?? .hex }
@@ -67,7 +69,7 @@ public enum ListerFormatClassifier {
             if type.conforms(to: .text) { return .text }
         }
 
-        return nil
+        return projectNames.matches(url.lastPathComponent) ? .text : nil
     }
 
     /// The mode the Lister uses instead of `mode` when an automation client chose the file or
@@ -92,7 +94,7 @@ public enum ListerFormatClassifier {
         [0x7f, 0x45, 0x4c, 0x46], // ELF
         [0x50, 0x4b, 3, 4], [0x50, 0x4b, 5, 6], [0x50, 0x4b, 7, 8], // ZIP
         [0x1f, 0x8b], [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c], [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0],
-        Array("Rar!\r\n\u{1a}\u{7}".utf8), Array("BZh".utf8),
+        Array("Rar!\r\n\u{1a}\u{7}".utf8),
         Array("SQLite format 3\0".utf8), Array("bplist00".utf8)
     ]
 
@@ -102,6 +104,12 @@ public enum ListerFormatClassifier {
             || data.starts(with: "GIF89a".utf8)
             || (data.starts(with: "RIFF".utf8) && data.dropFirst(8).starts(with: "WEBP".utf8)) { return .image }
         if data.starts(with: "%PDF-".utf8) { return .preview }
+        // A bzip2 stream starts with its block size and either a block or end marker.
+        if data.starts(with: "BZh".utf8), let size = data.dropFirst(3).first, (0x31...0x39).contains(size) {
+            let stream = data.dropFirst(4)
+            if stream.starts(with: [0x31, 0x41, 0x59, 0x26, 0x53, 0x59])
+                || stream.starts(with: [0x17, 0x72, 0x45, 0x38, 0x50, 0x90]) { return .hex }
+        }
         if binarySignatures.contains(where: { data.starts(with: $0) }) { return .hex }
         return nil
     }
@@ -118,17 +126,30 @@ public enum ListerFormatClassifier {
             if encoding == nil && payload.contains(0) { throw TextDocumentError.binaryContent }
             throw TextDocumentError.undecodable(decoded.encoding)
         }
-        guard !decoded.text.utf16.contains(0) else { throw TextDocumentError.binaryContent }
+        // Check every scalar, once. Local density catches binary sections even after
+        // a long printable header. Allow isolated escape codes in otherwise normal logs.
+        let blockSize = 4096
         var controls = 0, count = 0
-        for scalar in decoded.text.unicodeScalars.prefix(4096) {
+        var hasFullBlock = false
+        for scalar in decoded.text.unicodeScalars {
             count += 1
             switch scalar.value {
-            case 0...8, 11, 12, 14...31, 127...159: controls += 1
+            case 0: throw TextDocumentError.binaryContent
+            case 1...8, 11, 12, 14...31, 127...159:
+                controls += 1
+                if controls > blockSize / 10 { throw TextDocumentError.binaryContent }
             default: break
             }
+            if count == blockSize {
+                hasFullBlock = true
+                count = 0
+                controls = 0
+            }
         }
-        // Allow occasional escape codes in short logs, but reject dense control data.
-        if controls > max(3, count / 10) || controls * 3 > count { throw TextDocumentError.binaryContent }
+        // A single escape at the end of a full block shouldn't make the file binary.
+        if controls > max(3, count / 10) || (!hasFullBlock && controls * 3 > count) {
+            throw TextDocumentError.binaryContent
+        }
         return decoded
     }
 }

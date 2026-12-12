@@ -1898,13 +1898,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                                        fontSize: CGFloat(viewSettings.inspectorFontSize),
                                                        markdownImagePolicy: viewSettings.markdownImagePolicy,
                                                        syntaxHighlightingEnabled: viewSettings.syntaxHighlightingEnabled,
+                                                       prefersText: { [weak self] url in
+                                                           self?.settingsCoordinator.settings.viewerEditorTerminal.prefersText(for: url) == true
+                                                       },
                                                        initialFormat: format,
                                                        selectionIsFromAutomation: !request.allowsExternal,
                                                        onAutomaticRenderFailure: onAutomaticRenderFailure)
             fileInspectorWindowController = controller
-        }
-        controller.prefersText = { [weak self] url in
-            self?.settingsCoordinator.settings.viewerEditorTerminal.prefersText(for: url) == true
         }
         controller.onViewSettingsChanged = { [weak self, weak pane = request.pane] wordWrap, fontSize in
             guard let self else { return }

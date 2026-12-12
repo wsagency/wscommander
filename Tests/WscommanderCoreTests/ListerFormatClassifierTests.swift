@@ -123,8 +123,54 @@ final class ListerFormatClassifierTests: XCTestCase {
         }
     }
 
+    func testBinaryControlsAfterPrintableBlocksOverrideText() throws {
+        let url = URL(fileURLWithPath: "/project/.env")
+        for (padding, controls) in [(4096, 8192), (60_000, 2048), (524_288, 1024)] {
+            let bytes = Data(repeating: 65, count: padding) + Data(repeating: 1, count: controls)
+            XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: bytes), .hex)
+            XCTAssertThrowsError(try TextDocumentCodec.decode(bytes)) { error in
+                XCTAssertEqual(error as? TextDocumentError, .binaryContent)
+            }
+        }
+        let text = String(repeating: "č🐱\t\n", count: 2048) + "\u{1b}"
+        XCTAssertEqual(try TextDocumentCodec.decode(Data(text.utf8)).text, text)
+    }
+
+    func testShortBOMLessUTF16WithZeroLowBytesAndCorruption() throws {
+        let url = URL(fileURLWithPath: "/project/.env")
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+            for source in ["A=😀\n", "A=Ā\n"] {
+                let bytes = try XCTUnwrap(source.data(using: encoding))
+                XCTAssertEqual(ListerFormatClassifier.classify(url, prefix: bytes).text, source)
+                let document = try TextDocumentCodec.decode(bytes)
+                XCTAssertEqual(document.text, source)
+                XCTAssertEqual(try TextDocumentCodec.encode(source, format: document.format), bytes)
+                for corrupt in [bytes.dropLast(), bytes + Data([0, 0])] {
+                    XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: corrupt), .hex)
+                    XCTAssertThrowsError(try TextDocumentCodec.decode(corrupt))
+                }
+            }
+        }
+    }
+
+    func testBzipRequiresBlockSizeAndStreamMarker() throws {
+        let url = URL(fileURLWithPath: "/project/.env")
+        for value in ["BZh=1", "BZh9=2", "BZh0314159", "BZh9file"] {
+            let bytes = Data(value.utf8)
+            XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: bytes), .text)
+            XCTAssertEqual(try TextDocumentCodec.decode(bytes).text, value)
+        }
+        for marker in [Data([0x31, 0x41, 0x59, 0x26, 0x53, 0x59]), Data([0x17, 0x72, 0x45, 0x38, 0x50, 0x90])] {
+            let bytes = Data("BZh9".utf8) + marker
+            XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: bytes), .hex)
+            XCTAssertThrowsError(try TextDocumentCodec.decode(bytes))
+        }
+    }
+
     func testOrdinaryMediaKeepsItsRendererUnlessTextIsRequested() {
         for (name, bytes, mode) in [("photo.gif", Data("GIF87a".utf8), ListerFormat.image),
+                                    ("Dockerfile.png", Data([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]), .image),
+                                    ("Makefile.pdf", Data("%PDF-1.6".utf8), .preview),
                                     ("file.pdf", Data("%PDF-1.6".utf8), .preview),
                                     ("slides.pptx", Data([0x50, 0x4b, 3, 4]), .preview),
                                     ("track.wav", Data("RIFF\0\0\0\0WAVE".utf8), .preview)] {

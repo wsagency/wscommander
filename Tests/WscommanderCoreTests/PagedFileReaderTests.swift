@@ -22,6 +22,76 @@ final class PagedFileReaderTests: XCTestCase {
         XCTAssertEqual(try reader.find("cross-page-marker", from: 1024 * 1024 + 100, backwards: true, encoding: .utf8, chunkSize: 16), 1024 * 1024 - 8)
     }
 
+    func testTextPagesMeetAtScalarBoundariesInBothDirections() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = "abc😀č€🙂xy\u{feff}ÁĀ\nend"
+        for (encoding, foundation) in [(InspectorTextEncoding.utf8, String.Encoding.utf8),
+                                      (.utf16LittleEndian, .utf16LittleEndian), (.utf16BigEndian, .utf16BigEndian)] {
+            let bytes = try XCTUnwrap(source.data(using: foundation))
+            try bytes.write(to: url)
+            let reader = try PagedFileReader(url: url)
+            for size in 4...18 {
+                let offsets = Array(stride(from: 0, to: bytes.count, by: size))
+                var expectedStart: UInt64 = 0
+                var joined = ""
+                for offset in offsets {
+                    let page = try reader.readTextPage(at: UInt64(offset), pageSize: size, encoding: encoding)
+                    XCTAssertEqual(page.offset, expectedStart)
+                    expectedStart += UInt64(page.data.count)
+                    joined += PagedFileReader.decode(page.data, encoding: encoding, atFileStart: page.offset == 0).text
+                }
+                XCTAssertEqual(expectedStart, reader.fileSize)
+                XCTAssertEqual(joined, source, "encoding \(encoding) size \(size)")
+                var reversed = ""
+                for offset in offsets.reversed() {
+                    let page = try reader.readTextPage(at: UInt64(offset), pageSize: size, encoding: encoding)
+                    reversed = PagedFileReader.decode(page.data, encoding: encoding, atFileStart: page.offset == 0).text + reversed
+                }
+                XCTAssertEqual(reversed, source)
+            }
+        }
+    }
+
+    func testTextPageNavigationInsideScalarAndAtMalformedEOF() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        for (encoding, foundation) in [(InspectorTextEncoding.utf8, String.Encoding.utf8),
+                                      (.utf16LittleEndian, .utf16LittleEndian), (.utf16BigEndian, .utf16BigEndian)] {
+            let prefix = try XCTUnwrap("abc".data(using: foundation))
+            let suffix = try XCTUnwrap("🙂end".data(using: foundation))
+            try (prefix + suffix).write(to: url)
+            let reader = try PagedFileReader(url: url)
+            for delta in 0...3 {
+                let page = try reader.readTextPage(at: UInt64(prefix.count + delta), encoding: encoding)
+                XCTAssertEqual(page.offset, UInt64(prefix.count))
+                XCTAssertEqual(page.data, suffix)
+                let automatic = try reader.readTextPage(at: UInt64(prefix.count + delta))
+                XCTAssertEqual(automatic.offset, page.offset)
+                XCTAssertEqual(automatic.data, page.data)
+            }
+            let incomplete = prefix + suffix.prefix(3)
+            try incomplete.write(to: url)
+            let truncated = try PagedFileReader(url: url)
+            XCTAssertEqual(try truncated.readTextPage(at: 0, encoding: encoding).data, incomplete)
+        }
+    }
+
+    func testGoToLineInUTF16IgnoresUnrelatedLineFeedBytes() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        for (encoding, foundation) in [(InspectorTextEncoding.utf16LittleEndian, String.Encoding.utf16LittleEndian),
+                                      (.utf16BigEndian, .utf16BigEndian)] {
+            let line = "Ċ😀\u{0a01}\r\n"
+            let bytes = try XCTUnwrap((line + "second").data(using: foundation))
+            try bytes.write(to: url)
+            let reader = try PagedFileReader(url: url)
+            let offset = try reader.offset(forLine: 2, chunkSize: 5, encoding: encoding)
+            let page = try reader.readTextPage(at: offset, encoding: encoding)
+            XCTAssertEqual(PagedFileReader.decode(page.data, encoding: encoding).text, "second")
+        }
+    }
+
     func testDecodesAutomaticAndSelectedEncodings() {
         let utf16 = Data([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00])
         XCTAssertEqual(PagedFileReader.decode(utf16).text, "Hi")

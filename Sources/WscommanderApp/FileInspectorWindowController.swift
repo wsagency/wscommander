@@ -38,7 +38,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private let hexTable = ListerHexTableView()
     private var inspection: ListerFile?
     private var pagedReader: PagedFileReader? { inspection?.reader }
-    var prefersText: ((URL) -> Bool)?
+    private let prefersText: ((URL) -> Bool)?
     private var initialFormat: ListerFormat?
     private var manualFormat: ListerFormat?
     private var explicitFormat: ListerFormat? { manualFormat ?? initialFormat }
@@ -91,11 +91,13 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
          wordWrap: Bool = true, fontSize: CGFloat = 12,
          markdownImagePolicy: MarkdownImagePolicy = .all,
          syntaxHighlightingEnabled: Bool = true,
+         prefersText: ((URL) -> Bool)? = nil,
          initialFormat: ListerFormat? = nil, selectionIsFromAutomation: Bool = false,
          onAutomaticRenderFailure: ((URL) -> Bool)? = nil,
          onViewSettingsChanged: ((Bool, CGFloat) -> Void)? = nil) {
         self.url = url.standardizedFileURL
         self.commandDispatcher = commandDispatcher
+        self.prefersText = prefersText
         self.wordWrap = wordWrap
         self.fontSize = max(6, min(48, fontSize))
         self.markdownImagePolicy = markdownImagePolicy
@@ -446,6 +448,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         fileInfo.stringValue = fileSummary
         switch format {
         case .text:
+            currentOffset = 0
+            selectedSearchRange = nil
             onAutomaticRenderFailure = nil
             showDocument(textView, horizontal: !wordWrap)
             applyTextContent(file.text)
@@ -738,7 +742,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let digits = isHex ? String(raw.dropFirst(2)) : raw
         guard let offset = UInt64(digits, radix: isHex ? 16 : 10) else { return false }
         if !canAdjustInspectorFont { setInspectorMode(0) }
-        currentOffset = min(offset, pagedReader?.fileSize ?? offset)
+        currentOffset = navigationOffset(offset)
         selectedSearchRange = nil
         fileInfo.stringValue = String(localized: "Byte offset \(currentOffset)", comment: "Lister status after navigating to a byte offset.")
         loadPage(at: currentOffset)
@@ -841,10 +845,26 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         resetHash()
         reloadPreviewOptions()
     }
-    func loadNextInspectorPage() { loadPage(at: currentOffset &+ UInt64(PagedFileReader.defaultPageSize)) }
+    private var pageSize: Int {
+        displayedFormat == .text ? (inspection?.prefixLimit ?? PagedFileReader.defaultPageSize) : PagedFileReader.defaultPageSize
+    }
+
+    private func navigationOffset(_ requested: UInt64) -> UInt64 {
+        guard let size = pagedReader?.fileSize, requested >= size else { return requested }
+        guard size > 0 else { return 0 }
+        return (size - 1) / UInt64(pageSize) * UInt64(pageSize)
+    }
+
+    // Keep the nominal offset for symmetric page steps. The reader aligns both
+    // endpoints to complete scalars, including a split at the initial prefix.
+    func loadNextInspectorPage() {
+        guard let reader = pagedReader, currentOffset < reader.fileSize,
+              reader.fileSize - currentOffset > UInt64(pageSize) else { return }
+        loadPage(at: currentOffset + UInt64(pageSize))
+    }
     func loadPreviousInspectorPage() {
-        let pageSize = UInt64(PagedFileReader.defaultPageSize)
-        loadPage(at: currentOffset > pageSize ? currentOffset - pageSize : 0)
+        guard currentOffset > 0 else { return }
+        loadPage(at: currentOffset - min(currentOffset, UInt64(pageSize)))
     }
 
     private func moveSibling(_ delta: Int) {
@@ -915,17 +935,18 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let generation = UUID()
         pageGeneration = generation
         guard let reader = pagedReader else { return }
+        let encoding = inspection?.encoding
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let target = UInt64(raw).flatMap { $0 > 0 ? $0 : nil }
-                let offset = try target.map { try reader.offset(forLine: $0) }
+                let offset = try target.map { try reader.offset(forLine: $0, encoding: encoding) }
                 await MainActor.run {
                     guard let self, self.pageGeneration == generation else { return }
                     guard let offset else {
                         self.fileInfo.stringValue = String(localized: "Invalid line number or byte offset.", comment: "Lister status for invalid Go To input.")
                         return
                     }
-                    self.currentOffset = min(offset, reader.fileSize)
+                    self.currentOffset = self.navigationOffset(offset)
                     self.selectedSearchRange = nil
                     self.loadPage(at: self.currentOffset)
                 }
@@ -955,7 +976,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let sensitive = caseSensitive
         let words = wholeWords
         let regex = regularExpression
-        let encoding = selectedEncoding
+        let encoding = inspection?.encoding ?? selectedEncoding
         let backwardsSearch = backwards
         let generation = findGeneration
         fileInfo.stringValue = String(localized: "Searching…", comment: "Lister status while searching file contents.")
@@ -1025,6 +1046,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         pageGeneration = generation
         let encoding = inspection?.encoding
         let hex = modeChoice.selectedSegment == 1
+        let pageSize = self.pageSize
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 if hex {
@@ -1039,27 +1061,29 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                         }
                     }
                 } else {
-                    let data = try reader.readPage(at: offset)
-                    let decoded = PagedFileReader.decode(data, encoding: encoding)
-                    let selectionText: String?
-                    if let matchRange, matchRange.lowerBound >= offset {
-                        let relativeStart = Int(matchRange.lowerBound - offset)
-                        let length = Int(matchRange.upperBound - matchRange.lowerBound)
-                        if relativeStart + length <= data.count {
-                            selectionText = PagedFileReader.decode(Data(data[relativeStart..<(relativeStart + length)]), encoding: decoded.encoding).text
-                        } else { selectionText = nil }
-                    } else { selectionText = nil }
+                    let page = try reader.readTextPage(at: offset, pageSize: pageSize, encoding: encoding)
+                    let decoded = PagedFileReader.decode(page.data, encoding: encoding, atFileStart: page.offset == 0)
+                    let selection: NSRange?
+                    if let matchRange, matchRange.lowerBound >= page.offset,
+                       matchRange.upperBound - page.offset <= page.data.count {
+                        let start = Int(matchRange.lowerBound - page.offset)
+                        let end = Int(matchRange.upperBound - page.offset)
+                        let before = PagedFileReader.decode(page.data.prefix(start), encoding: decoded.encoding,
+                                                            atFileStart: page.offset == 0).text
+                        let match = PagedFileReader.decode(page.data[start..<end], encoding: decoded.encoding,
+                                                           atFileStart: matchRange.lowerBound == 0).text
+                        selection = NSRange(location: before.utf16.count, length: match.utf16.count)
+                    } else { selection = nil }
                     await MainActor.run {
                         guard let self, self.pageGeneration == generation else { return }
                         self.currentOffset = offset
                         self.selectedSearchRange = matchRange
                         let pageText = decoded.text.replacingOccurrences(of: "\0", with: "\u{FFFD}")
                         self.applyTextContent(pageText)
-                        if let selectionText {
-                            let selection = NSRange(location: 0, length: selectionText.utf16.count)
-                            self.textView.setSelectedRange(selection)
-                            self.textView.scrollRangeToVisible(selection)
-                        }
+                        let range = selection.flatMap { NSMaxRange($0) <= pageText.utf16.count ? $0 : nil }
+                            ?? NSRange(location: 0, length: 0)
+                        self.textView.setSelectedRange(range)
+                        self.textView.scrollRangeToVisible(range)
                     }
                 }
             } catch { }
@@ -1154,6 +1178,7 @@ private struct ListerFile: Sendable {
     let reader: PagedFileReader
     let format: ListerFormat
     let bytesRead: UInt64
+    let prefixLimit: Int
     let text: String
     let encoding: InspectorTextEncoding
     let decodesAsText: Bool
@@ -1161,8 +1186,8 @@ private struct ListerFile: Sendable {
     init(url: URL, prefixLimit: Int, fallback: InspectorTextEncoding?, forceText: Bool) throws {
         try Task.checkCancellation()
         reader = try PagedFileReader(url: url)
-        let prefix = try reader.read(offset: 0, count: prefixLimit)
-        let data = try Self.trimIncompleteScalar(prefix, reader: reader)
+        self.prefixLimit = prefixLimit
+        let data = try reader.readTextPage(at: 0, pageSize: prefixLimit).data
         bytesRead = UInt64(data.count)
         let result = ListerFormatClassifier.classify(url, prefix: data, forceText: forceText,
                                                       encoding: Self.preferredEncoding(for: data, fallback: fallback))
@@ -1171,37 +1196,6 @@ private struct ListerFile: Sendable {
         encoding = result.encoding ?? .utf8
         // Text mode remains available as an explicit, read-only escape hatch.
         text = result.text ?? String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\0", with: "�")
-    }
-
-    /// Skip a scalar the prefix cuts short, after verifying the rest of its bytes on disk.
-    /// A lookahead of at most three bytes distinguishes this from an invalid UTF-8 sequence.
-    private static func trimIncompleteScalar(_ prefix: Data, reader: PagedFileReader) throws -> Data {
-        guard prefix.count < reader.fileSize, !prefix.isEmpty else { return prefix }
-        if let encoding = PagedFileReader.utf16Encoding(in: prefix) {
-            // The selectable prefix sizes are even, but a surrogate pair can straddle the boundary.
-            let last = encoding == .utf16LittleEndian ? prefix.last! : prefix[prefix.endIndex - 2]
-            guard (0xd8...0xdb).contains(last) else { return prefix }
-            let next = try reader.read(offset: UInt64(prefix.count), count: 2)
-            guard next.count == 2, (0xdc...0xdf).contains(encoding == .utf16LittleEndian ? next[1] : next[0]) else { return prefix }
-            return prefix.dropLast(2)
-        }
-        var lead = prefix.index(before: prefix.endIndex)
-        while lead > prefix.startIndex, prefix.endIndex - lead < 4, prefix[lead] & 0xc0 == 0x80 {
-            lead -= 1
-        }
-        let scalarLength: Int
-        switch prefix[lead] {
-        case 0xc2...0xdf: scalarLength = 2
-        case 0xe0...0xef: scalarLength = 3
-        case 0xf0...0xf4: scalarLength = 4
-        default: return prefix
-        }
-        let needed = scalarLength - (prefix.endIndex - lead)
-        guard needed > 0 else { return prefix }
-        let remainder = try reader.read(offset: UInt64(prefix.count), count: needed)
-        guard remainder.count == needed,
-              String(data: prefix.suffix(from: lead) + remainder, encoding: .utf8) != nil else { return prefix }
-        return prefix.prefix(upTo: lead)
     }
 
     static func preferredEncoding(for data: Data, fallback: InspectorTextEncoding?) -> InspectorTextEncoding? {

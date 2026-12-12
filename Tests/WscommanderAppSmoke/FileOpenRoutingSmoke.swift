@@ -74,6 +74,28 @@ enum FileOpenRoutingSmoke {
             table.keyDown(with: event)
         }
 
+        // A newly constructed inspector must honor patterns before its first render,
+        // including a file staged asynchronously from an archive.
+        let stagedArchive = directory.appendingPathComponent("source.zip")
+        _ = try ZipArchiveWriter.create(from: [html], at: stagedArchive)
+        try update { $0 = ViewerEditorTerminalSettings(viewAsTextPatterns: "*.html") }
+        try navigate(left, .archive(archiveURL: stagedArchive, innerPath: ""))
+        try select(html.lastPathComponent)
+        try check(app.fileInspectorWindowController == nil, "The staged HTML fixture must be the first inspector request.")
+        try check(dispatcher.invoke("file.inspect"), "F3 was unavailable for staged HTML.")
+        var sawWeb = false
+        try wait("first staged HTML as source without Web") {
+            guard let content = app.fileInspectorWindowController?.window?.contentView else { return false }
+            let web: NSView? = find("inspector-web-view", in: content)
+            let mode: NSSegmentedControl? = find("inspector-mode", in: content)
+            sawWeb = sawWeb || web != nil || mode?.selectedSegment == 4
+            let source: NSTextView? = find("inspector-text-view", in: content)
+            return mode?.selectedSegment == 0 && source?.string == htmlSource
+        }
+        try check(!sawWeb, "Staged HTML entered Web before applying the text pattern.")
+        closeLister()
+        print("SMOKE ASSERT PASS: the first staged HTML request uses the text pattern before rendering")
+
         try update { $0 = ViewerEditorTerminalSettings() }
         try navigate(left, .local(directory))
         try select(text.lastPathComponent)
