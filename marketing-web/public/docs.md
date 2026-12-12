@@ -242,6 +242,16 @@ Open a different local folder or mounted share in each pane. Choose **Commands >
 
 > **Warning:** Replacements and removals start unchecked. Previous files move to `.wscommander-versions` under the affected root. Press Shift+Cmd+. in Finder to see them. To limit retention, save **Max versions** or **Max days** in a profile. Review the expired count on a later preview and select **Trash expired versions** to move them to the Trash.
 
+#### Schedule a saved sync or watch for changes
+
+Save a profile with a unique name while both folders are available. Open it from **Commands > Saved sync profiles**. Automatic sync starts off. It copies new files and folders only.
+
+- Choose **Every (minutes)** and enter 1–1440 minutes, or choose **Daily at** and enter a local time such as `09:15`. Your LaunchAgent runs while you are logged in, even after you quit WS Commander.
+- Select **Watch folders** and set **Delay in seconds** to 1–3600. Keep WS Commander open. Changes under either folder and reconnecting a matching volume trigger a fresh comparison after the delay. Some network shares do not send file events. Use a schedule for those shares.
+- Choose **Apply schedule and watch**, check the paths and select **Allow automatic sync**. Allow notifications in macOS to receive failure alerts. The private log is `~/Library/Application Support/Wscommander/Sync/runs.log`.
+- To disable both triggers, choose **Off**, clear **Watch folders** and choose **Apply schedule and watch**. Do this before editing the profile or moving the app. You can turn them off even when a drive is disconnected.
+- If a run stops for review, choose **Preview**. Resolve conflicts, replacements, renames and removals manually. Automatic runs never prune versions. If a folder or volume has a different identity, check the mount and create a new profile.
+
 ### Smart App Uninstaller & Safe Cleaner
 
 Reviewable macOS app leftover cleanup and cache/build artifact Trash purge
@@ -291,6 +301,18 @@ Run `wsc guard` to install rules that make AI coding assistants send deletions, 
 ```bash
 wsc guard install claude-code --dry-run
 wsc guard install codex --dry-run
+```
+
+#### Run a saved sync from Terminal
+
+Save a uniquely named local or mounted profile in **Commands > Synchronize Directories…** while both folders are available. Use the exact name with `wsc sync --profile`. The command runs without opening a window. It needs no MCP connection or schedule.
+
+- The command adds new items. A replacement, removal, rename, type mismatch or conflict stops the plan for manual review.
+- Exit status `0` means success, `1` means the run stopped and `2` means invalid arguments. Check `~/Library/Application Support/Wscommander/Sync/runs.log` for the time, profile ID, trigger and result.
+- To open a folder named `sync`, use `wsc ./sync`.
+
+```bash
+wsc sync --profile "Photo archive"
 ```
 
 ### Keyboard Shortcuts Reference

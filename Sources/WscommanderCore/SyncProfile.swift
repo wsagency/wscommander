@@ -61,9 +61,10 @@ public struct SyncProfileStore: Sendable {
     private struct Document: Codable {
         var schema = 1
         let profile: SyncProfile
+        var pins: [SyncRootPin]?
     }
 
-    private func url(_ id: UUID) -> URL {
+    func url(_ id: UUID) -> URL {
         directory.appendingPathComponent(id.uuidString + ".wscommander-sync")
     }
 
@@ -84,8 +85,16 @@ public struct SyncProfileStore: Sendable {
         try profile.validate()
         guard !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !overlapsRoots(profile) else { throw SyncFailure.invalidProfile }
-        try prepare()
-        try JSONEncoder().encode(Document(profile: profile)).write(to: url(profile.id), options: .atomic)
+        let lock = try acquireLock()
+        defer { close(lock) }
+        let document = Document(profile: profile, pins: try? SyncRootPin.capture(profile))
+        try JSONEncoder().encode(document).write(to: url(profile.id), options: .atomic)
+    }
+
+    func savedPins(_ profile: SyncProfile) throws -> [SyncRootPin]? {
+        let document = try JSONDecoder().decode(Document.self, from: Data(contentsOf: url(profile.id)))
+        guard document.schema == 1, document.profile == profile else { throw SyncFailure.invalidProfile }
+        return document.pins
     }
 
     func overlapsRoots(_ profile: SyncProfile) -> Bool {

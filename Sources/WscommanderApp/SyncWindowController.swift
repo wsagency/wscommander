@@ -36,24 +36,33 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private let cancel = NSButton()
     private let prune = NSButton(checkboxWithTitle: String(localized: "Trash expired versions"), target: nil, action: nil)
 
-    static func open(left: URL, right: URL, store: SyncProfileStore, refresh: @escaping () -> Void) {
-        let controller = SyncWindowController(left: left, right: right, store: store, refresh: refresh)
+    private let schedule = NSPopUpButton()
+    private let when = NSTextField()
+    private let watch = NSButton(checkboxWithTitle: String(localized: "Watch folders"), target: nil, action: nil)
+    private let delay = NSTextField()
+    private let saveSchedule = NSButton()
+    typealias Configure = (SyncProfileStore, SyncProfile, SyncSchedule, Int?) async throws -> Void
+    var configureAutomation: Configure = SyncServices.configure
+    var confirmAutomation: (NSAlert) -> Bool = { $0.runModal() == .alertSecondButtonReturn }
+
+    static func open(left: URL, right: URL, store: SyncProfileStore, profileID: UUID? = nil, refresh: @escaping () -> Void) {
+        let controller = SyncWindowController(left: left, right: right, store: store, profileID: profileID, refresh: refresh)
         retained.append(controller)
         controller.showWindow(nil)
     }
 
-    init(left: URL, right: URL, store: SyncProfileStore, refresh: @escaping () -> Void) {
+    init(left: URL, right: URL, store: SyncProfileStore, profileID: UUID? = nil, refresh: @escaping () -> Void) {
         self.store = store
         self.refresh = refresh
         currentPanes = SyncProfile(name: "", left: left, right: right)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 660),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 710),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: window)
         window.title = String(localized: "Synchronize Directories")
-        window.minSize = NSSize(width: 940, height: 580)
+        window.minSize = NSSize(width: 940, height: 620)
         window.delegate = self
         configure(window)
-        loadProfiles()
+        loadProfiles(select: profileID)
         window.center()
     }
 
@@ -147,6 +156,22 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         let keep = String(localized: "Max versions"), age = String(localized: "Max days")
         row(label(keep), field(versions, keep, 85), label(age), field(days, age, 85),
             label(String(localized: "Blank limits keep all versions in .wscommander-versions.")))
+        let scheduleLabel = String(localized: "Schedule")
+        let delayLabel = String(localized: "Delay in seconds")
+        schedule.addItems(withTitles: [String(localized: "Off"), String(localized: "Every (minutes)"), String(localized: "Daily at")])
+        setup(schedule, scheduleLabel, #selector(updateAutomation))
+        schedule.setAccessibilityIdentifier("sync-schedule")
+        when.setAccessibilityIdentifier("sync-time")
+        delay.setAccessibilityIdentifier("sync-delay")
+        watch.setAccessibilityIdentifier("sync-watch")
+        watch.setAccessibilityLabel(watch.title)
+        watch.target = self
+        watch.action = #selector(updateAutomation)
+        controls.append(watch)
+        setup(saveSchedule, String(localized: "Apply schedule and watch"), #selector(applyAutomation))
+        saveSchedule.setAccessibilityIdentifier("sync-apply-schedule")
+        row(label(scheduleLabel), schedule, field(when, String(localized: "Minutes or HH:mm"), 80),
+            watch, label(delayLabel), field(delay, delayLabel, 58), saveSchedule)
         let categories: [SyncCategory] = [.leftOnly, .rightOnly, .conflict, .equal]
         let filterRow = NSStackView()
         for category in categories {
@@ -236,7 +261,69 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
             let rule = p.rules[category] ?? .skip
             popup.selectItem(at: max(0, popup.indexOfItem(withRepresentedObject: rule.rawValue)))
         }
+        let grant = try? store.automation(p.id)
+        switch grant?.schedule ?? .off {
+        case .off: schedule.selectItem(at: 0); when.stringValue = ""
+        case .interval(let minutes): schedule.selectItem(at: 1); when.stringValue = String(minutes)
+        case .daily(let hour, let minute):
+            schedule.selectItem(at: 2)
+            when.stringValue = String(format: "%02d:%02d", hour, minute)
+        }
+        watch.state = grant?.debounce == nil ? .off : .on
+        delay.stringValue = String(grant?.debounce ?? 10)
         invalidate()
+        if let grant, grant.profile != p {
+            status.stringValue = String(localized: "Profile changed. Apply the schedule and watch again to resume.")
+        }
+    }
+
+    @objc private func updateAutomation() {
+        let saved = picker.indexOfSelectedItem > 0 && work == nil
+        for control in [schedule, watch, saveSchedule] { control.isEnabled = saved }
+        when.isEnabled = saved && schedule.indexOfSelectedItem != 0
+        delay.isEnabled = saved && watch.state == .on
+        when.placeholderString = schedule.indexOfSelectedItem == 2 ? "09:00" : "60"
+        updateKeyLoop()
+    }
+
+    @objc private func applyAutomation() {
+        guard work == nil, picker.indexOfSelectedItem > 0 else { return }
+        let profile = selectedProfile
+        let frequency: SyncSchedule
+        switch schedule.indexOfSelectedItem {
+        case 0: frequency = .off
+        case 1:
+            guard let minutes = Int(when.stringValue), (1...1440).contains(minutes) else {
+                failure(SyncRunError.invalidSchedule); return
+            }
+            frequency = .interval(minutes: minutes)
+        default:
+            let parts = when.stringValue.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]),
+                  (0...23).contains(hour), (0...59).contains(minute) else { failure(SyncRunError.invalidSchedule); return }
+            frequency = .daily(hour: hour, minute: minute)
+        }
+        let seconds = watch.state == .on ? Int(delay.stringValue) : nil
+        if watch.state == .on && !(1...3600).contains(seconds ?? 0) { failure(SyncRunError.invalidSchedule); return }
+        if frequency != .off || seconds != nil {
+            guard (try? settings()) == profile else { failure(SyncFailure.missingProfile); return }
+            let alert = NSAlert()
+            alert.messageText = String(localized: "Allow automatic sync?")
+            alert.informativeText = profile.name + "\n" + paths.stringValue + "\n\n" +
+                String(localized: "Only new items are copied. Schedules use a LaunchAgent even when the app is closed. Watching requires the app to stay open.")
+            alert.addButton(withTitle: String(localized: "Cancel"))
+            alert.addButton(withTitle: String(localized: "Allow automatic sync"))
+            guard confirmAutomation(alert) else { return }
+        }
+        busy(true)
+        work = Task {
+            do {
+                try await configureAutomation(store, profile, frequency, seconds)
+                (NSApp.delegate as? AppDelegate)?.syncWatches.reload()
+                busy(false)
+                status.stringValue = String(localized: "Schedule and watch saved.")
+            } catch { busy(false); failure(error) }
+        }
     }
 
     private func settings() throws -> SyncProfile {
@@ -258,7 +345,8 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
         p.maximumVersions = try limit(versions)
         p.maximumDays = try limit(days)
         for (category, popup) in rules {
-            p.rules[category] = (popup.selectedItem?.representedObject as? String).flatMap(SyncRule.init)
+            let choice = (popup.selectedItem?.representedObject as? String).flatMap(SyncRule.init)
+            if choice != .skip || p.rules[category] != nil { p.rules[category] = choice }
         }
         return p
     }
@@ -266,6 +354,10 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
     @objc private func saveProfile() {
         do {
             let p = try settings()
+            if try store.automation(p.id) != nil {
+                status.stringValue = String(localized: "Turn off the schedule and watch before editing this profile.")
+                return
+            }
             try store.save(p)
             if p.id == currentPanes.id { currentPanes = SyncProfile(name: "", left: p.left, right: p.right) }
             loadProfiles(select: p.id)
@@ -275,6 +367,7 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
     func controlTextDidChange(_ obj: Notification) { invalidate() }
     @objc private func invalidate() {
+        updateAutomation()
         custom.isHidden = mode.indexOfSelectedItem != SyncMode.allCases.firstIndex(of: .custom)
         plan = nil
         checked.removeAll()
@@ -411,6 +504,10 @@ final class SyncWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
     private func failure(_ error: Error) {
         switch error {
+        case SyncRunError.invalidSchedule:
+            status.stringValue = String(localized: "Use 1–1440 minutes or a time from 00:00 to 23:59. Set the delay to 1–3600 seconds.")
+        case is SyncRunError:
+            status.stringValue = String(localized: "Could not apply automatic sync. Check the saved profile, folders and LaunchAgents.")
         case SyncFailure.invalidProfile: status.stringValue = String(localized: "Check the profile name, folders and numeric limits.")
         case SyncFailure.unsafeRoots: status.stringValue = String(localized: "Choose separate, unchanged folders outside protected locations.")
         case SyncFailure.missingProfile: status.stringValue = String(localized: "Save this profile before previewing.")

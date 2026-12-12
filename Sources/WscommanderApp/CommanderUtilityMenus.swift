@@ -249,9 +249,7 @@ final class CommanderUtilityMenus: NSObject {
     }
     @objc private func synchronize(_ sender: Any?) {
         guard let left = localDirectory(for: leftPane()), let right = localDirectory(for: rightPane()) else { return }
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Wscommander/Sync", isDirectory: true)
-        SyncWindowController.open(left: left, right: right, store: SyncProfileStore(directory: directory)) { [weak self] in
+        SyncWindowController.open(left: left, right: right, store: SyncServices.store, profileID: sender as? UUID) { [weak self] in
             self?.leftPane().refresh()
             self?.rightPane().refresh()
         }

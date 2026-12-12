@@ -33,7 +33,7 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
         for title in BuiltInCommands.menuOrder {
             let rootItem = NSMenuItem()
             let submenu = NSMenu(title: Self.localizedMenuTitle(title))
-            if title == "Edit" { submenu.delegate = self }
+            if title == "Edit" || title == "Commands" { submenu.delegate = self }
             if title == "Help" { helpMenu = submenu }
             rootItem.submenu = submenu
             mainMenu.addItem(rootItem)
@@ -45,6 +45,24 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
     func menuItem(for id: CommandID) -> NSMenuItem? { menuItems[id]?.first }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if let sync = menuItem(for: "utility.synchronizeDirectories"), sync.menu === menu {
+            let identifier = NSUserInterfaceItemIdentifier("sync-profiles")
+            menu.items.filter { $0.identifier == identifier }.forEach { menu.removeItem($0) }
+            if let profiles = try? SyncServices.store.profiles(), !profiles.isEmpty {
+                let title = String(localized: "Saved sync profiles")
+                let group = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                group.identifier = identifier
+                let submenu = NSMenu(title: title)
+                group.submenu = submenu
+                for profile in profiles {
+                    let item = submenu.addItem(withTitle: profile.name, action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
+                    item.target = dispatcher
+                    item.toolTip = String(localized: "Left") + " " + profile.left.path + "\n" + String(localized: "Right") + " " + profile.right.path
+                    item.representedObject = CommandMenuInvocation(commandID: "utility.synchronizeDirectories", payload: profile.id)
+                }
+                menu.insertItem(group, at: menu.index(of: sync) + 1)
+            }
+        }
         refreshEditBindings(usesText: FocusedTextEditing(in: dispatcher.menuKeyWindow()) != nil)
     }
 

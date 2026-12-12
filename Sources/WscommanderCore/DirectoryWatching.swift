@@ -110,7 +110,10 @@ public final class DirectoryWatchSession: @unchecked Sendable {
 public struct FSEventsDirectoryWatcher: DirectoryWatching {
     private let latency: TimeInterval
 
-    public init(latency: TimeInterval = 0.2) {
+    private let recursiveIgnoringSelf: Bool
+
+    public init(latency: TimeInterval = 0.2, recursiveIgnoringSelf: Bool = false) {
+        self.recursiveIgnoringSelf = recursiveIgnoringSelf
         self.latency = max(latency, 0.01)
     }
 
@@ -150,7 +153,7 @@ public struct FSEventsDirectoryWatcher: DirectoryWatching {
         }
         let controller = FSEventStreamController(
             continuation: pair.continuation,
-            watchedRoots: roots
+            watchedRoots: roots, recursiveIgnoringSelf: recursiveIgnoringSelf
         )
         try controller.start(watching: directory, latency: latency)
         return DirectoryWatchSession(events: pair.stream, controller: controller)
@@ -159,13 +162,15 @@ public struct FSEventsDirectoryWatcher: DirectoryWatching {
 
 private final class FSEventStreamController: @unchecked Sendable {
     private let continuation: AsyncStream<DirectoryChangeBatch>.Continuation
+    fileprivate let recursiveIgnoringSelf: Bool
     fileprivate let watchedRoots: Set<String>
     private let lock = NSLock()
     private var stream: FSEventStreamRef?
     private var started = false
     private var stopped = false
 
-    init(continuation: AsyncStream<DirectoryChangeBatch>.Continuation, watchedRoots: Set<String>) {
+    init(continuation: AsyncStream<DirectoryChangeBatch>.Continuation, watchedRoots: Set<String>, recursiveIgnoringSelf: Bool) {
+        self.recursiveIgnoringSelf = recursiveIgnoringSelf
         self.continuation = continuation
         self.watchedRoots = watchedRoots
     }
@@ -179,7 +184,8 @@ private final class FSEventStreamController: @unchecked Sendable {
             release: nil,
             copyDescription: nil
         )
-        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot)
+        var flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot)
+        if recursiveIgnoringSelf { flags |= FSEventStreamCreateFlags(kFSEventStreamCreateFlagIgnoreSelf) }
         guard let stream = FSEventStreamCreate(
             kCFAllocatorDefault,
             fseventStreamCallback,
@@ -257,7 +263,7 @@ private let fseventStreamCallback: FSEventStreamCallback = { _, clientInfo, numb
             relevantCount += 1
         } else {
             let path = String(cString: pathsPointer[index])
-            if FSEventsDirectoryWatcher.isDirectChildOrSelf(path, ofWatchedRoots: controller.watchedRoots) {
+            if controller.recursiveIgnoringSelf || FSEventsDirectoryWatcher.isDirectChildOrSelf(path, ofWatchedRoots: controller.watchedRoots) {
                 relevantCount += 1
             }
         }

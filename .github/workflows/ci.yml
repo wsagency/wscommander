@@ -103,6 +103,9 @@ jobs:
       - name: CLI launcher tests
         run: sh Tests/wsc/test-wsc.sh
 
+      - name: Headless sync launcher tests
+        run: sh Tests/wsc/test-wsc-sync.sh
+
       - name: MCP dispatcher tests
         run: sh Tests/wsc/test-wsc-mcp.sh
 

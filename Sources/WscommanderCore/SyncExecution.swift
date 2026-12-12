@@ -7,11 +7,15 @@ extension DirectorySync {
     @discardableResult
     public func apply(_ plan: SyncPreview, selecting paths: Set<String>, prune: Bool = false) async throws -> Int {
         try Task.checkCancellation()
-        try plan.store.prepare()
-        let lock = open(plan.store.directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard lock >= 0 else { throw CorePOSIXError(errno) }
+        let lock = try plan.store.acquireLock()
         defer { close(lock) }
-        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw SyncFailure.busy }
+        return try await applyLocked(plan, selecting: paths, prune: prune, validate: {})
+    }
+
+    /// The headless runner takes the same lock before preview to cover the entire run.
+    func applyLocked(_ plan: SyncPreview, selecting paths: Set<String>, prune: Bool,
+                     validate: () throws -> Void) async throws -> Int {
+        try validate()
         let profile = plan.profile
         guard try plan.store.checkpoint(profile).revision == plan.state.revision,
               !plan.store.overlapsRoots(profile) else { throw SyncFailure.changed(profile.name) }
@@ -34,6 +38,7 @@ extension DirectorySync {
 
         func check(_ row: SyncRow) throws {
             try Task.checkCancellation()
+            try validate()
             for (side, root) in roots.enumerated() {
                 guard try SyncStamp.read(root)?.identity == plan.roots[side] else { throw SyncFailure.unsafeRoots }
                 var path = ""
@@ -190,6 +195,7 @@ extension DirectorySync {
             }
         }
         try Task.checkCancellation()
+        try validate()
         state.common = nextCommon
         try persist()
         return completed

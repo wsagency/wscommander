@@ -37,6 +37,18 @@ wsc guard install claude-code --dry-run
 wsc guard install codex --dry-run
 ```
 
+## Run a saved sync from Terminal
+
+Save a uniquely named local or mounted profile in **Commands > Synchronize Directories…** while both folders are available. Use the exact name with `wsc sync --profile`. The command runs without opening a window. It needs no MCP connection or schedule.
+
+- The command adds new items. A replacement, removal, rename, type mismatch or conflict stops the plan for manual review.
+- Exit status `0` means success, `1` means the run stopped and `2` means invalid arguments. Check `~/Library/Application Support/Wscommander/Sync/runs.log` for the time, profile ID, trigger and result.
+- To open a folder named `sync`, use `wsc ./sync`.
+
+```bash
+wsc sync --profile "Photo archive"
+```
+
 ---
 
 Previous: [Smart App Uninstaller & Safe Cleaner](/docs/maintenance.md) · Next: [Keyboard Shortcuts Reference](/docs/keyboard-shortcuts.md) · [All topics](/docs/llms.txt)

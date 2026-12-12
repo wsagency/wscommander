@@ -102,7 +102,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private(set) var functionKeyModeController: FunctionKeyModeController?
     private var appearanceObservation: NSKeyValueObservation?
 
+    let syncWatches = SyncWatchCoordinator()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        syncWatches.reload()
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wscommander", isDirectory: true)
         settingsCoordinator = SettingsCoordinator(url: support.appendingPathComponent("settings.json"))
@@ -336,9 +339,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         functionKeyModeController?.systemDidWake()
     }
     @objc private func workspaceDidMountVolume(_ notification: Notification) {
+        if let url = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL { syncWatches.mounted(url) }
         NetworkVolumeHostCache().record(volumes: NetworkVolumeMounter.mountedVolumes())
     }
     func applicationWillTerminate(_ notification: Notification) {
+        syncWatches.stop()
         automaticUpdateCheckTask?.cancel()
         automaticUpdateCheckTask = nil
         functionKeyModeController?.applicationWillTerminate()

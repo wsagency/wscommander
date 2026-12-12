@@ -20,6 +20,7 @@ private enum SmokePhase: String {
     case paneColumns = "pane-columns"
     case appIntents = "app-intents"
     case helpSystem = "help-system"
+    case syncSchedule = "sync-schedule"
     case settings = "settings"
     case listerSearch = "lister-search"
     case listerFormats = "lister-formats"
@@ -166,7 +167,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|pane-columns|transfer-controls|transfer-destination|transfer-handoff|transfer-sheets|interactive-rename|search|utility-dialogs|app-intents|help-system|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|pane-columns|transfer-controls|transfer-destination|transfer-handoff|transfer-sheets|interactive-rename|search|utility-dialogs|app-intents|help-system|sync-schedule|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -5157,8 +5158,8 @@ private final class AppKitSmoke {
             }
             return
         }
-        if requestedPhase == .helpSystem {
-            recordSmokePhase("help-system")
+        if let phase = requestedPhase, phase == .helpSystem || phase == .syncSchedule {
+            recordSmokePhase(phase.rawValue)
             guard !isRunningHelpSystemSmoke,
                   appDelegate.leftPane != nil, appDelegate.rightPane != nil,
                   appDelegate.leftPane.listingSnapshot.generation > 0,
@@ -5169,16 +5170,17 @@ private final class AppKitSmoke {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
-                    try runHelpSystemSmoke()
+                    if phase == .syncSchedule { try await runSyncScheduleSmoke() }
+                    else { try runHelpSystemSmoke() }
                     finishSmokePhase()
                     succeeded = true
-                    print("SMOKE PHASE PASS: help-system")
+                    print("SMOKE PHASE PASS: \(phase.rawValue)")
                     fflush(stdout)
                     timer.invalidate()
                     utilityModalAutomationTimer?.invalidate()
                     stopApplication()
                 } catch {
-                    fail("Help system smoke failed: \(error.localizedDescription)", timer: timer)
+                    fail("\(phase.rawValue) smoke failed: \(error.localizedDescription)", timer: timer)
                 }
             }
             return
@@ -13778,6 +13780,64 @@ private extension AppKitSmoke {
         }
     }
 
+    private func runSyncScheduleSmoke() async throws {
+        let store = SyncServices.store
+        let profile = SyncProfile(name: "Smoke Schedule", left: leftPath, right: rightPath)
+        try store.save(profile)
+        guard let menu = application.mainMenu?.items.compactMap(\.submenu).first(where: {
+            $0.items.contains { ($0.representedObject as? String) == "utility.synchronizeDirectories" }
+        }) else { throw smokeFailure("Missing Commands menu") }
+        menu.delegate?.menuNeedsUpdate?(menu)
+        guard let item = menu.items.first(where: { $0.identifier?.rawValue == "sync-profiles" })?.submenu?.items.first,
+              item.title == profile.name else { throw smokeFailure("Missing saved profile menu") }
+        appDelegate.commandDispatcher.dispatchMenuItem(item)
+        guard let controller = application.windows.compactMap({ $0.windowController as? SyncWindowController }).first,
+              let content = controller.window?.contentView,
+              let name = findSmokeView("sync-name", in: content) as? NSTextField, name.stringValue == profile.name,
+              let schedule = findSmokeView("sync-schedule", in: content) as? NSPopUpButton,
+              let time = findSmokeView("sync-time", in: content) as? NSTextField,
+              let watch = findSmokeView("sync-watch", in: content) as? NSButton,
+              let delay = findSmokeView("sync-delay", in: content) as? NSTextField,
+              let apply = findSmokeView("sync-apply-schedule", in: content) as? NSButton,
+              schedule.isEnabled, schedule.indexOfSelectedItem == 0, watch.state == .off,
+              !delay.isEnabled, !time.isEnabled else { throw smokeFailure("Automatic sync must start off") }
+        defer { controller.close() }
+        var applied: [(SyncSchedule, Int?)] = []
+        controller.configureAutomation = { _, _, frequency, delay in applied.append((frequency, delay)) }
+        controller.confirmAutomation = { _ in false }
+        schedule.selectItem(at: 2)
+        _ = schedule.sendAction(schedule.action, to: schedule.target)
+        time.stringValue = "09:15"
+        watch.performClick(nil)
+        delay.stringValue = "3"
+        apply.performClick(nil)
+        guard applied.isEmpty, time.isEnabled, delay.isEnabled else { throw smokeFailure("Cancelled schedule was applied") }
+        controller.confirmAutomation = { _ in true }
+        apply.performClick(nil)
+        for _ in 0..<100 where applied.isEmpty { await Task.yield() }
+        guard applied.count == 1, applied[0].0 == .daily(hour: 9, minute: 15), applied[0].1 == 3,
+              try store.automation(profile.id) == nil else { throw smokeFailure("Schedule mock did not receive daily time and delay") }
+
+        let mock = SyncProfileStore(directory: targetPath.appendingPathComponent("mock-watch"))
+        try mock.save(profile)
+        let manager = SyncScheduler(store: mock, agents: targetPath.appendingPathComponent("mock-agents"),
+                                    launcher: targetPath.appendingPathComponent("mock-launcher")) { _ in throw SyncRunError.agent }
+        try manager.configure(profile, schedule: .off, debounce: 3)
+        guard let grant = try mock.automation(profile.id) else { throw smokeFailure("Missing watch fixture") }
+        var runs = 0
+        let monitor = SyncWatch(grant: grant, delay: { seconds in
+            guard seconds == 3 else { throw SyncRunError.invalidSchedule }
+            await Task.yield()
+        }, run: { runs += 1 })
+        for _ in 0..<10 { monitor.signal() }
+        for _ in 0..<100 where runs == 0 { await Task.yield() }
+        monitor.signal()
+        monitor.stop()
+        monitor.signal()
+        for _ in 0..<10 { await Task.yield() }
+        guard runs == 1 else { throw smokeFailure("Watch debounce or cancellation failed") }
+    }
+
     private func runHelpSystemSmoke() throws {
         guard let helpMenu = NSApplication.shared.helpMenu else {
             throw smokeFailure("NSApp.helpMenu was not installed.")
@@ -14169,8 +14229,14 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     let syncRight = home.appendingPathComponent("SyncAuditRight", isDirectory: true)
     try FileManager.default.createDirectory(at: syncRight, withIntermediateDirectories: true)
     let syncStore = SyncProfileStore(directory: home.appendingPathComponent("SyncAuditProfiles"))
-    let syncWindow = SyncWindowController(left: auditRoot, right: syncRight, store: syncStore, refresh: {})
     let syncProfile = SyncProfile(name: "Audit", left: auditRoot, right: syncRight)
+    try syncStore.save(syncProfile)
+    let syncWindow = SyncWindowController(left: auditRoot, right: syncRight, store: syncStore, profileID: syncProfile.id, refresh: {})
+    if let content = syncWindow.window?.contentView {
+        let schedule = findSmokeView("sync-schedule", in: content) as? NSPopUpButton
+        schedule?.selectItem(at: 1)
+        (findSmokeView("sync-watch", in: content) as? NSButton)?.performClick(nil)
+    }
     syncWindow.show(try DirectorySync().preview(syncProfile, store: syncStore))
     let controllers: [NSWindowController] = [
         SettingsWindowController(settings: settings, registry: registry),

@@ -66,3 +66,13 @@ Open a different local folder or mounted share in each pane. Choose **Commands >
 - Click **Synchronize** to apply the selected changes and record matching paths for two-way sync. If the run stops, check completed files and preview again.
 
 > **Warning:** Replacements and removals start unchecked. Previous files move to `.wscommander-versions` under the affected root. Press Shift+Cmd+. in Finder to see them. To limit retention, save **Max versions** or **Max days** in a profile. Review the expired count on a later preview and select **Trash expired versions** to move them to the Trash.
+
+## Schedule a saved sync or watch for changes
+
+Save a profile with a unique name while both folders are available. Open it from **Commands > Saved sync profiles**. Automatic sync starts off. It copies new files and folders only.
+
+- Choose **Every (minutes)** and enter 1–1440 minutes, or choose **Daily at** and enter a local time such as `09:15`. Your LaunchAgent runs while you are logged in, even after you quit WS Commander.
+- Select **Watch folders** and set **Delay in seconds** to 1–3600. Keep WS Commander open. Changes under either folder and reconnecting a matching volume trigger a fresh comparison after the delay. Some network shares do not send file events. Use a schedule for those shares.
+- Choose **Apply schedule and watch**, check the paths and select **Allow automatic sync**. Allow notifications in macOS to receive failure alerts. The private log is `~/Library/Application Support/Wscommander/Sync/runs.log`.
+- To disable both triggers, choose **Off**, clear **Watch folders** and choose **Apply schedule and watch**. Do this before editing the profile or moving the app. You can turn them off even when a drive is disconnected.
+- If a run stops for review, choose **Preview**. Resolve conflicts, replacements, renames and removals manually. Automatic runs never prune versions. If a folder or volume has a different identity, check the mount and create a new profile.

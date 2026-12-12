@@ -377,6 +377,7 @@ wsc -t DIR          # open DIR in a new tab of the active pane (with two paths: 
 wsc FILE            # open the file's folder with the file selected
 wsc --help          # show usage
 wsc --version       # show the version
+wsc sync --profile "Photos"  # run a saved local or mounted profile without a window (new items only)
 wsc mcp             # run the MCP server for AI agents (see Automation API and MCP server)
 wsc guard print <claude-hook|claude-settings|codex|prompt>
                     # output AI agent guardrails that enforce WS Commander MCP
@@ -384,7 +385,9 @@ wsc guard install <claude-code|codex> [--dry-run]
                     # install Claude Code PreToolUse hook / settings or Codex execpolicy rules
 ```
 
-`mcp` and `guard` are reserved as the first argument; open folders with those names as `wsc ./mcp` and `wsc ./guard`.
+The first argument reserves `mcp`, `guard` and `sync`. Open folders with those names as `wsc ./mcp`, `wsc ./guard` and `wsc ./sync`.
+
+Save a uniquely named profile in **Commands > Synchronize Directories…** while both folders are available. **Commands > Saved sync profiles** opens it for review. Schedules and watches start off. Apply a daily or interval schedule to install a per-user LaunchAgent, or watch both trees with a debounce delay while the app is open. macOS can notify you of failures. Headless runs stop for review before replacements, removals, renames or conflicts. Check `~/Library/Application Support/Wscommander/Sync/runs.log` for run status. Disable both triggers before changing the profile or moving the app.
 
 Relative paths, a leading `~` (also when quoted), and names with spaces, non-ASCII letters, or `% # ? & +` are passed to the app exactly. Use `--` before a name that starts with `-`, and `./~` for a file literally named `~`. A missing or empty path is reported on stderr with exit status 1, and nothing is opened. A path containing `..` is resolved physically, so `link/../item` means the item next to the link's target. Run `Tests/wsc/test-wsc.sh`, `Tests/wsc/test-wsc-mcp.sh`, and `Tests/wsc/test-wsc-guard.sh` to check launcher URLs, MCP helper lookup, and `wsc guard` against stubs and isolated fixtures. Pass `"build/DerivedData/Build/Products/Debug/WS Commander.app/Contents/Resources/bin/wsc"` to check a built copy.
 
