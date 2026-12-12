@@ -853,8 +853,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         for id in searchResultsByTab.keys {
             searchResultsByTab[id]?.recordRenames(replacements)
         }
-        // An older refresh must not commit its pre-rename snapshot over this mapping.
-        if isShowingSearchResults, listingRequest?.isNavigation == false { loadDirectory(origin: .ambient) }
+        // The request is cleared before row preparation and cursor placement finish.
+        // Restart either stage so an older snapshot cannot publish displaced marks.
+        if isShowingSearchResults, pendingListingPublication || listingRequest?.isNavigation == false {
+            loadDirectory(origin: .ambient)
+        }
     }
 
     func toggleBranchView(selectedOnly: Bool) {

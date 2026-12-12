@@ -2917,6 +2917,34 @@ private final class AppKitSmoke {
             }
         }
         print("SMOKE ASSERT PASS: search marks and clipboard followed overwrite winners in both row orders")
+
+        // Deliver an overwrite while the listing has committed but the pane is
+        // still placing its cursor. This needs no timing assumptions or test hooks.
+        let first = leftPath.appendingPathComponent("pending-first.txt")
+        let replaced = leftPath.appendingPathComponent("pending-replaced.txt")
+        let survivor = targetPath.appendingPathComponent("pending-survivor.txt")
+        for url in [first, replaced, survivor] { try Data(url.lastPathComponent.utf8).write(to: url) }
+        let pending = SearchPaneResults(query: "*", roots: [leftPath, targetPath], urls: [first, replaced, survivor])
+        guard other.showSearchResults(pending) else { throw smokeFailure("Missing pending results.") }
+        try await wait("the pending rename fixture") { !other.isListingInProgress && other.displayedEntries.count == 3 }
+        other.markEntries(named: [replaced.lastPathComponent, survivor.lastPathComponent])
+        let previous = other.onCursorChanged
+        defer { other.onCursorChanged = previous }
+        var delivered = false
+        other.onCursorChanged = {
+            previous?()
+            guard !delivered, other.isListingInProgress, other.cursorEntry?.id == .local(survivor.path),
+                  Darwin.rename(first.path, replaced.path) == 0 else { return }
+            delivered = true
+            other.recordSearchRenames([first.path: replaced])
+        }
+        other.refreshAfterRename(selecting: .local(survivor))
+        try await wait("the listing after a concurrent rename") { delivered && !other.isListingInProgress }
+        guard Set(other.displayedEntries.map(\.id)) == [.local(replaced.path), .local(survivor.path)],
+              other.markedEntries.map(\.id) == [.local(survivor.path)] else {
+            throw smokeFailure("A pending listing published stale rows or marks after an overwrite.")
+        }
+        print("SMOKE ASSERT PASS: a rename during publication invalidated the previous search rows and marks")
     }
 
     private func runTransferDestinationSmoke() async throws {
