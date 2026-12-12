@@ -766,6 +766,9 @@ public struct LocalFileOperations: FileOperations {
 
         func settle(_ result: FileOperationItemResult) {
             lock.withLock {
+                if result.outcome == .completed {
+                    TransferMeasurement.current?.completedCopy(bytes: coveredBytes, streamed: copiedBytes > 0)
+                }
                 let advanced = result.outcome == .cancelled ? 0 : 1
                 publish(advanced: advanced, path: result.destination?.path)
             }
@@ -1008,6 +1011,7 @@ public struct LocalFileOperations: FileOperations {
                                 : false
                         }
                     }
+                    if usedDirectoryClone { TransferMeasurement.current?.cloned() }
                     if !usedDirectoryClone {
                         _ = try await withTaskCancellationHandler {
                             try copyNodeCoordinated(source, to: output, sourceInfo: rootInfo, isUbiquitous: sourceIsUbiquitous,
@@ -1195,10 +1199,14 @@ public struct LocalFileOperations: FileOperations {
                 try makeDirectory(destination, mode: 0o755)
             case .trash:
                 guard let source = item.source else { throw OperationFailure.invalidRequest }
+                let size = TransferMeasurement.current.map { _ in
+                    (try? entryVersion(at: source)?.transferPayloadSize) ?? 0
+                }
                 try OperationAuthority.current?.requireRemoval()
                 try item.protectedLocations?.validate(source)
                 var resultingURL: NSURL?
                 try FileManager.default.trashItem(at: source, resultingItemURL: &resultingURL)
+                if let size { TransferMeasurement.current?.credit(size) }
                 return FileOperationItemResult(source: source, destination: resultingURL as URL?, outcome: .completed)
             }
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .completed)
@@ -2090,7 +2098,10 @@ public struct LocalFileOperations: FileOperations {
             created.identity = output.map(StagedEntry.Identity.init)
             streamingBuffer.contents.record(created.identity)
             let size = Int64(output?.st_size ?? opened.st_size)
-            if isSelectedRoot { streamingBuffer.transfer?.expect(size) }
+            if isSelectedRoot {
+                TransferMeasurement.current?.cloned()
+                streamingBuffer.transfer?.expect(size)
+            }
             streamingBuffer.transfer?.credit(size)
             streamingBuffer.transfer?.flush()
             return CopiedEntry(info: opened, output: created.identity, copiedPayloadSize: size)
@@ -2164,6 +2175,7 @@ public struct LocalFileOperations: FileOperations {
         guard sourceType == destinationType else { return false }
         switch sourceType {
         case mode_t(S_IFREG):
+            TransferMeasurement.current?.count(.checksums)
             return try Checksums.sha256(of: source).sha256 == Checksums.sha256(of: destination).sha256
         case mode_t(S_IFLNK):
             return try FileManager.default.destinationOfSymbolicLink(atPath: source.path)

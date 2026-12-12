@@ -340,6 +340,7 @@ public enum BuiltInCommands {
         command("commandPalette.show", "Show Command Palette", .settings, [.menu], menu: ["Navigate"], tc: [key(.character("k"), [.command]), key(.character("p"), [.command, .shift])], mac: [key(.character("k"), [.command]), key(.character("p"), [.command, .shift])]),
         command("commandPalette.execute", "Run Selected Command", .settings, [], tc: [key(.returnKey, [], .palette)]),
         command("commandPalette.cancel", "Close Command Palette", .settings, [], tc: [key(.escape, [], .palette)]),
+        command("window.analytics", "Analytics", .window, [.menu, .palette], menu: ["Window"]),
         command("window.showOperations", "Show/Hide Operations", .window, [.menu, .toolbar, .palette], menu: ["Window"],
                 tc: [key(.character("o"), [.command, .shift])],
                 mac: [key(.character("o"), [.command, .shift])], symbolName: "list.bullet.rectangle"),

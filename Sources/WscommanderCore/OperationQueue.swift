@@ -345,6 +345,7 @@ public actor FileOperationQueue {
     private struct Entry: Sendable {
         let id: UUID
         let operation: FileOperation
+        var measurement: TransferMeasurement?
         var state: FileOperationQueueState = .queued
         var individuallyPaused = false
         var bypassesQueuePause = false
@@ -373,6 +374,7 @@ public actor FileOperationQueue {
     }
 
     private var entries: [Entry] = []
+    private let analytics: AnalyticsStore?
     private let operations: any FileOperations
     private let resolveConflict: @Sendable (FileConflict) async -> ConflictResolution
     private var typedQueue: PaneOperationQueue?
@@ -390,6 +392,7 @@ public actor FileOperationQueue {
     /// that ended without being performed because it was withdrawn or refused at its start.
     public init(
         operations: any FileOperations,
+        analytics: AnalyticsStore? = nil,
         resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution = { _ in .cancelRemaining },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         admission: OperationAdmissionOrder? = nil,
@@ -397,6 +400,7 @@ public actor FileOperationQueue {
     ) {
         self.operations = operations
         self.resolveConflict = resolveConflict
+        self.analytics = analytics
         self.clock = clock
         self.admission = admission ?? OperationAdmissionOrder()
         self.typedQueue = nil
@@ -405,19 +409,21 @@ public actor FileOperationQueue {
 
     public init(
         paneOperations: PaneFileOperations,
+        analytics: AnalyticsStore? = nil,
         resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining },
         confirmUnconfirmedName: @escaping PaneFileOperations.UnconfirmedNameConfirmation = { _ in false },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in },
         admission: OperationAdmissionOrder? = nil
     ) {
+        self.analytics = analytics
         self.operations = LocalFileOperations()
         self.resolveConflict = { _ in .cancelRemaining }
         self.clock = clock
         let admission = admission ?? OperationAdmissionOrder()
         self.admission = admission
         self.onOperationWithdrawn = { _ in }
-        self.typedQueue = PaneOperationQueue(executor: paneOperations, resolveConflict: resolveConflict,
+        self.typedQueue = PaneOperationQueue(executor: paneOperations, analytics: analytics, resolveConflict: resolveConflict,
                                              confirmUnconfirmedName: confirmUnconfirmedName, clock: clock, onOperationStarted: onOperationStarted,
                                              admission: admission)
     }
@@ -441,6 +447,7 @@ public actor FileOperationQueue {
             admission.observe { [weak self] in Task { await self?.startNextIfPossible() } }
         }
         entries.append(Entry(id: id, operation: operation, paused: isPaused, clock: clock, mayStart: mayStart, authority: authority))
+        entries[entries.count - 1].measurement = TransferMeasurement(analytics)
         if admission.register(id) { startNextIfPossible() }
         else { withdraw(at: entries.count - 1) }
         return id
@@ -591,6 +598,7 @@ public actor FileOperationQueue {
     public func removeQueued(_ id: UUID) async -> Bool {
         if let typedQueue { return await typedQueue.removeQueued(id) }
         guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .queued else { return false }
+        entries[i].measurement?.cancel()
         entries.remove(at: i)
         resumeTerminalWaiters(for: id)
         startNextIfPossible()
@@ -610,6 +618,7 @@ public actor FileOperationQueue {
 
     private func withdraw(at i: Int) {
         let id = entries[i].id
+        entries[i].measurement?.cancel()
         entries[i].state = .cancelled
         entries[i].report = FileOperationReport(items: [], wasCancelled: true)
         entries[i].gate.cancel()
@@ -651,6 +660,7 @@ public actor FileOperationQueue {
             task.cancel()
             entries[i].gate.cancel()
         } else {
+            entries[i].measurement?.cancel()
             entries[i].state = .cancelled
             entries[i].report = FileOperationReport(items: [], wasCancelled: true)
             entries[i].gate.cancel()
@@ -688,14 +698,19 @@ public actor FileOperationQueue {
         let operations = self.operations
         let resolveConflict = self.resolveConflict
         let authority = entries[i].authority
+        let measurement = entries[i].measurement
+        measurement?.start()
         entries[i].task = Task { [self] in
             let report = await OperationExecutionContext.$currentOperationID.withValue(id) {
                 await OperationAuthority.$current.withValue(authority) {
-                    await operations.perform(operation, resolveConflict: resolveConflict) { progress in
-                        _ = gate.recordIfPermitted(progress)
+                    await TransferMeasurement.$current.withValue(measurement) {
+                        await operations.perform(operation, resolveConflict: resolveConflict) { progress in
+                            _ = gate.recordIfPermitted(progress)
+                        }
                     }
                 }
             }
+            measurement?.finish(operation, report: report, agent: authority != nil)
             finish(report, for: id)
         }
     }

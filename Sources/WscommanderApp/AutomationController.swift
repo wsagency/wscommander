@@ -64,7 +64,8 @@ final class AutomationController: AutomationHost {
     private func start() {
         guard server == nil else { return }
         let permissions = permissions
-        let dispatcher = AutomationDispatcher(host: self, permissions: { permissions.get() }, auditLog: auditLog)
+        let dispatcher = AutomationDispatcher(host: self, permissions: { permissions.get() }, auditLog: auditLog,
+                                              analytics: app?.analytics?.store)
         let server = AutomationSocketServer(socketURL: socketURL)
         do {
             try server.start(connected: { [weak self] peer in

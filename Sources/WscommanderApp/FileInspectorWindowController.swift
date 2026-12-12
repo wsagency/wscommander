@@ -359,6 +359,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 self.inspection = file
                 var format = self.explicitFormat ?? file.format
                 if self.showsAutomationChosenFile { format = ListerFormatClassifier.inertMode(for: format) }
+                self.recordFormat(format)
                 self.selectFormat(format)
                 let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.reader.fileSize), countStyle: .file)
                 let read = ByteCountFormatter.string(fromByteCount: Int64(file.bytesRead), countStyle: .file)
@@ -377,6 +378,16 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private func setFileSummary(_ summary: String) {
         fileSummary = summary
         fileInfo.stringValue = summary
+    }
+
+    private func recordFormat(_ format: ListerFormat) {
+        switch format {
+        case .text: commandDispatcher.analytics?.record(.text)
+        case .hex: commandDispatcher.analytics?.record(.hex)
+        case .image: commandDispatcher.analytics?.record(.image)
+        case .markdown: commandDispatcher.analytics?.record(.markdown)
+        default: break
+        }
     }
 
     private func selectFormat(_ format: ListerFormat) {
@@ -751,6 +762,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             showsAutomationChosenFile = false
         }
         manualFormat = format
+        recordFormat(format)
         onAutomaticRenderFailure = nil
         modeChoice.selectedSegment = index
         renderInspection()

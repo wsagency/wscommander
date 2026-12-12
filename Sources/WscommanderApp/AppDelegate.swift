@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     var operationPresenter = FileOperationPresenter()
     var directCopyHelper: URL? = Bundle.main.url(forResource: "wsc-direct-copy", withExtension: nil, subdirectory: "bin")
+    private(set) var analytics: AnalyticsCoordinator?
     private(set) var automationController: AutomationController?
     var trashCapabilityProvider: any TrashCapabilityProviding = SystemTrashCapabilityProvider()
     var showHiddenFiles = false
@@ -113,6 +114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         } catch {
             settingsLoad = SettingsLoadResult(settings: .default, diagnostic: error.localizedDescription)
         }
+        analytics = AnalyticsCoordinator(url: support.appendingPathComponent("Analytics/analytics.json"),
+                                         settings: settingsCoordinator.settings.general, active: NSApp.isActive)
         ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
         functionKeyModeController = FunctionKeyModeController(
             backend: functionKeyModeBackend,
@@ -120,6 +123,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         )
         NetworkVolumeHostCache().record(volumes: NetworkVolumeMounter.mountedVolumes())
         let workspaceNotifications = NSWorkspace.shared.notificationCenter
+        workspaceNotifications.addObserver(self, selector: #selector(workspaceWillSleep(_:)),
+                                           name: NSWorkspace.willSleepNotification, object: nil)
         workspaceNotifications.addObserver(self, selector: #selector(workspaceDidWake(_:)),
                                            name: NSWorkspace.didWakeNotification, object: nil)
         workspaceNotifications.addObserver(self, selector: #selector(workspaceDidMountVolume(_:)),
@@ -187,6 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         commandDispatcher = CommandDispatcher(registry: commandRegistry, settings: settingsCoordinator) { [weak self] in
             self?.commandAvailabilityContext() ?? CommandAvailabilityContext()
         }
+        commandDispatcher.analytics = analytics?.store
         registerCommandHandlers()
         commandMenuBuilder = CommandMenuBuilder(registry: commandRegistry, dispatcher: commandDispatcher,
                                                 stateProvider: { [weak self] in self?.menuState(for: $0) })
@@ -268,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.setFrame(savedFrame, display: false)
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
+        operationPresenter.analytics = analytics?.store
         operationPresenter.configurePaneOperations(PaneFileOperations(remote: locationRouter().remote))
         operationPresenter.onActivityChange = { [weak self] in
             guard let self else { return }
@@ -321,18 +328,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
     func applicationDidBecomeActive(_ notification: Notification) {
+        analytics?.checkpoint(active: true)
         functionKeyModeController?.applicationDidBecomeActive()
         onboardingSheetController?.refreshFullDiskAccessStatus()
         leftPane?.refreshPermissionPrompt()
         rightPane?.refreshPermissionPrompt()
     }
     func applicationWillResignActive(_ notification: Notification) {
+        analytics?.checkpoint(active: false)
         functionKeyModeController?.applicationWillResignActive()
     }
     func applicationDidHide(_ notification: Notification) {
+        analytics?.checkpoint(active: false)
         functionKeyModeController?.applicationWillResignActive()
     }
+    @objc private func workspaceWillSleep(_ notification: Notification) {
+        analytics?.checkpoint(active: false)
+    }
     @objc private func workspaceDidWake(_ notification: Notification) {
+        analytics?.checkpoint(active: NSApp.isActive && !NSApp.isHidden)
         functionKeyModeController?.systemDidWake()
     }
     @objc private func workspaceDidMountVolume(_ notification: Notification) {
@@ -344,6 +358,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         functionKeyModeController?.applicationWillTerminate()
         appearanceObservation = nil
         let workspaceNotifications = NSWorkspace.shared.notificationCenter
+        analytics?.stop()
+        workspaceNotifications.removeObserver(self, name: NSWorkspace.willSleepNotification, object: nil)
         workspaceNotifications.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
         workspaceNotifications.removeObserver(self, name: NSWorkspace.didMountNotification, object: nil)
         closeNetworkWindows()
@@ -514,6 +530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if changed.contains(.logging) {
             ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
         }
+        if changed.contains(.analytics) { analytics?.configure(settingsCoordinator.settings.general) }
         if changed.contains(.automation) { automationController?.applySettings() }
         if changed.contains(.paneColumnLayouts) {
             let layouts = settingsCoordinator.settings.paneColumnLayouts
@@ -3335,6 +3352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             app.appearance = theme.appearanceName.flatMap { NSAppearance(named: $0) }
         }
         applyToolbarStyle(settingsCoordinator.effectivePanels)
+        analytics?.windowController?.apply(theme)
         window.titlebarSeparatorStyle = theme.usesGlass ? .none : .automatic
         workspaceController.applyTheme(appearance)
         applyApplicationIcon()

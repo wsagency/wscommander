@@ -118,7 +118,7 @@ Every command that can create, change, move, rename, link, trash, or delete anyt
 | `file.deletePermanently` | `operation.delete` (`delete`) |
 | `file.cutClipboard`, `file.copyClipboard`, `file.pasteClipboard`, `file.pasteMove`, `mark.copyNames`, `mark.copyPaths`, `mark.copyDetails` (the clipboard), `mark.saveSelection`, `file.newTextFile`, `file.downloadNow`, `file.removeDownload`, `file.batchRename`, `file.undoLastBatchRename`, `edit.undo`, `edit.redo`, and every `utility.*` command (Split, Combine, Create and Verify Checksums, Compare by Content, Change Attributes, Create Symbolic Link, Create Hard Link, Encode, Decode, Synchronize Directories, Find Duplicate Files) | nothing: they are used in the app |
 
-Also `denied`, for other reasons: commands that quit or close the window, open Settings, launch an application or a shell (`pane.open`, `file.inspect`, `file.edit`, `file.revealFinder`, `file.openTerminal`, `file.share`, the command line), connect to or disconnect from a server, change the hotlist, open a menu that tracks the mouse, or work only inside another window.
+Also `denied`, for other reasons: commands that quit or close the window, open Settings or the local Analytics dashboard (`window.analytics`), launch an application or a shell (`pane.open`, `file.inspect`, `file.edit`, `file.revealFinder`, `file.openTerminal`, `file.share`, the command line), connect to or disconnect from a server, change the hotlist, open a menu that tracks the mouse, or work only inside another window.
 
 `denied` as well: the four commands that hand a file to a renderer which follows what the file refers to. `lister.modeWeb` loads it into WebKit, which runs the page's scripts and requests its stylesheets, images, and anything a script asks for. `lister.modePreview`, `view.quickLook`, and `view.quickViewPane` give it to the system's Quick Look, which runs no scripts but requests the stylesheets and images an HTML file names, also from the network (observed with `qlmanage -p` against a loopback listener). A client that can choose such a file, or write one, would have WS Commander send a request of its choosing. Their message says so: “it shows a file with WebKit or the system's Quick Look, which load what the file refers to from the network”.
 
@@ -263,6 +263,12 @@ What this does not cover: the time between the comparison and the delete request
 | 1013 | `unsupportedVersion` | `api.hello` asked for an API version this app does not have. |
 | 1014 | `cancelled` | The request was cancelled. |
 | 1015 | `appNotReady` | The main window is not available or the app is quitting. |
+
+## Local usage statistics
+
+When **Settings > General > Record analytics on this Mac only** is enabled, the app counts completed calls to methods that have an MCP tool name. This includes direct socket requests. Handshakes, catalog discovery, and requests rejected before dispatch are excluded. The bridge forwards the client name through `api.hello`. Analytics map known names to fixed categories and group other names together. A random connection ID groups recent calls. The dashboard has no API read or export method.
+
+The separate audit log remains active when analytics are off. Resetting analytics leaves that log intact.
 
 ## MCP bridge
 

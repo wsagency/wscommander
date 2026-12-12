@@ -40,6 +40,7 @@ public actor PaneOperationQueue {
     private struct Entry {
         let id: UUID
         let operation: PaneOperation
+        let measurement: TransferMeasurement?
         let gate: ProgressGate
         let startedInForeground: Bool
         let mayStart: (@Sendable () -> Bool)?
@@ -55,6 +56,7 @@ public actor PaneOperationQueue {
     }
 
     private var entries: [Entry] = []
+    private let analytics: AnalyticsStore?
     private var executor: PaneFileOperations
     private let resolveConflict: PaneFileOperations.ConflictResolver
     private let confirmUnconfirmedName: PaneFileOperations.UnconfirmedNameConfirmation
@@ -71,12 +73,14 @@ public actor PaneOperationQueue {
     /// and handoff order. `onOperationStarted` fires once per task, in either slot.
     public init(
         executor: PaneFileOperations,
+        analytics: AnalyticsStore? = nil,
         resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining },
         confirmUnconfirmedName: @escaping PaneFileOperations.UnconfirmedNameConfirmation = { _ in false },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in },
         admission: OperationAdmissionOrder? = nil
     ) {
+        self.analytics = analytics
         self.executor = executor
         self.resolveConflict = resolveConflict
         self.confirmUnconfirmedName = confirmUnconfirmedName
@@ -240,6 +244,7 @@ public actor PaneOperationQueue {
     /// Removes only work that has never started. A parked task can be cancelled.
     public func removeQueued(_ id: UUID) -> Bool {
         guard let index = unstartedIndex(for: id) else { return false }
+        entries[index].measurement?.cancel()
         entries.remove(at: index)
         complete(id)
         startNext()
@@ -288,7 +293,7 @@ public actor PaneOperationQueue {
     private func append(_ operation: PaneOperation, id: UUID, foreground: Bool, mayStart: (@Sendable () -> Bool)? = nil,
                         authority: OperationAuthority? = nil) -> Int {
         let progress = FileOperationProgress(completedItems: 0, totalItems: operation.itemCount, currentPath: nil, bytesCopied: 0)
-        entries.append(Entry(id: id, operation: operation, gate: ProgressGate(paused: false, initialProgress: progress),
+        entries.append(Entry(id: id, operation: operation, measurement: TransferMeasurement(analytics), gate: ProgressGate(paused: false, initialProgress: progress),
                              startedInForeground: foreground, mayStart: mayStart,
                              authority: authority ?? mayStart.map(OperationAuthority.init(holds:)),
                              speedEstimator: TransferSpeedEstimator(clock: clock),
@@ -326,15 +331,18 @@ public actor PaneOperationQueue {
         } else {
             beforeItem = nil
         }
+        entry.measurement?.start()
         onOperationStarted(id)
         entries[index].task = Task { [self] in
             let report = await OperationAuthority.$current.withValue(entry.authority) {
-                await executor.perform(entry.operation, resolveConflict: resolve, confirmUnconfirmedName: confirm,
-                                       remoteGenerations: generations, beforeTransferItem: beforeItem) {
-                    _ = entry.gate.recordIfPermitted($0)
+                await TransferMeasurement.$current.withValue(entry.measurement) {
+                    await executor.perform(entry.operation, resolveConflict: resolve, confirmUnconfirmedName: confirm,
+                                           remoteGenerations: generations, beforeTransferItem: beforeItem) {
+                        _ = entry.gate.recordIfPermitted($0)
+                    }
                 }
             }
-            finish(report, id: id)
+            finish(report, id: id, executor: executor)
         }
     }
 
@@ -381,6 +389,7 @@ public actor PaneOperationQueue {
     }
 
     private func endUnstarted(at index: Int) {
+        entries[index].measurement?.cancel()
         entries[index].terminalState = .cancelled
         entries[index].report = PaneOperationReport(items: entries[index].operation.sources.map {
             .init(source: $0, destination: nil, outcome: .cancelled)
@@ -388,9 +397,12 @@ public actor PaneOperationQueue {
         complete(entries[index].id)
     }
 
-    private func finish(_ report: PaneOperationReport, id: UUID) {
+    private func finish(_ report: PaneOperationReport, id: UUID, executor: PaneFileOperations) {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[index].gate.settle()
+        let entry = entries[index]
+        entry.measurement?.finish(entry.operation, report: report, progress: entry.gate.latestProgress(),
+                                  agent: entry.authority != nil, executor: executor)
         entries[index].report = report
         entries[index].task = nil
         if report.wasCancelled || report.items.contains(where: { $0.outcome == .cancelled }) {

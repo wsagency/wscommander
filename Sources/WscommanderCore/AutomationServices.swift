@@ -218,7 +218,7 @@ public final class AutomationSearchSessions: @unchecked Sendable {
     }
 
     public func start(roots: [URL], criteria: SearchCriteria, maximumResults: Int,
-                      startedBy owner: ObjectIdentifier? = nil) throws -> UUID {
+                      startedBy owner: ObjectIdentifier? = nil, analytics: AnalyticsStore? = nil) throws -> UUID {
         lock.lock()
         defer { lock.unlock() }
         guard sessions.values.filter({ $0.state == "running" }).count < Self.maximumRunning else {
@@ -230,6 +230,7 @@ public final class AutomationSearchSessions: @unchecked Sendable {
         }
         let id = UUID(), session = Session(), lock = self.lock, maximumVisited = self.maximumVisited
         session.owner = owner
+        let generation = analytics?.recordingGeneration
         session.task = Task.detached(priority: .utility) {
             do {
                 let report = try SearchCriteria.walk(roots: roots, criteria: criteria, maximumMatches: maximumResults) { progress in
@@ -261,6 +262,10 @@ public final class AutomationSearchSessions: @unchecked Sendable {
                         if !wasCancelled { session.error = error.localizedDescription }
                     }
                 }
+            }
+            // Count the completed walk once, regardless of how often the client polls.
+            if let generation {
+                analytics?.recordSearch(visited: lock.withLock { session.visited }, generation: generation)
             }
         }
         sessions[id] = session

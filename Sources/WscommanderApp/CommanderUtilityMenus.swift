@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class CommanderUtilityMenus: NSObject {
+    private var analytics: AnalyticsStore?
     private let activePane: () -> PaneViewController
     private let otherPane: () -> PaneViewController
     private let leftPane: () -> PaneViewController
@@ -32,6 +33,7 @@ final class CommanderUtilityMenus: NSObject {
         let controller = CommanderUtilityMenus(activePane: activePane, otherPane: otherPane,
                                                leftPane: leftPane, rightPane: rightPane, trashURLs: trashURLs,
                                                applicationLauncher: applicationLauncher)
+        controller.analytics = dispatcher.analytics
         controller.registerHandlers(on: dispatcher)
         return controller
     }
@@ -227,7 +229,9 @@ final class CommanderUtilityMenus: NSObject {
         run(String(localized: "Verifying Checksums", comment: "Progress title while verifying checksum files.")) { try FileChecksums.verify(file) } completion: { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let verification): UtilityChecksumResultsWindowController.open(verification)
+            case .success(let verification):
+                analytics?.record(.checksums, count: verification.entries.count)
+                UtilityChecksumResultsWindowController.open(verification)
             case .failure(let error): self.showError(error)
             }
         }
@@ -282,8 +286,9 @@ final class CommanderUtilityMenus: NSObject {
                 UtilitySyncResultsWindowController.open(preview: preview) { [weak self] selected in
                     guard let self else { return }
                     let plan = DirectorySync().plan(comparisons: selected, leftRoot: left, rightRoot: right, direction: direction)
+                    let analytics = self.analytics
                     self.run(String(localized: "Synchronizing Directories", comment: "Progress title while applying directory synchronization.")) {
-                        let report = await DirectorySync().execute(plan)
+                        let report = await DirectorySync().execute(plan, analytics: analytics)
                         let failures = report.outcomes.compactMap { item -> String? in
                             if case .failed(let message) = item.outcome { return "\(item.relativePath): \(message)" }
                             if case .skipped = item.outcome { return String(localized: "\(item.relativePath): skipped", comment: "Directory synchronization result for a skipped item.") }

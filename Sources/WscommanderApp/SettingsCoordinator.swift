@@ -132,7 +132,7 @@ final class SettingsCoordinator {
         try replace(with: .default,
                     changedKeys: [.showHiddenFiles, .keyboardPreset, .keyBindings, .recentCommands, .automaticFunctionKeys, .startupLocations,
                                   .confirmations, .quickSearchMode, .paneColumnLayouts, .panels, .workspaceTheme, .operations, .viewerEditorTerminal,
-                                  .remote, .logging, .automation])
+                                  .remote, .logging, .automation, .analytics])
     }
 
     private func commit(_ change: SettingsChange) throws -> SettingsChange {

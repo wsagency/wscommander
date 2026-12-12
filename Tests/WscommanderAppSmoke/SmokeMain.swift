@@ -4472,6 +4472,11 @@ private final class AppKitSmoke {
         _ = try await value("pane.navigate", ["pane": "left", "location": local(leftPath)])
         print("SMOKE ASSERT PASS: an HTML file a client moved to or reloaded in the Lister is shown as its source; Web, Preview, and Quick Look are refused through command.run; the user's Web mode is unchanged")
 
+        guard let metrics = appDelegate.analytics?.store.report(.all),
+              metrics[.agentCopyBytes] > 0, metrics[.commandBlocks] > 0, metrics[.protectedBlocks] > 0,
+              metrics.tools["copy", default: 0] > 0, metrics.clients["api-smoke"] == nil else {
+            throw smokeFailure("Missing completed agent work or unredacted analytics client.")
+        }
         // 9. Every call is in the audit log; turning the API off removes the endpoint and the indicator.
         let entries = controller.auditLog.entries
         guard entries.contains(where: { $0.method == "operation.trash" && $0.outcome == "permissionDenied" && $0.client == "api-smoke" }),
@@ -14152,6 +14157,19 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     let settings = SettingsCoordinator(url: auditRoot.appendingPathComponent("settings.json"))
     let dispatcher = CommandDispatcher(registry: registry, settings: settings) { CommandAvailabilityContext() }
     let launcher = RecordingApplicationLauncher()
+    guard let analytics = appDelegate.analytics?.store,
+          appDelegate.commandDispatcher.invoke("window.analytics"),
+          let dashboard = appDelegate.analytics?.windowController else {
+        throw smokeError("The Analytics command did not open the dashboard.")
+    }
+    let previous = appDelegate.settingsCoordinator.settings
+    var disabled = previous
+    disabled.general.analyticsEnabled = false
+    try appDelegate.settingsCoordinator.replace(with: disabled, changedKeys: [.analytics])
+    guard !analytics.isEnabled else { throw smokeError("Disabling analytics did not stop recording.") }
+    try appDelegate.settingsCoordinator.replace(with: previous, changedKeys: [.analytics])
+    guard analytics.isEnabled else { throw smokeError("Analytics did not resume after opt-in.") }
+    analytics.record(.launches)
     let controllers: [NSWindowController] = [
         SettingsWindowController(settings: settings, registry: registry),
         CommandPaletteWindowController(registry: registry, dispatcher: dispatcher, settings: settings),
@@ -14187,9 +14205,26 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         UtilityChecksumResultsWindowController(
             ChecksumVerification(entries: [ChecksumEntryResult(name: fixture.lastPathComponent, status: .ok)], malformedLines: [])
         ),
+        dashboard,
         HelpWindowController(commandRegistry: registry, bindingsProvider: { dispatcher.effectiveBindings(for: $0) }, onOpenURL: { _ in })
     ]
     for controller in controllers { controller.showWindow(nil) }
+    guard let content = dashboard.window?.contentView,
+          let section = findSmokeView("analytics-section", in: content) as? NSSegmentedControl,
+          let range = findSmokeView("analytics-range", in: content) as? NSSegmentedControl,
+          let details = findSmokeView("analytics-details", in: content) as? NSTableView,
+          let reset = findSmokeView("analytics-reset", in: content) as? NSButton else {
+        throw smokeError("Missing analytics dashboard controls.")
+    }
+    for index in 0..<section.segmentCount {
+        range.selectedSegment = index
+        section.selectedSegment = index
+        section.sendAction(section.action, to: section.target)
+        guard details.numberOfRows > 0 else { throw smokeError("Analytics section did not refresh.") }
+    }
+    guard analytics.report(.all)[.launches] > 0 else { throw smokeError("Analytics recording failed.") }
+    reset.performClick(nil)
+    guard analytics.report(.all)[.launches] == 0 else { throw smokeError("Analytics reset failed.") }
     if let palette = controllers[1] as? CommandPaletteWindowController { palette.showPalette() }
     // Audit Help with an active search, so that its match navigation buttons are enabled controls.
     (controllers.last as? HelpWindowController)?.applySearchQuery("copy")

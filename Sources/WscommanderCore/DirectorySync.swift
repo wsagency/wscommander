@@ -318,8 +318,20 @@ public struct DirectorySync: Sendable {
     public func execute(
         _ plan: SyncPlan,
         using operations: any FileOperations = LocalFileOperations(),
+        analytics: AnalyticsStore? = nil,
         progress: @escaping @Sendable (FileOperationProgress) -> Void = { _ in }
     ) async -> SyncExecutionReport {
+        let measurement = TransferMeasurement(analytics)
+        measurement?.start()
+        let report = await TransferMeasurement.$current.withValue(measurement) {
+            await apply(plan, using: operations, progress: progress)
+        }
+        measurement?.finishSync(report, plan: plan)
+        return report
+    }
+
+    private func apply(_ plan: SyncPlan, using operations: any FileOperations,
+                       progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> SyncExecutionReport {
         var outcomes: [SyncItemOutcome] = []
         var wasCancelled = false
 

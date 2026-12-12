@@ -416,7 +416,7 @@ public enum AutomationCommandPolicy: String, Sendable {
     /// that hand a file to a renderer with network access, menus that track the mouse, remote
     /// connections, the hotlist (which is stored), and commands that only work inside another window.
     static let otherDeniedCommands: Set<String> = renderingCommands.union([
-        "application.quit", "application.onboarding", "application.checkForUpdates", "window.close", "settings.open", "navigation.openHotlist",
+        "window.analytics", "application.quit", "application.onboarding", "application.checkForUpdates", "window.close", "settings.open", "navigation.openHotlist",
         "file.inspect", "file.edit", "file.revealFinder",
         "search.openResult", "directoryChooser.choose", "directoryChooser.cancel",
         "net.connectServer", "net.disconnect", "remote.connect", "remote.connectSaved", "remote.disconnect",

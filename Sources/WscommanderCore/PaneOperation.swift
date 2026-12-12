@@ -209,6 +209,8 @@ public struct PaneFileOperations: Sendable {
     private let remote: RemotePaneLocationProvider
     public init(local: any FileOperations = LocalFileOperations(), remote: RemotePaneLocationProvider) { self.local = local; self.remote = remote }
 
+    func analyticsProfile(_ id: String) -> RemoteConnectionProfile? { remote.profile(profileID: id) }
+
     /// A UI rename bypasses FIFO only after reserving its paths against started operations.
     /// Dedicated API requests use `perform` through the queue, with their existing authority.
     public func renameInteractively(_ source: InteractiveRenameSource, to name: String, settings: OperationSettings,
@@ -491,6 +493,9 @@ public struct PaneFileOperations: Sendable {
                     try authority?.requireRemoval()
                     switch source {
                     case .local(let url):
+                        let size = TransferMeasurement.current.map { _ in
+                            (try? localEngine.entryVersion(at: url)?.transferPayloadSize) ?? 0
+                        }
                         // An automation API delete works on folders it holds open and asks where
                         // each of them is before it takes an entry out of it.
                         if let protected = operation.protectedLocations {
@@ -498,6 +503,7 @@ public struct PaneFileOperations: Sendable {
                         } else {
                             try FileManager.default.removeItem(at: url)
                         }
+                        if let size { TransferMeasurement.current?.credit(size) }
                     case .remote(let id, let path):
                         // RemoteEntry metadata determines directory-ness without converting the reference to a URL.
                         let parent = (path as NSString).deletingLastPathComponent
@@ -506,15 +512,17 @@ public struct PaneFileOperations: Sendable {
                         let entry = try await fileSystem.list(path: parent).first { $0.name == name }
                         // The listing can take long: `fileSystem` asks the permission again before it deletes.
                         try await fileSystem.delete(path: path, isDirectory: entry?.isDirectory ?? false)
+                        TransferMeasurement.current?.credit(Int64(clamping: entry?.size ?? 0))
                     case .archive(let archiveURL, let path):
                         let format = try await writableArchiveFormat(at: archiveURL)
                         let version = try ArchiveVersion(of: archiveURL)
-                        guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil else {
+                        guard let entry = try archiveMutationEntryMap(at: archiveURL, format: format)[path] else {
                             throw ArchiveError.invalidArchive("archive entry not found: \(path)")
                         }
                         var plan = ArchiveMutationPlan()
                         plan.removals.insert(path)
                         _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version, isRequestedRemoval: true)
+                        TransferMeasurement.current?.credit(Int64(clamping: entry.size))
                     }
                     progress(reporter.completed(index: index + 1, path: label(source)))
                     results.append(.init(source: source, destination: nil, outcome: .completed))
@@ -951,6 +959,7 @@ public struct PaneFileOperations: Sendable {
         let path: String
         let isDirectory: Bool
         let isSymlink: Bool
+        var size: UInt64 = 0
     }
 
     private func archiveMutationEntries(at url: URL, format: ArchiveFormat?) throws -> [ArchiveMutationEntry] {
@@ -963,7 +972,7 @@ public struct PaneFileOperations: Sendable {
             throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
         }
         return backend.entries.map {
-            ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink)
+            ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink, size: $0.size)
         }
     }
     private func archiveMutationEntryMap(
@@ -2108,12 +2117,14 @@ private extension PaneFileOperations {
 
     private func localFileMatchesRemote(_ localURL: URL, path: String,
                                        fileSystem: any RemoteFileSystem) async throws -> Bool {
+        TransferMeasurement.current?.count(.checksums)
         let localDigest = try Checksums.sha256(of: localURL).sha256
         return localDigest == (try await remoteFileDigest(path, fileSystem: fileSystem))
     }
 
     private func remoteFileMatchesLocal(path: String, localURL: URL,
                                         fileSystem: any RemoteFileSystem) async throws -> Bool {
+        TransferMeasurement.current?.count(.checksums)
         let localDigest = try Checksums.sha256(of: localURL).sha256
         return localDigest == (try await remoteFileDigest(path, fileSystem: fileSystem))
     }
@@ -2249,6 +2260,7 @@ private final class ConflictAnswers: @unchecked Sendable {
             if answer == .replaceAll || answer == .replaceAllOlder { self.remember(whileUnattended: self.authority?.mayActUnattended() ?? false) }
             return answer
         }
+        TransferMeasurement.current?.conflict(answer)
         // Nobody was asked about this file: the answer is the remembered "apply to all".
         if let authority, !answeredNow.isSet, answer == .replace {
             if rememberedUnattended() { authority.noteUnattendedAnswer(for: key) } else { authority.noteUserAnswer(for: key) }

@@ -107,6 +107,7 @@ final class AutomationRequestGate: @unchecked Sendable {
 /// One client connection: its identity and its in-flight requests.
 public final class AutomationSession: AutomationConnectionHandling, @unchecked Sendable {
     public let processID: Int32
+    fileprivate let analyticsSession = UUID()
     private let dispatcher: AutomationDispatcher
     private let lock = NSLock()
     private var name: String?
@@ -242,16 +243,20 @@ public final class AutomationDispatcher: @unchecked Sendable {
     private let host: any AutomationHost
     private let permissions: @Sendable () -> AutomationPermissions
     private let auditLog: AutomationAuditLog?
+    private let analytics: AnalyticsStore?
+    private struct ProtectedRefusal: Error { let error: AutomationError }
     let searches = AutomationSearchSessions()
     public let ledger = AutomationOperationLedger()
     private let protectedLocations: ProtectedLocations
     let gate = AutomationRequestGate()
 
     public init(host: any AutomationHost, permissions: @escaping @Sendable () -> AutomationPermissions,
-                auditLog: AutomationAuditLog? = nil, homeDirectory: String = NSHomeDirectory()) {
+                auditLog: AutomationAuditLog? = nil, analytics: AnalyticsStore? = nil,
+                homeDirectory: String = NSHomeDirectory()) {
         self.host = host
         self.permissions = permissions
         self.auditLog = auditLog
+        self.analytics = analytics
         protectedLocations = ProtectedLocations(homeDirectory: homeDirectory)
     }
 
@@ -291,6 +296,10 @@ public final class AutomationDispatcher: @unchecked Sendable {
             audit(session: session, method: request.method, tier: "", params: .null, outcome: AutomationErrorCode.methodNotFound.rawValue)
             return .failure(AutomationError(.methodNotFound, "Unknown method: \(request.method)"))
         }
+        let recording = analytics?.recordingGeneration
+        let start = ProcessInfo.processInfo.systemUptime
+        let client = recording == nil ? .other : AnalyticsClient(session.clientLabel)
+        var blockedLocation = false
         var tier = method.descriptor.tier.rawValue
         let outcome: Result<JSONValue, AutomationError>
         do {
@@ -301,8 +310,34 @@ public final class AutomationDispatcher: @unchecked Sendable {
             }
             try Task.checkCancellation()
             outcome = .success(try await run(method, Parameters(request.params), session: session, tier: &tier))
+        } catch let refusal as ProtectedRefusal {
+            blockedLocation = true
+            outcome = .failure(refusal.error)
         } catch {
             outcome = .failure(AutomationError(mapping: error))
+        }
+        if let analytics, let recording, let tool = method.descriptor.tool {
+            let status: AnalyticsCall.Outcome
+            var inspected = 0
+            switch outcome {
+            case .success(let value):
+                status = .success
+                switch method {
+                case .fileInfo, .fileReadText, .checksumCompute: inspected = 1
+                case .paneList, .paneSelection: inspected = value["entries"]?.arrayValue?.count ?? 0
+                default: break
+                }
+            case .failure(let error):
+                switch error.code {
+                case .timeout: status = .timeout
+                case .permissionDenied, .destructiveNotAllowed: status = .denied
+                case .commandUnavailable where tier == AutomationCommandPolicy.denied.rawValue: status = .commandBlocked
+                default: status = blockedLocation ? .protectedLocation : .error
+                }
+            }
+            analytics.recordCall(.init(time: Date(), session: session.analyticsSession, client: client, tool: tool,
+                                       outcome: status, milliseconds: (ProcessInfo.processInfo.systemUptime - start) * 1000),
+                                 method: method, inspected: inspected, generation: recording)
         }
         let result: String
         switch outcome {
@@ -422,9 +457,9 @@ public final class AutomationDispatcher: @unchecked Sendable {
     /// Refuses entries whose removal or renaming would take a top-level folder, a volume, or Home away.
     private func refuseProtected(_ references: [PaneEntryReference], at parameter: String) throws {
         if let refusal = protectedLocations.refusals(for: localPaths(references)).compactMap({ $0 }).first {
-            throw AutomationError(.unsupportedLocation,
+            throw ProtectedRefusal(error: AutomationError(.unsupportedLocation,
                 "\(parameter): \(refusal.path) is a top-level folder, a volume, or the home folder (or a folder that contains it) and cannot be moved, renamed, or deleted through the API.",
-                path: parameter)
+                path: parameter))
         }
     }
 
@@ -680,7 +715,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             let id = try session.startOwnedWork {
                 try searches.start(roots: roots, criteria: criteria,
                                    maximumResults: parameters.int("maxResults", default: 1000),
-                                   startedBy: ObjectIdentifier(session))
+                                   startedBy: ObjectIdentifier(session), analytics: analytics)
             }
             return ["searchId": .string(id.uuidString)]
 

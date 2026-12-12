@@ -287,6 +287,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         terminalObservers.values.forEach { $0(terminalSnapshot) }
     }
 
+    var analytics: AnalyticsStore?
     private lazy var trackedOperations = TrackedFileOperations(
         base: LocalFileOperations(),
         admission: admissionOrder,
@@ -301,7 +302,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             Task { @MainActor [weak self] in self?.operationFinished(id, report: report) }
         }
     )
-    private lazy var queue = FileOperationQueue(operations: trackedOperations, resolveConflict: { [weak self] conflict in
+    private lazy var queue = FileOperationQueue(operations: trackedOperations, analytics: analytics, resolveConflict: { [weak self] conflict in
         guard let self else { return .cancelRemaining }
         return await self.resolve(conflict)
     }, admission: admissionOrder, onOperationWithdrawn: { [weak self] id in
@@ -387,7 +388,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         precondition(paneQueue == nil)
         paneExecutor = executor
         paneQueue = FileOperationQueue(
-            paneOperations: executor,
+            paneOperations: executor, analytics: analytics,
             resolveConflict: { [weak self] conflict in
                 guard let self else { return .cancelRemaining }
                 return await self.resolve(conflict)

@@ -95,6 +95,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             checkbox(String(localized: "Show hidden files", comment: "Settings option to show hidden files."), id: "general.showHiddenFiles", tabID: "general", tabTitle: generalTitle, keywords: "hidden dotfiles visibility", value: settings.settings.general.showHiddenFiles),
             checkbox(String(localized: "Confirm destructive operations", comment: "Settings option to confirm destructive file operations."), id: "general.confirmDestructiveOperations", tabID: "general", tabTitle: generalTitle, keywords: "confirm delete trash overwrite warning", value: settings.settings.general.confirmDestructiveOperations),
             choiceRow(String(localized: "Quick search", comment: "Settings label for quick-search behavior."), id: "general.quickSearchMode", tabID: "general", tabTitle: generalTitle, keywords: "filter type search jump", titles: [String(localized: "Type to filter", comment: "Quick-search mode."), String(localized: "Type to select", comment: "Quick-search mode.")], selected: settings.settings.general.quickSearchMode == .typeToFilter ? 0 : 1),
+            checkbox(String(localized: "Record analytics on this Mac only"), id: "general.analyticsEnabled",
+                     tabID: "general", tabTitle: generalTitle, keywords: "analytics privacy", value: settings.settings.general.analyticsEnabled),
+            choiceRow(String(localized: "Keep analytics data"), id: "general.analyticsRetention", tabID: "general",
+                      tabTitle: generalTitle, keywords: "analytics retention privacy",
+                      titles: [String(localized: "30 Days"), String(localized: "90 Days"), String(localized: "365 Days"), String(localized: "Forever")],
+                      selected: AnalyticsRetention.allCases.firstIndex(of: settings.settings.general.analyticsRetention) ?? 1),
             checkbox(String(localized: "Automatically check for updates", comment: "Settings option to automatically check for new releases once per day."), id: "general.automaticallyCheckForUpdates", tabID: "general", tabTitle: generalTitle, keywords: "update release version check", value: settings.settings.general.automaticallyCheckForUpdates),
             buttonRow(String(localized: "Check for Updates…", comment: "Button in General settings to check for application updates."), action: #selector(checkForUpdates(_:)), identifier: "settings-check-for-updates", tabID: "general", tabTitle: generalTitle, keywords: "update release version")
         ])
@@ -990,6 +996,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         case "general.quickSearchMode":
             updated.general.quickSearchMode = selectedIndex == 0 ? .typeToFilter : .typeSelect
             changed = [.quickSearchMode]
+        case "general.analyticsEnabled":
+            updated.general.analyticsEnabled = isOn
+            changed = [.analytics]
+        case "general.analyticsRetention":
+            updated.general.analyticsRetention = AnalyticsRetention.allCases[safeIndex(selectedIndex, count: AnalyticsRetention.allCases.count)]
+            changed = [.analytics]
         case "general.automaticallyCheckForUpdates":
             updated.general.automaticallyCheckForUpdates = isOn
             changed = [.updates]
@@ -1141,6 +1153,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             case "general.showHiddenFiles": (control as? NSButton)?.state = value.general.showHiddenFiles ? .on : .off
             case "general.confirmDestructiveOperations": (control as? NSButton)?.state = value.general.confirmDestructiveOperations ? .on : .off
             case "general.quickSearchMode": (control as? NSPopUpButton)?.selectItem(at: value.general.quickSearchMode == .typeToFilter ? 0 : 1)
+            case "general.analyticsEnabled": (control as? NSButton)?.state = value.general.analyticsEnabled ? .on : .off
+            case "general.analyticsRetention":
+                (control as? NSPopUpButton)?.selectItem(at: AnalyticsRetention.allCases.firstIndex(of: value.general.analyticsRetention) ?? 1)
             case "general.automaticallyCheckForUpdates": (control as? NSButton)?.state = value.general.automaticallyCheckForUpdates ? .on : .off
             case "panels.fontWeight": (control as? NSPopUpButton)?.selectItem(at: weightIndex(activePanelFontWeight(from: panels)))
             case "panels.fontItalic": (control as? NSButton)?.state = activePanelFontItalic(from: panels) ? .on : .off

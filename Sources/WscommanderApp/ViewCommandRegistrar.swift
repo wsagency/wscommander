@@ -67,6 +67,11 @@ extension AppDelegate {
             self.restoreSelectedView(sender)
             self.refreshCommandSurfaces()
         }
+        dispatcher.register("window.analytics") { [weak self] _ in
+            guard let self else { return }
+            analytics?.show(parent: window, theme: settingsCoordinator.effectivePanels.workspaceAppearance.theme,
+                            dispatcher: commandDispatcher)
+        }
         dispatcher.register("window.showOperations") { [weak self] _ in self?.toggleOperations(nil) }
         dispatcher.register("navigation.hotlistEntry") { [weak self] payload in
             guard let self, let path = payload as? String else { return }

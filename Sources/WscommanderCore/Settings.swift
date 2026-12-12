@@ -92,6 +92,8 @@ public struct GeneralSettings: Codable, Equatable, Sendable {
     public var showHiddenFiles: Bool
     public var confirmDestructiveOperations: Bool
     public var quickSearchMode: QuickSearchMode
+    public var analyticsEnabled = true
+    public var analyticsRetention: AnalyticsRetention = .quarter
     public var automaticallyCheckForUpdates: Bool
 
     public init(startupLeft: PaneLocation? = nil, startupRight: PaneLocation? = nil,
@@ -107,6 +109,7 @@ public struct GeneralSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case analyticsEnabled, analyticsRetention
         case startupLeft, startupRight, showHiddenFiles, confirmDestructiveOperations, quickSearchMode, automaticallyCheckForUpdates
     }
 
@@ -120,6 +123,8 @@ public struct GeneralSettings: Codable, Equatable, Sendable {
             quickSearchMode: try values.decode(QuickSearchMode.self, forKey: .quickSearchMode),
             automaticallyCheckForUpdates: try values.decodeIfPresent(Bool.self, forKey: .automaticallyCheckForUpdates) ?? true
         )
+        analyticsEnabled = try values.decodeIfPresent(Bool.self, forKey: .analyticsEnabled) ?? true
+        analyticsRetention = try values.decodeIfPresent(AnalyticsRetention.self, forKey: .analyticsRetention) ?? .quarter
     }
 }
 
@@ -992,6 +997,7 @@ public enum SettingsChangedKey: String, Hashable, Sendable {
     case logging
     case automation
     case updates
+    case analytics
 }
 
 public struct SettingsRevision: RawRepresentable, Codable, Equatable, Sendable {

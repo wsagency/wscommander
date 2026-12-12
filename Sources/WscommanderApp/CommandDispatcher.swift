@@ -16,6 +16,7 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
     private let availabilityProvider: AvailabilityProvider
     private var handlers: [CommandID: Handler] = [:]
     private var additionalValidators: [CommandID: AdditionalValidator] = [:]
+    var analytics: AnalyticsStore?
     // The inactive AppKit smoke supplies the window that would normally be key.
     var menuKeyWindow: () -> NSWindow? = { NSApp.keyWindow }
 
@@ -51,6 +52,7 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
               additionalValidators[id]?() != false else { return false }
         // What the command changes in a pane is the user's, unless a client invoked it.
         if isInvokingForAutomation { ViewChangeTurn.automation { handler(sender) } } else { ViewChangeTurn.user { handler(sender) } }
+        if !isInvokingForAutomation { analytics?.recordCommand(id) }
         if definition.surfaces.contains(.palette) { settings.recordRecentCommand(id) }
         return true
     }
