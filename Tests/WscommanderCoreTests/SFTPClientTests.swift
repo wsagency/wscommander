@@ -236,7 +236,11 @@ final class SFTPClientTests: XCTestCase {
             defer { XCTAssertNil(session.cleanup()) }
             let upload = RemoteEditUpload(session: session, expected: session.version, bytes: Data("mine".utf8))
             let report = await PaneFileOperations(remote: provider).perform(upload.operation)
-            XCTAssertTrue(report.succeeded)
+            XCTAssertFalse(report.succeeded)
+            guard case .unconfirmed = upload.result, case .uploadUnconfirmed = report.items.first?.outcome else {
+                return XCTFail("Readback without a server checksum cannot confirm the upload")
+            }
+            XCTAssertTrue(upload.needsLocalRecovery)
             let backup = try XCTUnwrap(upload.retainedBackup)
             XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: backup)), Data("original".utf8))
             let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)

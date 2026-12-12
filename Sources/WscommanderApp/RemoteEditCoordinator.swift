@@ -16,6 +16,7 @@ final class RemoteEditCoordinator {
         var readBackCopy: Data?
         var recoveryData: Data? { latest ?? readBackCopy }
         var remoteBackups: [String] = []
+        var pathsToCheck: [String] = []
         var uploading = false
         var savedAs = false
         var quitCopy: URL?
@@ -118,10 +119,12 @@ final class RemoteEditCoordinator {
         app.operationPresenter.run(operation, in: app.window, notifyOnRemoval: true) { [weak self] report in
             guard let self else { return }
             if let path = upload.retainedBackup { edit.remoteBackups.append(path) }
+            if let path = upload.backupToCheck { edit.pathsToCheck.append(path) }
             guard !self.quitting else { return }
             edit.uploading = false
             switch upload.result {
-            case .uploaded(let version):
+            case .uploaded(let version), .unconfirmed(let version):
+                // A provisional baseline still goes through the full conflict check on the next save.
                 edit.baseline = version
                 edit.readBackCopy = upload.needsLocalRecovery ? data : nil
                 if edit.latest == data { edit.latest = nil }
@@ -129,8 +132,12 @@ final class RemoteEditCoordinator {
                     self.enqueue(edit, expected: version)
                     return
                 }
-                if let path = upload.retainedBackup {
-                    edit.editor?.window?.subtitle = String(localized: "Uploaded · Remote backup at \(path)")
+                if upload.needsLocalRecovery {
+                    if let path = upload.retainedBackup {
+                        edit.editor?.window?.subtitle = String(localized: "Upload unconfirmed · Remote backup at \(path)")
+                    } else {
+                        edit.editor?.window?.subtitle = String(localized: "Upload unconfirmed")
+                    }
                 } else {
                     edit.editor?.window?.subtitle = String(localized: "Remote file · Uploaded")
                 }
@@ -143,7 +150,9 @@ final class RemoteEditCoordinator {
                 self.failed(edit, message: String(localized: "The remote file changed. Overwrite that version or save a local copy."), conflict: current)
             case nil:
                 if case .failed(let reason) = report.items.first?.outcome {
-                    self.failed(edit, message: reason)
+                    let hasBackup = upload.backupToCheck != nil || upload.retainedBackup != nil
+                    let advice = hasBackup && edit.editor != nil ? "\n\n" + self.recoveryAdvice : ""
+                    self.failed(edit, message: reason + advice)
                 } else {
                     self.failed(edit, message: String(localized: "Operation cancelled."))
                 }
@@ -155,7 +164,7 @@ final class RemoteEditCoordinator {
         guard let window = edit.editor?.window else { finishIfClosed(edit, failure: message); return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = String(localized: "Remote changes not uploaded")
+        alert.messageText = String(localized: "Remote save needs attention")
         window.subtitle = alert.messageText
         alert.informativeText = message
         alert.addButton(withTitle: String(localized: "Cancel"))
@@ -174,9 +183,20 @@ final class RemoteEditCoordinator {
         if let kept = session.cleanup() { app.activePane.setStatus(kept) }
     }
 
+    private var recoveryAdvice: String {
+        String(localized: "Refresh the remote folder and show hidden files. Compare the original, backup and local copy. Restore a verified backup only if the original name is free.")
+    }
+
     private func backupNotice(_ edit: Edit) -> String {
-        guard !edit.remoteBackups.isEmpty else { return "" }
-        return "\n\n" + String(localized: "Backups kept on the server") + "\n" + edit.remoteBackups.joined(separator: "\n")
+        var sections: [String] = []
+        if !edit.remoteBackups.isEmpty {
+            sections.append(String(localized: "Backups kept on the server") + "\n" + edit.remoteBackups.joined(separator: "\n"))
+        }
+        if !edit.pathsToCheck.isEmpty {
+            sections.append(String(localized: "Check these remote paths") + "\n" + edit.pathsToCheck.joined(separator: "\n"))
+        }
+        guard !sections.isEmpty else { return "" }
+        return "\n\n" + (sections + [recoveryAdvice]).joined(separator: "\n\n")
     }
 
     private func finishIfClosed(_ edit: Edit, failure: String? = nil) {
@@ -187,7 +207,7 @@ final class RemoteEditCoordinator {
                 if copy != edit.session.fileURL { cleanup(edit.session) }
                 let path = copy.path
                 let alert = NSAlert()
-                alert.messageText = edit.latest == nil ? String(localized: "Local copies kept") : String(localized: "Remote changes not uploaded")
+                alert.messageText = edit.latest == nil ? String(localized: "Upload unconfirmed") : String(localized: "Remote save needs attention")
                 alert.informativeText = String(localized: "Your local copy is at \(path).") + backupNotice(edit)
                 if let failure { alert.informativeText += "\n\n" + failure }
                 alert.beginSheetModal(for: app.window)
@@ -198,10 +218,11 @@ final class RemoteEditCoordinator {
             }
         } else {
             cleanup(edit.session)
-            if !edit.remoteBackups.isEmpty {
+            let notice = backupNotice(edit)
+            if !notice.isEmpty {
                 let alert = NSAlert()
-                alert.messageText = String(localized: "Backups kept on the server")
-                alert.informativeText = edit.remoteBackups.joined(separator: "\n")
+                alert.messageText = String(localized: "Remote save needs attention")
+                alert.informativeText = notice.trimmingCharacters(in: .newlines)
                 alert.beginSheetModal(for: app.window)
             }
         }
@@ -211,7 +232,7 @@ final class RemoteEditCoordinator {
     private func recoveryFailed(_ edit: Edit, kept: [String] = []) {
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = String(localized: "Remote changes not uploaded")
+        alert.messageText = String(localized: "Remote save needs attention")
         alert.informativeText = String(localized: "Could not verify a local copy. Your edits are still in memory. Free disk space and try again before quitting.")
         alert.addButton(withTitle: String(localized: "Cancel"))
         if !kept.isEmpty {
@@ -226,7 +247,7 @@ final class RemoteEditCoordinator {
     func prepareToQuit() -> Bool {
         if edits.contains(where: { $0.latest != nil && !$0.savedAs }) {
             let alert = NSAlert()
-            alert.messageText = String(localized: "Remote changes not uploaded")
+            alert.messageText = String(localized: "Remote save needs attention")
             alert.informativeText = String(localized: "Quitting stops pending uploads. Keep local copies in Application Support?")
             alert.addButton(withTitle: String(localized: "Cancel"))
             alert.addButton(withTitle: String(localized: "Keep Copies and Quit"))
@@ -254,8 +275,12 @@ final class RemoteEditCoordinator {
         for task in openings.values { await task.value }
         var paths: [String] = []
         for edit in edits {
-            if let copy = edit.quitCopy { paths.append(copy.path + backupNotice(edit)) }
-            else if !edit.remoteBackups.isEmpty { paths.append(backupNotice(edit)) }
+            if let copy = edit.quitCopy {
+                let status = edit.readBackCopy == nil ? "" : String(localized: "Upload unconfirmed") + "\n"
+                paths.append(status + copy.path + backupNotice(edit))
+            } else if !edit.remoteBackups.isEmpty || !edit.pathsToCheck.isEmpty {
+                paths.append(backupNotice(edit))
+            }
             if edit.quitCopy != edit.session.fileURL { cleanup(edit.session) }
         }
         edits.removeAll()

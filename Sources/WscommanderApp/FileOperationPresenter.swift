@@ -699,7 +699,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
         endForeground(id)
         publishTerminal(rows[index])
-        if case .failed = state { announce(String(localized: "Operation failed"), priority: .high) }
+        if report.items.first?.outcome == .uploadUnconfirmed { announce(String(localized: "Upload unconfirmed"), priority: .high) }
+        else if case .failed = state { announce(String(localized: "Operation failed"), priority: .high) }
         else if state == .cancelled { announce(String(localized: "Operation cancelled")) }
         else { announce(String(localized: "Operation finished")) }
         let completion = paneCompletions.removeValue(forKey: id)
@@ -1895,6 +1896,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
     }
     private static func state(for report: PaneOperationReport) -> FileOperationQueueState {
+        if report.items.first?.outcome == .uploadUnconfirmed { return .failed(String(localized: "Upload unconfirmed")) }
         if report.wasCancelled || report.items.contains(where: { $0.outcome == .cancelled }) { return .cancelled }
         if report.items.contains(where: { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }) {
             return .failed(String(localized: "Operation failed"))
