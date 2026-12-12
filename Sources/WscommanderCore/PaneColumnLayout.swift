@@ -85,6 +85,21 @@ private enum PaneColumnLocation: Codable, Hashable, Sendable {
     private static func archivePath(_ path: String) -> String { path.split(separator: "/").joined(separator: "/") }
 }
 
+extension PaneEntryReference {
+    /// The stable, credential-free provider address used by Get Info and Copy Path.
+    public var inspectorPath: String {
+        switch self {
+        case .local(let url): return url.path
+        case .remote(let profileID, let path):
+            return "remote:\(profileID):\(RemotePaneLocationProvider.normalize(path))"
+        case .archive(let archive, let member):
+            let location = PaneColumnLocation(.archive(archiveURL: archive, innerPath: member))
+            guard case .archive(let file, let nested, let path) = location else { return "" }
+            return "archive:" + ([file] + nested + [path]).joined(separator: "!/")
+        }
+    }
+}
+
 public struct PaneColumnLayouts: Codable, Equatable, Sendable {
     private var defaultLayout: PaneColumnLayout?
     private var overrides: [PaneColumnLocation: PaneColumnLayout] = [:]

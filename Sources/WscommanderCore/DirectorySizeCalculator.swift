@@ -29,7 +29,7 @@ public enum DirectorySizeCalculator {
 
     /// Computes the total byte size of regular files inside `url`, skipping symlink descendants.
     /// Uses Darwin `getattrlistbulk` with a single reusable buffer and open descriptor per directory,
-    /// falling back per subtree to `FileManager.enumerator` when the filesystem rejects bulk queries.
+    /// falling back per directory to `readdir` when the filesystem rejects bulk queries.
     /// Returns `nil` if `isCancelled()` becomes `true`.
     public static func recursiveSize(
         of url: URL,
@@ -50,11 +50,13 @@ public enum DirectorySizeCalculator {
 
     /// The inspector needs allocation and descendant count in the same pass. Keep the
     /// pane's Space shortcut on the cheaper data-length-only request.
-    public static func recursiveSummary(of url: URL, isCancelled: () -> Bool = { false }) -> Summary? {
-        scan(url, includeAllocation: true, isCancelled: isCancelled, progressIntervalNanoseconds: 0, onProgress: nil)
+    public static func recursiveSummary(of url: URL, expected: LocalListingIdentity? = nil,
+                                        isCancelled: () -> Bool = { false }) -> Summary? {
+        scan(url, includeAllocation: true, expected: expected, isCancelled: isCancelled, progressIntervalNanoseconds: 0, onProgress: nil)
     }
 
-    private static func scan(_ url: URL, includeAllocation: Bool, isCancelled: () -> Bool,
+    private static func scan(_ url: URL, includeAllocation: Bool, expected: LocalListingIdentity? = nil,
+                             isCancelled: () -> Bool,
                              progressIntervalNanoseconds: UInt64, onProgress: ((Int64) -> Void)?) -> Summary? {
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bulkBufferSize, alignment: 16)
         defer { buffer.deallocate() }
@@ -69,7 +71,24 @@ public enum DirectorySizeCalculator {
 
         if includeAllocation { attributes.fileattr |= UInt32(ATTR_FILE_ALLOCSIZE) }
 
-        var stack: [(path: String, isRoot: Bool)] = [(url.standardizedFileURL.path, true)]
+        if isCancelled() { return nil }
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        var root = stat()
+        guard lstat(url.path, &root) == 0, root.st_mode & S_IFMT == S_IFDIR,
+              expected.map({ $0 == LocalListingIdentity(root) }) ?? true else { return Summary(incomplete: true) }
+        let rootFD = open(url.path, flags | O_NOFOLLOW)
+        guard rootFD >= 0 else { return Summary(incomplete: true) }
+        defer { close(rootFD) }
+
+        // Pin the root but never retain one descriptor per queued folder or per level.
+        // O_NOFOLLOW alone protects only the leaf, not intermediate components.
+        typealias Version = LocalFileOperations.EntryVersion
+        func matches(_ version: Version, _ info: stat) -> Bool {
+            let actual = Version(info: info)
+            return version.matchesIdentity(actual) && version.matches(actual)
+        }
+        let rootVersion = Version(info: root)
+        var stack: [(path: String, version: Version)] = [("", rootVersion)]
         var result = Summary()
         var lastReportedTotal: Int64 = -1
         var lastReportTime = DispatchTime.now().uptimeNanoseconds
@@ -86,21 +105,39 @@ public enum DirectorySizeCalculator {
 
         while let current = stack.popLast() {
             if isCancelled() { return nil }
-            let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (current.isRoot && !includeAllocation ? 0 : O_NOFOLLOW)
-            let fd = current.path.withCString { Darwin.open($0, flags) }
-            if fd < 0 {
+            let isRoot = current.path.isEmpty
+            let fd = isRoot ? rootFD : openat(rootFD, current.path, flags | O_NOFOLLOW_ANY)
+            guard fd >= 0 else { result.incomplete = true; continue }
+            defer { if !isRoot { close(fd) } }
+            var opened = stat()
+            guard fstat(fd, &opened) == 0, matches(current.version, opened) else {
                 result.incomplete = true
                 continue
+            }
+
+            func inspect(_ name: String, expectingDirectory: Bool) {
+                var st = stat()
+                guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    result.incomplete = true
+                    return
+                }
+                if st.st_mode & S_IFMT == S_IFDIR {
+                    let path = isRoot ? name : current.path + "/" + name
+                    stack.append((path, Version(info: st)))
+                } else if expectingDirectory {
+                    result.incomplete = true
+                } else if st.st_mode & S_IFMT == S_IFREG {
+                    addSaturated(st.st_size, to: &result.bytes)
+                    addSaturated(st.st_blocks * 512, to: &result.allocated)
+                    reportProgress(result.bytes)
+                }
             }
 
             var needsFallback = false
             var firstBatch = true
 
             drainLoop: while true {
-                if isCancelled() {
-                    Darwin.close(fd)
-                    return nil
-                }
+                if isCancelled() { return nil }
                 let count = Darwin.getattrlistbulk(fd, &attributes, buffer, bulkBufferSize, 0)
                 if count < 0 {
                     let err = errno
@@ -117,10 +154,7 @@ public enum DirectorySizeCalculator {
 
                 var cursor = buffer
                 for _ in 0..<count {
-                    if isCancelled() {
-                        Darwin.close(fd)
-                        return nil
-                    }
+                    if isCancelled() { return nil }
                     let recordLength = Int(cursor.loadUnaligned(as: UInt32.self))
                     guard recordLength >= MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size,
                           recordLength <= bulkBufferSize else {
@@ -178,21 +212,10 @@ public enum DirectorySizeCalculator {
                     }
 
                     result.itemCount += 1
-                    let childPath = current.path == "/" ? "/\(name)" : "\(current.path)/\(name)"
                     if entryError != 0 || (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) == 0
+                        || objectType == VDIR.rawValue
                         || (objectType == VREG.rawValue && (!hasSize || (includeAllocation && !hasAllocation))) {
-                        var st = stat()
-                        if Darwin.lstat(childPath, &st) != 0 {
-                            result.incomplete = true
-                        } else if st.st_mode & S_IFMT == S_IFDIR {
-                            stack.append((childPath, false))
-                        } else if st.st_mode & S_IFMT == S_IFREG {
-                            addSaturated(st.st_size, to: &result.bytes)
-                            addSaturated(st.st_blocks * 512, to: &result.allocated)
-                            reportProgress(result.bytes)
-                        }
-                    } else if objectType == VDIR.rawValue {
-                        stack.append((childPath, false))
+                        inspect(name, expectingDirectory: objectType == VDIR.rawValue)
                     } else if objectType == VREG.rawValue {
                         addSaturated(size, to: &result.bytes)
                         addSaturated(allocation, to: &result.allocated)
@@ -202,65 +225,53 @@ public enum DirectorySizeCalculator {
                 }
             }
 
-            Darwin.close(fd)
-
             if needsFallback {
-                guard enumerateSubtreeFallback(
-                    at: URL(fileURLWithPath: current.path, isDirectory: true),
-                    result: &result,
-                    includeAllocation: includeAllocation,
-                    isCancelled: isCancelled,
-                    reportProgress: reportProgress
-                ) else {
-                    return nil
+                // Use a fresh stream so a rejected bulk query cannot affect its offset.
+                let streamFD = openat(fd, ".", flags)
+                guard streamFD >= 0 else { result.incomplete = true; continue }
+                guard let stream = fdopendir(streamFD) else {
+                    close(streamFD)
+                    result.incomplete = true
+                    continue
+                }
+                defer { closedir(stream) }
+                while true {
+                    if isCancelled() { return nil }
+                    errno = 0
+                    guard let entry = readdir(stream) else {
+                        if errno != 0 { result.incomplete = true }
+                        break
+                    }
+                    let capacity = Int(entry.pointee.d_namlen) + 1
+                    let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                        $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
+                    }
+                    if name == "." || name == ".." { continue }
+                    result.itemCount += 1
+                    inspect(name, expectingDirectory: false)
+                }
+            }
+
+            // Detect a directory moved or replaced while its descriptor was being read.
+            if !isRoot && includeAllocation {
+                let check = openat(rootFD, current.path, flags | O_NOFOLLOW_ANY)
+                guard check >= 0 else { result.incomplete = true; continue }
+                defer { close(check) }
+                if fstat(check, &opened) != 0 || !matches(current.version, opened) {
+                    result.incomplete = true
                 }
             }
         }
-
-        return isCancelled() ? nil : result
+        if isCancelled() { return nil }
+        if lstat(url.path, &root) != 0 || !matches(rootVersion, root) {
+            result.incomplete = true
+        }
+        return result
     }
 
     private static func addSaturated(_ bytes: Int64, to total: inout Int64) {
         let positive = max(0, bytes)
         let (sum, overflow) = total.addingReportingOverflow(positive)
         total = overflow ? .max : sum
-    }
-
-    private static func enumerateSubtreeFallback(
-        at url: URL,
-        result: inout Summary,
-        includeAllocation: Bool,
-        isCancelled: () -> Bool,
-        reportProgress: (Int64) -> Void
-    ) -> Bool {
-        var keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
-        if includeAllocation { keys.insert(.totalFileAllocatedSizeKey) }
-        var incomplete = false
-        defer { if incomplete { result.incomplete = true } }
-        guard let enumerator = FileManager.default.enumerator(
-            at: url,
-            includingPropertiesForKeys: Array(keys),
-            options: [], errorHandler: { _, _ in incomplete = true; return true }
-        ) else {
-            incomplete = true
-            return !isCancelled()
-        }
-        while let item = enumerator.nextObject() as? URL {
-            if isCancelled() { return false }
-            result.itemCount += 1
-            guard let values = try? item.resourceValues(forKeys: keys) else { incomplete = true; continue }
-            if values.isSymbolicLink == true {
-                enumerator.skipDescendants()
-                continue
-            }
-            guard values.isDirectory != true else { continue }
-            addSaturated(Int64(values.fileSize ?? 0), to: &result.bytes)
-            if includeAllocation {
-                addSaturated(Int64(values.totalFileAllocatedSize ?? 0), to: &result.allocated)
-                if values.fileSize == nil || values.totalFileAllocatedSize == nil { incomplete = true }
-            }
-            reportProgress(result.bytes)
-        }
-        return !isCancelled()
     }
 }

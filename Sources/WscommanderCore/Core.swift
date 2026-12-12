@@ -94,6 +94,25 @@ public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
     }
 }
 
+/// Captured with the listing, before any asynchronous inspector work can be scheduled.
+public struct LocalListingIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+
+    init(device: dev_t, inode: ino_t, birth: timespec) {
+        self.device = device
+        self.inode = inode
+        birthSeconds = birth.tv_sec
+        birthNanoseconds = birth.tv_nsec
+    }
+
+    init(_ info: stat) {
+        self.init(device: info.st_dev, inode: info.st_ino, birth: info.st_birthtimespec)
+    }
+}
+
 public struct FileEntry: Equatable, Sendable, Identifiable {
     public let url: URL
     public let name: String
@@ -101,16 +120,19 @@ public struct FileEntry: Equatable, Sendable, Identifiable {
     public let size: Int64
     public let modifiedAt: Date?
     public let attributes: String
+    public let localIdentity: LocalListingIdentity?
 
     public var id: String { url.path }
 
-    public init(url: URL, name: String, isDirectory: Bool, size: Int64, modifiedAt: Date?, attributes: String = "") {
+    public init(url: URL, name: String, isDirectory: Bool, size: Int64, modifiedAt: Date?, attributes: String = "",
+                localIdentity: LocalListingIdentity? = nil) {
         self.url = url
         self.name = name
         self.isDirectory = isDirectory
         self.size = size
         self.modifiedAt = modifiedAt
         self.attributes = attributes
+        self.localIdentity = localIdentity
     }
 }
 
@@ -194,7 +216,7 @@ public struct LocalDirectoryListing: DirectoryListing {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             result.append(makeEntry(url: url, name: url.lastPathComponent, mode: fileStat.st_mode, flags: fileStat.st_flags,
-                                    size: fileStat.st_size, seconds: fileStat.st_mtimespec.tv_sec, nanoseconds: fileStat.st_mtimespec.tv_nsec))
+                                    identity: LocalListingIdentity(fileStat), size: fileStat.st_size, seconds: fileStat.st_mtimespec.tv_sec, nanoseconds: fileStat.st_mtimespec.tv_nsec))
         }
         return result
     }
@@ -206,7 +228,8 @@ public struct LocalDirectoryListing: DirectoryListing {
 
         var attributes = attrlist()
         attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
-        attributes.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS) | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_OBJTYPE) |
+        attributes.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS) | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_DEVID) |
+            UInt32(ATTR_CMN_OBJTYPE) | UInt32(ATTR_CMN_CRTIME) |
             UInt32(ATTR_CMN_MODTIME) | UInt32(ATTR_CMN_ACCESSMASK) | UInt32(ATTR_CMN_FLAGS) |
             UInt32(ATTR_CMN_FILEID) | UInt32(ATTR_CMN_ERROR)
         attributes.fileattr = UInt32(ATTR_FILE_DATALENGTH)
@@ -235,6 +258,9 @@ public struct LocalDirectoryListing: DirectoryListing {
                 field = field.advanced(by: MemoryLayout<attribute_set_t>.size)
 
                 var name: String?
+                var device: dev_t?
+                var birth: timespec?
+                var identity: LocalListingIdentity?
                 var objectType: fsobj_type_t = 0
                 var mode: UInt32 = 0
                 var flags: UInt32 = 0
@@ -254,9 +280,17 @@ public struct LocalDirectoryListing: DirectoryListing {
                     name = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
                     field = field.advanced(by: MemoryLayout<attrreference_t>.size)
                 }
+                if returned.commonattr & UInt32(ATTR_CMN_DEVID) != 0 {
+                    device = field.loadUnaligned(as: dev_t.self)
+                    field = field.advanced(by: MemoryLayout<dev_t>.size)
+                }
                 if returned.commonattr & UInt32(ATTR_CMN_OBJTYPE) != 0 {
                     objectType = field.loadUnaligned(as: fsobj_type_t.self)
                     field = field.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_CRTIME) != 0 {
+                    birth = field.loadUnaligned(as: timespec.self)
+                    field = field.advanced(by: MemoryLayout<timespec>.size)
                 }
                 if returned.commonattr & UInt32(ATTR_CMN_MODTIME) != 0 {
                     let time = field.loadUnaligned(as: timespec.self)
@@ -273,6 +307,9 @@ public struct LocalDirectoryListing: DirectoryListing {
                     field = field.advanced(by: MemoryLayout<UInt32>.size)
                 }
                 if returned.commonattr & UInt32(ATTR_CMN_FILEID) != 0 {
+                    if let device, let birth {
+                        identity = LocalListingIdentity(device: device, inode: field.loadUnaligned(as: ino_t.self), birth: birth)
+                    }
                     field = field.advanced(by: MemoryLayout<UInt64>.size)
                 }
                 if returned.commonattr & UInt32(ATTR_CMN_ERROR) != 0 {
@@ -297,7 +334,7 @@ public struct LocalDirectoryListing: DirectoryListing {
                 result.append(FileEntry(url: url, name: name, isDirectory: isDirectory,
                                         size: directoryType ? 0 : size,
                                         modifiedAt: Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanoseconds) / 1_000_000_000),
-                                        attributes: attributes))
+                                        attributes: attributes, localIdentity: identity))
                 cursor = recordEnd
             }
         }
@@ -309,7 +346,7 @@ public struct LocalDirectoryListing: DirectoryListing {
         return fstatat(fd, name, &targetStat, 0) == 0 && targetStat.st_mode & S_IFMT == S_IFDIR
     }
 
-    private static func makeEntry(url: URL, name: String, mode: mode_t, flags: UInt32, size: off_t,
+    private static func makeEntry(url: URL, name: String, mode: mode_t, flags: UInt32, identity: LocalListingIdentity, size: off_t,
                                   seconds: Int, nanoseconds: Int) -> FileEntry {
         let isDirectory = mode & S_IFMT == S_IFDIR
         let hidden = name.hasPrefix(".") || flags & UInt32(UF_HIDDEN) != 0
@@ -317,7 +354,7 @@ public struct LocalDirectoryListing: DirectoryListing {
         let attributes = "\((isDirectory ? "d" : "-"))\((mode & S_IRUSR != 0) ? "r" : "-")\((mode & S_IWUSR != 0) ? "w" : "-")\((mode & S_IXUSR != 0) ? "x" : "-")\(hidden ? "h" : "")\(symbolicLink ? "l" : "")"
         return FileEntry(url: url, name: name, isDirectory: isDirectory, size: isDirectory ? 0 : Int64(size),
                          modifiedAt: Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanoseconds) / 1_000_000_000),
-                         attributes: attributes)
+                         attributes: attributes, localIdentity: identity)
     }
 }
 

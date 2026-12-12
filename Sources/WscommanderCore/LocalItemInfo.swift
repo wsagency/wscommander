@@ -17,10 +17,7 @@ public struct LocalItemInfo: Sendable {
     public var isDirectory: Bool { version.info.st_mode & S_IFMT == S_IFDIR }
     public var bytes: Int64 { version.info.st_size }
     public var allocated: Int64 { version.info.st_blocks * 512 }
-    public var canChangeFlags: Bool {
-        (isRegularFile || isDirectory) && version.info.st_uid == geteuid()
-            && version.info.st_flags & UInt32(SF_IMMUTABLE | SF_DATALESS) == 0
-    }
+    public let canChangeFlags: Bool
 
     public init(entry: PaneEntry, allowingRename: Bool, replacing previous: LocalItemInfo? = nil) async throws {
         guard case .local(let url) = entry.reference,
@@ -31,7 +28,17 @@ public struct LocalItemInfo: Sendable {
         case S_IFLNK: .symbolicLink
         default: .file
         }
-        guard kind == entry.kind else { throw CorePOSIXError(ESTALE) }
+        guard kind == entry.kind, entry.localIdentity.map({ $0 == LocalListingIdentity(version.info) }) ?? true else {
+            throw CorePOSIXError(ESTALE)
+        }
+        // Providers without a stable identity can supply metadata, never edit authority.
+        let identified = entry.localIdentity != nil
+        if version.isRegularFile {
+            if let size = entry.size, size != UInt64(clamping: version.info.st_size) { throw CorePOSIXError(ESTALE) }
+            let time = version.info.st_mtimespec
+            let modified = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
+            if let listed = entry.modifiedAt, listed != modified { throw CorePOSIXError(ESTALE) }
+        }
         self.url = url
         self.version = version
         attributes = try FileAttributesEditing.read(url)
@@ -41,10 +48,13 @@ public struct LocalItemInfo: Sendable {
         let resources = attributes.isSymbolicLink ? nil : try? url.resourceValues(forKeys: [.addedToDirectoryDateKey, .contentTypeKey])
         dateAdded = resources?.addedToDirectoryDate
         contentType = resources?.contentType
-        if allowingRename, !attributes.isLocked, !attributes.isSymbolicLink,
+        canChangeFlags = identified && FileAttributesEditing.canChangeFlags(at: url, expected: version)
+        if identified, allowingRename, !attributes.isLocked, !attributes.isSymbolicLink,
            version.info.st_flags & UInt32(SF_IMMUTABLE) == 0,
            FileManager.default.isWritableFile(atPath: url.deletingLastPathComponent().path) {
-            renameSource = try? await InteractiveRenameSource(capturing: entry)
+            let source = try? await InteractiveRenameSource(capturing: entry)
+            if let captured = source?.localVersion, !version.matches(captured) { throw CorePOSIXError(ESTALE) }
+            renameSource = source
         } else {
             renameSource = nil
         }
@@ -79,26 +89,50 @@ public struct LocalSelectionInfo: Sendable {
     public private(set) var tags = Set<String>()
 
     public init(_ entries: [PaneEntry]) {
+        // Branch View can mark both a folder and its descendants. Compare whole
+        // components byte-for-byte, without folding case or Unicode spellings.
+        var directories = Set<Data>()
+        for entry in entries where entry.kind == .directory {
+            guard !Task.isCancelled else { return }
+            if case .local(let url) = entry.reference { directories.insert(Data(url.path.utf8)) }
+        }
         for entry in entries {
             guard !Task.isCancelled else { return }
             guard case .local(let url) = entry.reference else { continue }
+            var st = stat()
+            guard lstat(url.path, &st) == 0,
+                  entry.localIdentity.map({ $0 == LocalListingIdentity(st) }) ?? true else {
+                incomplete = true
+                continue
+            }
             if entries.count > 1 {
                 if let attributes = try? FileAttributesEditing.read(url) {
                     modes.insert(attributes.permissions)
                     tags.formUnion(attributes.tags ?? [])
                 } else { incomplete = true }
             }
+            if Self.isCovered(url.path, by: directories) { continue }
             if entry.kind == .directory {
-                guard let folder = DirectorySizeCalculator.recursiveSummary(of: url, isCancelled: { Task.isCancelled }) else { return }
+                guard let folder = DirectorySizeCalculator.recursiveSummary(
+                    of: url, expected: LocalListingIdentity(st), isCancelled: { Task.isCancelled }
+                ) else { return }
                 contents += folder.itemCount
                 incomplete = incomplete || folder.incomplete
                 add(folder.bytes, folder.allocated)
             } else {
-                var st = stat()
-                guard lstat(url.path, &st) == 0 else { incomplete = true; continue }
                 add(st.st_size, st.st_blocks * 512)
             }
         }
+    }
+
+    static func isCovered(_ path: String, by directories: Set<Data>) -> Bool {
+        guard !directories.isEmpty else { return false }
+        let bytes = path.utf8
+        if path != "/", directories.contains(Data([47])) { return true }
+        for slash in bytes.indices where bytes[slash] == 47 && slash != bytes.startIndex {
+            if directories.contains(Data(bytes[..<slash])) { return true }
+        }
+        return false
     }
 
     private mutating func add(_ size: Int64, _ allocation: Int64) {

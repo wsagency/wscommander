@@ -314,11 +314,26 @@ public enum FileAttributesEditing {
         return flags
     }
 
+    private static let flagOpenOptions = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW
+
+    static func canChangeFlags(at url: URL, expected: LocalFileOperations.EntryVersion) -> Bool {
+        let info = expected.info
+        guard expected.isRegularFile || info.st_mode & S_IFMT == S_IFDIR,
+              info.st_uid == geteuid(), info.st_flags & UInt32(SF_IMMUTABLE | SF_DATALESS) == 0 else { return false }
+        let fd = open(url.path, flagOpenOptions)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var current = stat()
+        var volume = statfs()
+        return fstat(fd, &current) == 0 && expected.matches(.init(info: current))
+            && fstatfs(fd, &volume) == 0 && volume.f_flags & UInt32(MNT_RDONLY) == 0
+    }
+
     /// Keep a flag edit bound to the exact version displayed before the user clicked.
     /// Even a path replacement after fstat cannot redirect fchflags to a different file.
     static func changeFlags(at url: URL, expected: LocalFileOperations.EntryVersion,
                             hidden: Bool?, locked: Bool?) throws {
-        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        let fd = open(url.path, flagOpenOptions)
         guard fd >= 0 else { throw CorePOSIXError(errno) }
         defer { close(fd) }
         var current = stat()

@@ -13570,20 +13570,55 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
             && !pane.isListingInProgress && pane.displayedEntries.contains { $0.name == "renamed.txt" }
     }
     if let sheet = window.attachedSheet { window.endSheet(sheet) }
+    if geteuid() != 0 {
+        let directory = home.appendingPathComponent("info-capabilities", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("owned")
+        try Data("hello".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o200], ofItemAtPath: url.path)
+        guard let listed = try BranchListing.list(root: directory).entries.first else {
+            throw smokeError("Get Info could not list its capability fixture.")
+        }
+        let captured = PaneEntry(id: .local(url.path), reference: .local(url), name: listed.name, kind: .file,
+                                 size: 5, modifiedAt: listed.modifiedAt, localIdentity: listed.localIdentity)
+        for replaced in [false, true] {
+            if replaced {
+                try FileManager.default.moveItem(at: url, to: directory.appendingPathComponent("original"))
+                try Data("other".utf8).write(to: url)
+            }
+            let controller = GetInfoWindowController(entries: [captured], location: "Local", allowingRename: true)
+            defer { controller.close() }
+            guard let view = controller.window?.contentView else { throw smokeError("Get Info has no content.") }
+            try waitForSmokeCondition("Get Info failed to resolve the captured file's capabilities.") {
+                replaced ? value("status", in: view)?.isEmpty == false : value("permissions", in: view)?.contains("0200") == true
+            }
+            let disabled = replaced ? ["locked", "hidden", "rename"] : ["locked", "hidden"]
+            guard disabled.allSatisfy({ (findSmokeView("info-" + $0, in: view) as? NSButton)?.isEnabled == false }) else {
+                throw smokeError("Get Info enabled an unsafe edit.")
+            }
+        }
+    }
     let archiveURL = root.appendingPathComponent("a.zip")
-    let providers: [(PaneEntryID, PaneEntryReference)] = [
-        (.remote("test", "/dir/example"), .remote(profileID: "test", path: "/dir/example")),
-        (.archive(archiveURL.path, "dir/example"), .archive(archiveURL: archiveURL, path: "dir/example"))
+    let providers: [(PaneEntryID, PaneEntryReference, String)] = [
+        (.remote("test", "/dir/example"), .remote(profileID: "test", path: "/dir/example"), "remote:test:/dir/example"),
+        (.archive(archiveURL.path, "dir/example"), .archive(archiveURL: archiveURL, path: "dir/example"),
+         "archive:\(archiveURL.standardizedFileURL.path)!/dir/example")
     ]
-    for (id, reference) in providers {
+    for (id, reference, expectedPath) in providers {
         let entry = PaneEntry(id: id, reference: reference, name: "example",
                               kind: .file, size: 12, modifiedAt: nil, attributes: "644")
         let remote = GetInfoWindowController(entries: [entry], location: "test")
         guard let view = remote.window?.contentView, value("size", in: view) == "12 B",
-              value("path", in: view)?.hasSuffix("/dir/example") == true,
+              value("path", in: view) == expectedPath,
+              let copyPath = findSmokeView("info-copy", in: view) as? NSButton,
               value("attributes", in: view) == "644",
               ["rename", "locked", "hidden", "calculate", "tags"].allSatisfy({ findSmokeView("info-" + $0, in: view) == nil }) else {
             throw smokeError("Get Info exposed local controls for an archive or remote item.")
+        }
+        copyPath.performClick(nil)
+        guard pasteboard.string(forType: .string) == expectedPath else {
+            throw smokeError("Get Info lost the provider identity when copying a path.")
         }
         remote.close()
     }
@@ -14239,6 +14274,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     try FileManager.default.createDirectory(at: auditRoot, withIntermediateDirectories: true)
     let fixture = auditRoot.appendingPathComponent("accessible-result.txt")
     try Data("accessibility fixture".utf8).write(to: fixture)
+    let fixtureIdentity = try BranchListing.list(root: auditRoot).entries.first { $0.name == fixture.lastPathComponent }?.localIdentity
     let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
     let settings = SettingsCoordinator(url: auditRoot.appendingPathComponent("settings.json"))
     let dispatcher = CommandDispatcher(registry: registry, settings: settings) { CommandAvailabilityContext() }
@@ -14280,7 +14316,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         ),
         GetInfoWindowController(entries: [
             PaneEntry(id: .local(fixture.path), reference: .local(fixture), name: fixture.lastPathComponent,
-                      kind: .file, size: nil, modifiedAt: nil)
+                      kind: .file, size: nil, modifiedAt: nil, localIdentity: fixtureIdentity)
         ], location: "Local", allowingRename: true),
         HelpWindowController(commandRegistry: registry, bindingsProvider: { dispatcher.effectiveBindings(for: $0) }, onOpenURL: { _ in })
     ]

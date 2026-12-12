@@ -128,7 +128,8 @@ final class PaneBranchViewAdapter: NSObject {
                             name: branchEntry.name,
                             kind: branchEntry.isDirectory ? .directory : .file,
                             size: UInt64(max(0, branchEntry.size)),
-                            modifiedAt: branchEntry.modifiedAt
+                            modifiedAt: branchEntry.modifiedAt,
+                            localIdentity: branchEntry.localIdentity
                         ))
                         paths[id] = path
                     }

@@ -222,6 +222,13 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertFalse(json.contains("password"))
         XCTAssertFalse(json.contains("secret-value"))
     }
+    func testInspectorRemotePathIncludesProfileAndNormalizesComponents() {
+        let first = PaneEntryReference.remote(profileID: "first", path: "/dir/./extra/../item")
+        let second = PaneEntryReference.remote(profileID: "second", path: "/dir/item")
+        XCTAssertEqual(first.inspectorPath, "remote:first:/dir/item")
+        XCTAssertEqual(second.inspectorPath, "remote:second:/dir/item")
+    }
+
     func testNestedArchiveMaterializationReturnsToContainingArchiveAndPersistsOuterLocation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -246,6 +253,9 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(provider.parent(of: .archive(archiveURL: extractedNestedURL, innerPath: "")),
                        .archive(archiveURL: outerURL, innerPath: "outer-contents"))
         XCTAssertEqual(NestedArchiveCache.containingEntryName(for: extractedNestedURL), "inner.zip")
+        let member = PaneEntryReference.archive(archiveURL: extractedNestedURL, path: "inner-source/inside.txt")
+        XCTAssertEqual(member.inspectorPath,
+                       "archive:\(outerURL.standardizedFileURL.path)!/outer-contents/inner.zip!/inner-source/inside.txt")
         var navigation = PaneNavigation(
             location: .archive(archiveURL: extractedNestedURL, innerPath: ""),
             home: .local(root)

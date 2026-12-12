@@ -27,6 +27,7 @@ public struct BranchFileEntry: Equatable, Sendable, Identifiable {
     public let size: Int64
     public let modifiedAt: Date?
     public let relativePath: String
+    public let localIdentity: LocalListingIdentity?
 
     public var id: String { url.path }
 
@@ -36,7 +37,8 @@ public struct BranchFileEntry: Equatable, Sendable, Identifiable {
         isDirectory: Bool,
         size: Int64,
         modifiedAt: Date?,
-        relativePath: String
+        relativePath: String,
+        localIdentity: LocalListingIdentity? = nil
     ) {
         self.url = url
         self.name = name
@@ -44,6 +46,7 @@ public struct BranchFileEntry: Equatable, Sendable, Identifiable {
         self.size = size
         self.modifiedAt = modifiedAt
         self.relativePath = relativePath
+        self.localIdentity = localIdentity
     }
 }
 
@@ -154,7 +157,8 @@ public struct BranchListing {
                         isDirectory: isDirectory,
                         size: Int64(info.st_size),
                         modifiedAt: modifiedAt,
-                        relativePath: relativePath
+                        relativePath: relativePath,
+                        localIdentity: LocalListingIdentity(info)
                     )
                     addEntry(entry)
                 }

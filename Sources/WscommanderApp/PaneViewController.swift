@@ -459,13 +459,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     func infoLocation(for entry: PaneEntry) -> String {
-        let location = locationDisplay(for: entry).text
         switch entry.reference {
         case .local(let url):
+            let location = locationDisplay(for: entry).text
             if MountedVolume.containing(url, among: cachedMountedVolumes)?.isLocal == false { return location }
             return String(localized: "Local") + " · " + location
-        case .archive: return String(localized: "Archive") + " · " + location
-        case .remote: return location
+        case .archive: return String(localized: "Archive")
+        case .remote: return locationDisplay(for: entry).text
         }
     }
 

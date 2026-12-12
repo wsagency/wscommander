@@ -39,6 +39,7 @@ public struct PaneEntry: Sendable, Identifiable, Equatable {
     public let modifiedAt: Date?
     public let attributes: String?
     public let networkVolumeLabel: String?
+    public let localIdentity: LocalListingIdentity?
     fileprivate(set) var remoteSessionGeneration: UUID?
 
     public var displayName: String {
@@ -47,7 +48,9 @@ public struct PaneEntry: Sendable, Identifiable, Equatable {
     }
 
     public init(id: PaneEntryID, reference: PaneEntryReference, name: String, kind: PaneEntryKind,
-                size: UInt64?, modifiedAt: Date?, attributes: String? = nil, networkVolumeLabel: String? = nil) {
+                size: UInt64?, modifiedAt: Date?, attributes: String? = nil, networkVolumeLabel: String? = nil,
+                localIdentity: LocalListingIdentity? = nil) {
+        self.localIdentity = localIdentity
         self.id = id; self.reference = reference; self.name = name; self.kind = kind
         self.size = size; self.modifiedAt = modifiedAt; self.attributes = attributes
         self.networkVolumeLabel = networkVolumeLabel
@@ -106,7 +109,7 @@ public struct LocalPaneLocationProvider: PaneLocationProvider {
             let kind: PaneEntryKind = item.attributes.contains("l") ? .symbolicLink : (item.isDirectory ? .directory : .file)
             return PaneEntry(id: .local(path), reference: reference, name: item.name, kind: kind,
                              size: item.size >= 0 ? UInt64(item.size) : nil, modifiedAt: item.modifiedAt,
-                             attributes: item.attributes, networkVolumeLabel: networkLabels[path])
+                             attributes: item.attributes, networkVolumeLabel: networkLabels[path], localIdentity: item.localIdentity)
         }
         return PaneListing(entries: entries, capabilities: .localWritable)
     }

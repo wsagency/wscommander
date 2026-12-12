@@ -183,7 +183,7 @@ final class GetInfoWindowController: NSWindowController, NSWindowDelegate {
         separator()
         let copy = NSButton(title: single ? String(localized: "Copy Path") : String(localized: "Copy Paths"), target: nil, action: nil)
         button(copy, "copy", #selector(copyPaths))
-        row("path", String(localized: "Path"), single ? Self.path(first) : title, trailing: [copy])
+        row("path", String(localized: "Path"), single ? first.reference.inspectorPath : title, trailing: [copy])
         row("size", String(localized: "Size"), String(localized: "Calculating…"))
         if local {
             row("allocated", String(localized: "On disk"))
@@ -246,19 +246,11 @@ final class GetInfoWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private static func path(_ entry: PaneEntry) -> String {
-        switch entry.reference {
-        case .local(let url): url.path
-        case .remote(_, let path): path
-        case .archive(let archive, let path): archive.path + "!/" + path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        }
-    }
-
     private static func date(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .standard) }
 
     @objc private func copyPaths() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(entries.map(Self.path).joined(separator: "\n"), forType: .string)
+        NSPasteboard.general.setString(entries.map(\.reference.inspectorPath).joined(separator: "\n"), forType: .string)
     }
 
     private func load() {

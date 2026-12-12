@@ -84,6 +84,54 @@ final class DirectorySizeCalculatorTests: XCTestCase {
         XCTAssertEqual(DirectorySizeCalculator.recursiveSize(of: root), 425)
     }
 
+    func testScanCannotFollowSwappedAncestorOrAcceptReplacedRoot() throws {
+        let fm = FileManager.default
+        let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let root = fixture.appendingPathComponent("root", isDirectory: true)
+        let ancestor = root.appendingPathComponent("ancestor", isDirectory: true)
+        let moved = fixture.appendingPathComponent("moved", isDirectory: true)
+        let outside = fixture.appendingPathComponent("outside", isDirectory: true)
+        defer { try? fm.removeItem(at: fixture) }
+        for (folder, size) in [(ancestor, 5), (outside, 12_345)] {
+            let child = folder.appendingPathComponent("child", isDirectory: true)
+            try fm.createDirectory(at: child, withIntermediateDirectories: true)
+            try Data(repeating: 65, count: size).write(to: child.appendingPathComponent("file"))
+        }
+
+        // Exercise every checkpoint after root capture, including the gap between
+        // queuing child and reopening it below an already scanned ancestor.
+        var checkpoints = 0
+        let baseline = DirectorySizeCalculator.recursiveSummary(of: root) { checkpoints += 1; return false }
+        XCTAssertEqual(baseline?.bytes, 5)
+        XCTAssertFalse(try XCTUnwrap(baseline).incomplete)
+        XCTAssertGreaterThan(checkpoints, 2)
+        for swapAt in 2...checkpoints {
+            var step = 0
+            let summary = try XCTUnwrap(DirectorySizeCalculator.recursiveSummary(of: root) {
+                step += 1
+                if step == swapAt {
+                    XCTAssertEqual(rename(ancestor.path, moved.path), 0)
+                    XCTAssertEqual(symlink(outside.path, ancestor.path), 0)
+                }
+                return false
+            })
+            XCTAssertLessThanOrEqual(summary.bytes, 5, "Escaped the root at checkpoint \(swapAt)")
+            XCTAssertTrue(summary.incomplete, "Missed a change at checkpoint \(swapAt)")
+            XCTAssertEqual(unlink(ancestor.path), 0)
+            XCTAssertEqual(rename(moved.path, ancestor.path), 0)
+        }
+
+        var original = stat()
+        XCTAssertEqual(lstat(root.path, &original), 0)
+        try fm.moveItem(at: root, to: moved)
+        try fm.moveItem(at: outside, to: root)
+        let replaced = try XCTUnwrap(DirectorySizeCalculator.recursiveSummary(
+            of: root, expected: LocalListingIdentity(original)
+        ))
+        XCTAssertEqual(replaced.bytes, 0)
+        XCTAssertTrue(replaced.incomplete)
+    }
+
     func testPaneEntryStatisticsSumsMixedFilesAndMultipleCalculatedFolderSizes() {
         let dirA = makeEntry(name: "dirA", kind: .directory, ref: .local(URL(fileURLWithPath: "/tmp/dirA")))
         let dirB = makeEntry(name: "dirB", kind: .directory, ref: .local(URL(fileURLWithPath: "/tmp/dirB")))
