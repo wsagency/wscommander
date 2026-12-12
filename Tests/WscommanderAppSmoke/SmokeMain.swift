@@ -10139,7 +10139,7 @@ private extension AppKitSmoke {
         case 2:
             guard leftPane.navigation.location == .local(targetPath) else { return false }
             (hotlistMenu.delegate as? HotlistMenuController)?.menuNeedsUpdate(hotlistMenu)
-            guard let destination = findMenuItem(hotlistMenu, toolTip: leftPath.path),
+            guard let destination = findHotlistEntry(in: hotlistMenu, path: leftPath.path),
                   let action = destination.action else { return false }
             _ = application.sendAction(action, to: destination.target, from: destination)
             advancedComponentsStage = 3
@@ -10592,10 +10592,12 @@ private extension AppKitSmoke {
     private func menu(named title: String) -> NSMenu? {
         application.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == title })
     }
-    private func findMenuItem(_ menu: NSMenu, toolTip: String) -> NSMenuItem? {
+    private func findHotlistEntry(in menu: NSMenu, path: String) -> NSMenuItem? {
         for item in menu.items {
-            if item.toolTip == toolTip { return item }
-            if let submenu = item.submenu, let nested = findMenuItem(submenu, toolTip: toolTip) { return nested }
+            if let invocation = item.representedObject as? CommandMenuInvocation,
+               invocation.commandID == "navigation.hotlistEntry",
+               invocation.payload as? String == path { return item }
+            if let submenu = item.submenu, let nested = findHotlistEntry(in: submenu, path: path) { return nested }
         }
         return nil
     }
