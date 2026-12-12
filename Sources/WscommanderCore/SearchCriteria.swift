@@ -155,6 +155,8 @@ public struct SearchMatch: Sendable, Equatable, Identifiable {
     public let modifiedAt: Date
 
     public let isArchiveMember: Bool
+    /// Captured before publishing a local match. Archive members never carry a pane source.
+    public fileprivate(set) var paneHit: SearchPaneHit?
     public var id: URL { url }
 
     public init(url: URL, name: String, isDirectory: Bool, isSymbolicLink: Bool, size: UInt64, modifiedAt: Date, isArchiveMember: Bool = false) {
@@ -316,6 +318,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         now: Date = Date(),
         calendar: Calendar = .current,
         maximumMatches: Int? = nil,
+        capturePaneHits: Bool = false,
         progress: (@Sendable (SearchWalkProgress) -> Void)? = nil
     ) throws -> SearchWalkReport {
         try criteria.validate()
@@ -356,7 +359,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         func listChildren(of url: URL) throws -> [SearchChild]? {
             var children: [SearchChild]
             do {
-                children = try SearchBulkDirectory.entries(atPath: url.path).map { entry in
+                children = try SearchBulkDirectory.entries(atPath: url.path, includeIdentity: capturePaneHits).map { entry in
                     if entry.isRegularFile {
                         return SearchChild(name: entry.name, url: url.appendingPathComponent(entry.name, isDirectory: false),
                                            info: entry.regularFileStat)
@@ -408,25 +411,28 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
             return results
         }
 
-        func visit(_ url: URL, depth: Int, listedInfo: stat? = nil, precomputedContent: Result<Bool, Error>? = nil) throws {
+        func visit(_ url: URL, depth: Int, parent: LocalListingIdentity? = nil,
+                   listedInfo: stat? = nil, precomputedContent: Result<Bool, Error>? = nil) throws {
             try Task.checkCancellation()
             guard !reachedMatchLimit else { return }
             let path = url.standardizedFileURL.path
             guard seen.insert(path).inserted else { return }
             var info = stat()
             var isLink = false
+            var linkInfo = stat()
             if let listedInfo {
                 // Regular files listed by getattrlistbulk already carry lstat/stat-equivalent metadata.
                 info = listedInfo
             } else {
-                var linkInfo = stat()
                 guard lstat(url.path, &linkInfo) == 0 else { return }
                 isLink = (linkInfo.st_mode & S_IFMT) == S_IFLNK
                 if isLink && !criteria.followSymlinks {
-                    try process(url, info: linkInfo, isLink: true, depth: depth)
+                    try process(url, info: linkInfo, isLink: true, parent: parent)
                     return
                 }
-                if stat(url.path, &info) != 0 {
+                if !isLink {
+                    info = linkInfo
+                } else if stat(url.path, &info) != 0 {
                     issues.append(SearchWalkIssue(url: url, message: String(cString: strerror(errno))))
                     return
                 }
@@ -453,7 +459,8 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 visited += 1
                 progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: url))
             } else {
-                try process(url, info: info, isLink: isLink, depth: depth, precomputedContent: precomputedContent)
+                try process(url, info: info, isLink: isLink, parent: parent,
+                            followedLink: isLink ? LocalListingIdentity(linkInfo) : nil, precomputedContent: precomputedContent)
             }
             if reachedMatchLimit { return }
             if mode == S_IFDIR {
@@ -461,13 +468,14 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 let identity = SearchDirectoryIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
                 guard visitedDirectories.insert(identity).inserted else { return }
                 guard let children = try listChildren(of: url) else { return }
+                let directory = capturePaneHits ? LocalListingIdentity(info) : nil
                 var batchStart = 0
                 while batchStart < children.count && !reachedMatchLimit {
                     let batchEnd = min(children.count, batchStart + childBatchSize)
                     let precomputed = precomputeContent(children[batchStart..<batchEnd])
                     for index in batchStart..<batchEnd {
                         let child = children[index]
-                        try visit(child.url, depth: depth + 1, listedInfo: child.info,
+                        try visit(child.url, depth: depth + 1, parent: directory, listedInfo: child.info,
                                   precomputedContent: precomputed[index - batchStart])
                         if reachedMatchLimit { break }
                     }
@@ -576,7 +584,8 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 issues.append(SearchWalkIssue(url: archiveURL, message: error.localizedDescription))
             }
         }
-        func process(_ url: URL, info: stat, isLink: Bool, depth: Int, precomputedContent: Result<Bool, Error>? = nil) throws {
+        func process(_ url: URL, info: stat, isLink: Bool, parent: LocalListingIdentity?,
+                     followedLink: LocalListingIdentity? = nil, precomputedContent: Result<Bool, Error>? = nil) throws {
             try Task.checkCancellation()
             visited += 1
             let mode = info.st_mode & S_IFMT
@@ -590,6 +599,9 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 return
             }
 
+            // Explicit file roots have no enclosing walk frame. Pin the parent
+            // before a potentially long content scan, just as for directory children.
+            let rootHit = capturePaneHits && parent == nil ? SearchPaneHit(capturing: url) : nil
             if let content = criteria.content, !isDirectory {
                 do {
                     let found = try precomputedContent?.get() ?? criteria.contentMatches(
@@ -612,7 +624,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 return
             }
 
-            let match = SearchMatch(
+            var match = SearchMatch(
                 url: url,
                 name: name,
                 isDirectory: isDirectory,
@@ -620,6 +632,16 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 size: size,
                 modifiedAt: modified
             )
+            if capturePaneHits, isLink || mode == S_IFREG || isDirectory {
+                // Use the metadata that passed the filters, even if a parallel content
+                // scan or the progress callback outlives this name in the directory.
+                let item = followedLink ?? LocalListingIdentity(info)
+                if let parent {
+                    match.paneHit = SearchPaneHit(url: url.standardizedFileURL, identity: .init(item: item, parent: parent))
+                } else if rootHit?.identity.item == item {
+                    match.paneHit = rootHit
+                }
+            }
             matches.append(match)
             progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: url, match: match))
             if let maximumMatches, matches.count >= maximumMatches { reachedMatchLimit = true }
@@ -1008,6 +1030,8 @@ struct SearchBulkEntry {
     let accessMask: UInt32
     let flags: UInt32
     let fileID: UInt64
+    let device: dev_t
+    let birth: timespec
     let size: Int64
     let modified: timespec
     /// The filesystem reported a per-entry error; callers must resolve this entry individually.
@@ -1025,6 +1049,8 @@ struct SearchBulkEntry {
         info.st_size = off_t(size)
         info.st_mtimespec = modified
         info.st_ino = fileID
+        info.st_dev = device
+        info.st_birthtimespec = birth
         return info
     }
 }
@@ -1033,7 +1059,7 @@ enum SearchBulkDirectory {
     private static let bufferSize = 256 * 1024
 
     /// Lists `path` with `getattrlistbulk`. Throws on any failure so callers can fall back.
-    static func entries(atPath path: String) throws -> [SearchBulkEntry] {
+    static func entries(atPath path: String, includeIdentity: Bool = false) throws -> [SearchBulkEntry] {
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
@@ -1043,6 +1069,8 @@ enum SearchBulkDirectory {
         attributes.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS) | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_OBJTYPE) |
             UInt32(ATTR_CMN_MODTIME) | UInt32(ATTR_CMN_ACCESSMASK) | UInt32(ATTR_CMN_FLAGS) |
             UInt32(ATTR_CMN_FILEID) | UInt32(ATTR_CMN_ERROR)
+        let identityMask = UInt32(ATTR_CMN_DEVID | ATTR_CMN_CRTIME | ATTR_CMN_FILEID)
+        if includeIdentity { attributes.commonattr |= identityMask }
         attributes.fileattr = UInt32(ATTR_FILE_DATALENGTH)
 
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
@@ -1073,6 +1101,8 @@ enum SearchBulkDirectory {
                 var accessMask: UInt32 = 0
                 var flags: UInt32 = 0
                 var fileID: UInt64 = 0
+                var device: dev_t = 0
+                var birth = timespec()
                 var entryError: Int32 = 0
                 var size: Int64 = 0
 
@@ -1087,9 +1117,17 @@ enum SearchBulkDirectory {
                     name = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
                     field = field.advanced(by: MemoryLayout<attrreference_t>.size)
                 }
+                if returned.commonattr & UInt32(ATTR_CMN_DEVID) != 0 {
+                    device = field.loadUnaligned(as: dev_t.self)
+                    field = field.advanced(by: MemoryLayout<dev_t>.size)
+                }
                 if returned.commonattr & UInt32(ATTR_CMN_OBJTYPE) != 0 {
                     objectType = field.loadUnaligned(as: fsobj_type_t.self)
                     field = field.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_CRTIME) != 0 {
+                    birth = field.loadUnaligned(as: timespec.self)
+                    field = field.advanced(by: MemoryLayout<timespec>.size)
                 }
                 if returned.commonattr & UInt32(ATTR_CMN_MODTIME) != 0 {
                     modified = field.loadUnaligned(as: timespec.self)
@@ -1118,10 +1156,12 @@ enum SearchBulkDirectory {
                 guard field <= recordEnd, let name else { throw POSIXError(.EIO) }
                 let complete = returned.commonattr & UInt32(ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS)
                     == UInt32(ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS)
+                let missingIdentity = includeIdentity && returned.commonattr & identityMask != identityMask
                 let regularWithoutSize = objectType == VREG.rawValue && !hasSize
                 result.append(SearchBulkEntry(
                     name: name, objectType: objectType, accessMask: accessMask, flags: flags, fileID: fileID,
-                    size: size, modified: modified, failed: entryError != 0 || !complete || regularWithoutSize
+                    device: device, birth: birth, size: size, modified: modified,
+                    failed: entryError != 0 || !complete || regularWithoutSize || missingIdentity
                 ))
                 cursor = recordEnd
             }

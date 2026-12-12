@@ -2541,11 +2541,15 @@ private final class AppKitSmoke {
         guard let window = controller.window,
               let content = window.contentView,
               let query = findView(content, identifier: "search-query-field", as: NSSearchField.self),
+              let tabs = findView(content, identifier: "search-tabs", as: NSTabView.self),
+              let advanced = tabs.tabViewItems.first(where: { $0.label == "Advanced" })?.view,
+              let filesOnly = findButton(advanced, title: "Files only"),
               let action = query.action else {
-            fail("Isolated search phase did not expose its query field/action.", timer: timer)
+            fail("Isolated search phase did not expose its query field/action and Files only filter.", timer: timer)
             return
         }
         query.stringValue = "*marker*"
+        filesOnly.state = .on
         window.makeFirstResponder(query)
         guard application.sendAction(action, to: query.target, from: query) else {
             fail("Isolated search phase could not submit its query.", timer: timer)
@@ -5126,6 +5130,33 @@ private final class AppKitSmoke {
                   window.performKeyEquivalent(with: event), !window.isVisible,
                   awaitListing(pane, after: beforeShortcut, matching: { $0.entries.map(\.id) == [.local(hit.path)] }) != nil else {
                 fail("Command-Return did not feed the completed search.", timer: timer)
+                return
+            }
+            // Reuse the same completed search after a refresh dropped the original.
+            // A populated directory at that path must never become an operation source.
+            do {
+                let saved = uploadSource.appendingPathComponent("saved-original")
+                let child = hit.appendingPathComponent("unrelated")
+                try FileManager.default.moveItem(at: hit, to: saved)
+                try FileManager.default.createDirectory(at: hit, withIntermediateDirectories: false)
+                try Data("keep".utf8).write(to: child)
+                let beforeRefresh = pane.listingSnapshot.generation
+                pane.refresh()
+                guard awaitListing(pane, after: beforeRefresh, matching: { $0.entries.isEmpty }) != nil else {
+                    throw smokeFailure("Refresh retained the replaced search hit.")
+                }
+                let beforeRepeat = pane.listingSnapshot.generation
+                window.makeKeyAndOrderFront(nil)
+                feed.performClick(nil)
+                guard !window.isVisible,
+                      awaitListing(pane, after: beforeRepeat, matching: { $0.entries.isEmpty }) != nil,
+                      pane.cursorEntry == nil, pane.markedEntries.isEmpty,
+                      try Data(contentsOf: child) == Data("keep".utf8),
+                      try Data(contentsOf: saved) == Data("search reveal target".utf8) else {
+                    throw smokeFailure("Repeated Feed to Pane adopted a replacement.")
+                }
+            } catch {
+                fail("Search replacement check failed: \(error)", timer: timer)
                 return
             }
             let beforeExit = pane.listingSnapshot.generation

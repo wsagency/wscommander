@@ -837,7 +837,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         pendingListingPublication = false
     }
     func showSearchResults(_ results: SearchPaneResults) -> Bool {
-        guard case .local = navigation.location, !results.urls.isEmpty else { return false }
+        guard case .local = navigation.location, !results.isEmpty else { return false }
         searchResultsByTab[tabs.activeID] = results
         displayActiveTab()
         return true

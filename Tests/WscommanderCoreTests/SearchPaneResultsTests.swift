@@ -37,6 +37,120 @@ final class SearchPaneResultsTests: XCTestCase {
         XCTAssertEqual(second.entries.first?.size, 6)
     }
 
+    func testDelayedFeedUsesTheMatchPublishedBeforeSearchCompletion() async throws {
+        let file = a
+        let saved = target.appendingPathComponent("saved")
+        let folder = file.deletingLastPathComponent()
+        let criteria = SearchCriteria(namePatterns: "same.txt", attributes: SearchAttributeFilter(kind: .filesOnly))
+        let report = try SearchCriteria.walk(roots: [folder], criteria: criteria, capturePaneHits: true) { update in
+            guard let match = update.match else { return }
+            XCTAssertNotNil(match.paneHit)
+            do {
+                try FileManager.default.moveItem(at: file, to: saved)
+                try Data("replacement".utf8).write(to: file)
+            } catch { XCTFail("Could not replace the streamed hit: \(error)") }
+        }
+        let completed = SearchPaneResults(query: "same.txt", roots: [folder], hits: report.matches.compactMap(\.paneHit))
+        XCTAssertEqual(completed.urls, [file])
+        let first = try await completed.listing()
+        XCTAssertTrue(first.entries.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: saved), Data("a".utf8))
+        XCTAssertEqual(try Data(contentsOf: file), Data("replacement".utf8))
+    }
+
+    func testRepeatedFeedFromFilesOnlySearchCannotAdoptPopulatedDirectory() async throws {
+        let criteria = SearchCriteria(namePatterns: "same.txt", attributes: SearchAttributeFilter(kind: .filesOnly))
+        let report = try SearchCriteria.walk(roots: [root], criteria: criteria, capturePaneHits: true)
+        let completed = SearchPaneResults(query: "same.txt", roots: [root], hits: report.matches.compactMap(\.paneHit))
+        var tab = completed
+        let first = try await tab.listing()
+        XCTAssertEqual(first.entries.map(\.id), [.local(a.path), .local(b.path)])
+        tab.recordListing(first)
+        try FileManager.default.moveItem(at: b, to: target.appendingPathComponent("saved"))
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: false)
+        let child = b.appendingPathComponent("unrelated")
+        try Data("keep".utf8).write(to: child)
+        let refresh = try await tab.listing()
+        tab.recordListing(refresh)
+        XCTAssertEqual(tab.urls, [a])
+        let repeated = try await completed.listing()
+        XCTAssertEqual(repeated.entries.map(\.id), [.local(a.path)])
+        XCTAssertEqual(try Data(contentsOf: child), Data("keep".utf8))
+    }
+
+    func testIndexedPathCaptureRejectsMissingAndRedirectedParents() async throws {
+        let missing = target.appendingPathComponent("missing")
+        let creation = try XCTUnwrap(a.resourceValues(forKeys: [.creationDateKey]).creationDate)
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: nil))
+        XCTAssertNil(SearchPaneHit(indexedURL: a, creationDate: creation.addingTimeInterval(-5)))
+        XCTAssertNil(SearchPaneHit(indexedURL: missing, creationDate: creation))
+        let hits = try [a, b].compactMap { url in
+            SearchPaneHit(indexedURL: url, creationDate: try url.resourceValues(forKeys: [.creationDateKey]).creationDate)
+        }
+        XCTAssertEqual(hits.map(\.url), [a, b])
+        let folder = b.deletingLastPathComponent()
+        let saved = root.appendingPathComponent("original")
+        try FileManager.default.moveItem(at: folder, to: saved)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try FileManager.default.linkItem(at: saved.appendingPathComponent("same.txt"), to: b)
+        try Data().write(to: missing)
+        let completed = SearchPaneResults(query: "*", roots: [root], hits: hits)
+        let listing = try await completed.listing()
+        XCTAssertEqual(listing.entries.map(\.id), [.local(a.path)])
+    }
+
+    func testExplicitRootsPinTheLinkItselfEvenWhenMatchingThroughIt() async throws {
+        let link = root.appendingPathComponent("alias.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: a)
+        let criteria = SearchCriteria(namePatterns: "*.txt", content: .init(text: "a"), followSymlinks: true)
+        let walk = try SearchCriteria.walk(roots: [link, a], criteria: criteria, capturePaneHits: true)
+        let feed = SearchPaneResults(query: "*.txt", roots: [link, a], hits: walk.matches.compactMap(\.paneHit))
+        let first = try await feed.listing()
+        XCTAssertEqual(first.entries.map(\.kind), [.symbolicLink, .file])
+        try FileManager.default.moveItem(at: link, to: target.appendingPathComponent("old-link"))
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: a)
+        let repeated = try await feed.listing()
+        XCTAssertEqual(repeated.entries.map(\.id), [.local(a.path)])
+    }
+
+    func testOverwriteKeepsWinningIdentityInBothOrders() async throws {
+        let destination = a.deletingLastPathComponent().appendingPathComponent("other.txt")
+        try Data("discard".utf8).write(to: destination)
+        var forward = SearchPaneResults(query: "*", roots: [root], urls: [a, destination])
+        var reverse = SearchPaneResults(query: "*", roots: [root], urls: [destination, a])
+        let first = try await forward.listing()
+        let second = try await reverse.listing()
+        forward.recordListing(first)
+        reverse.recordListing(second)
+        let winner = try XCTUnwrap(first.entries.first)
+        let source = try await InteractiveRenameSource(capturing: winner)
+        let report = await executor.renameInteractively(source, to: destination.lastPathComponent, settings: .init(),
+            admission: OperationAdmissionOrder(), resolveConflict: { _ in .replace }, confirmUnconfirmedName: { _ in false })
+        XCTAssertTrue(report.succeeded)
+        for var feed in [forward, reverse] {
+            feed.recordRenames([a.path: destination])
+            XCTAssertEqual(feed.urls, [destination])
+            let after = try await feed.listing()
+            XCTAssertEqual(after.entries.map(\.id), [.local(destination.path)])
+            XCTAssertEqual(after.entries.first?.searchIdentity, winner.searchIdentity)
+        }
+        XCTAssertEqual(try Data(contentsOf: destination), Data("a".utf8))
+    }
+
+    func testSimultaneousSwapRetainsBothOriginalIdentities() async throws {
+        let other = a.deletingLastPathComponent().appendingPathComponent("other.txt")
+        try Data("other".utf8).write(to: other)
+        var feed = SearchPaneResults(query: "*", roots: [root], urls: [a, other])
+        let first = try await feed.listing()
+        let plan = BatchRenamePlan(pairs: [.init(source: a, destination: other), .init(source: other, destination: a)])
+        let report = BatchRenameExecutor(searchSources: SearchSourcePins(first.entries)).execute(plan)
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .completed])
+        feed.recordRenames([a.path: other, other.path: a])
+        let after = try await feed.listing()
+        XCTAssertEqual(after.entries.map(\.id), [.local(other.path), .local(a.path)])
+        XCTAssertEqual(after.entries.map(\.searchIdentity), first.entries.map(\.searchIdentity))
+    }
+
     func testRealPathWithArchiveDelimiterRemainsAFeedableHit() throws {
         let archive = root.appendingPathComponent("fixture.zip")
         _ = try ZipArchiveWriter.create(from: [a], at: archive)
@@ -44,10 +158,12 @@ final class SearchPaneResultsTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let realHit = directory.appendingPathComponent("same.txt")
         try Data("local".utf8).write(to: realHit)
-        let report = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(namePatterns: "same.txt", searchArchives: true))
+        let report = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(namePatterns: "same.txt", searchArchives: true), capturePaneHits: true)
         let hits = report.matches.filter { $0.url.path == realHit.path }
         XCTAssertEqual(hits.filter(\.isArchiveMember).count, 1)
         XCTAssertEqual(hits.filter { !$0.isArchiveMember }.count, 1)
+        XCTAssertNil(hits.first(where: \.isArchiveMember)?.paneHit)
+        XCTAssertEqual(hits.compactMap(\.paneHit).map(\.url), [realHit])
     }
 
     func testRenamingOneHitKeepsItsNamesakeAndOtherTabsIndependent() async throws {

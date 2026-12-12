@@ -1,17 +1,54 @@
 import Darwin
 import Foundation
 
+/// A local result bound to the item and parent observed by the search worker.
+public struct SearchPaneHit: Equatable, Sendable {
+    public let url: URL
+    let identity: SearchSourceIdentity
+
+    init(url: URL, identity: SearchSourceIdentity) {
+        self.url = url
+        self.identity = identity
+    }
+
+    /// Spotlight may report an old path. Require its creation date to agree
+    /// with the local item before pinning it, allowing whole-second index dates.
+    public init?(indexedURL url: URL, creationDate: Date?) {
+        guard let creationDate, let hit = Self(capturing: url) else { return nil }
+        let item = hit.identity.item
+        let seconds = TimeInterval(item.birthSeconds)
+        let birth = seconds + TimeInterval(item.birthNanoseconds) / 1e9
+        let indexed = creationDate.timeIntervalSince1970
+        guard indexed == seconds || abs(indexed - birth) < 0.000001 else { return nil }
+        self = hit
+    }
+
+    public init?(capturing url: URL) {
+        guard url.isFileURL else { return nil }
+        let url = url.standardizedFileURL
+        guard url.path != "/", let (identity, info) = SearchSourceIdentity.read(url),
+              [S_IFREG, S_IFDIR, S_IFLNK].contains(info.st_mode & S_IFMT) else { return nil }
+        self.init(url: url, identity: identity)
+    }
+}
+
 /// A snapshot of local hits, never a provider address or part of the persisted workspace.
 public struct SearchPaneResults: Sendable {
     public let query: String
     public let roots: [URL]
-    public private(set) var urls: [URL]
-    private var listed = SearchSourcePins()
+    private var hits: [SearchPaneHit]
+    public var urls: [URL] { hits.map(\.url) }
+    public var isEmpty: Bool { hits.isEmpty }
 
-    public init(query: String, roots: [URL], urls: [URL]) {
+    public init(query: String, roots: [URL], hits: [SearchPaneHit]) {
         self.query = query
         self.roots = roots
-        self.urls = urls
+        self.hits = hits
+    }
+
+    /// For callers taking a snapshot now. Completed searches must pass their original hits.
+    public init(query: String, roots: [URL], urls: [URL]) {
+        self.init(query: query, roots: roots, hits: urls.compactMap(SearchPaneHit.init(capturing:)))
     }
 
     /// Recheck only the captured paths. A refresh must not silently add new matches.
@@ -19,13 +56,13 @@ public struct SearchPaneResults: Sendable {
         let task = Task.detached(priority: .userInitiated) {
             var seen = Set<PaneEntryID>()
             var entries = [PaneEntry]()
-            for url in urls where url.isFileURL {
+            for hit in hits {
                 try Task.checkCancellation()
-                let url = url.standardizedFileURL
+                let url = hit.url
                 let id = PaneEntryID.local(url.path)
                 guard url.path != "/", seen.insert(id).inserted else { continue }
                 guard let (identity, info) = SearchSourceIdentity.read(url),
-                      listed.isEmpty || listed[url.path] == identity else { continue }
+                      hit.identity == identity else { continue }
                 let kind: PaneEntryKind
                 switch info.st_mode & S_IFMT {
                 case S_IFDIR: kind = .directory
@@ -51,20 +88,21 @@ public struct SearchPaneResults: Sendable {
     /// Only a committed generation can change membership. A replacement at the
     /// same path is a different hit and must not inherit marks or cursor actions.
     public mutating func recordListing(_ listing: PaneListing) {
-        listed = SearchSourcePins(listing.entries)
-        urls = listing.entries.compactMap { entry in
-            guard case .local(let url) = entry.reference else { return nil }
-            return url
+        hits = listing.entries.compactMap { entry in
+            guard case .local(let url) = entry.reference, let identity = entry.searchIdentity else { return nil }
+            return SearchPaneHit(url: url, identity: identity)
         }
     }
 
     public mutating func recordRenames(_ replacements: [String: URL]) {
-        let old = listed
-        listed = [:]
-        urls = urls.map { url in
-            let renamed = replacements[url.path] ?? url
-            listed[renamed.path] = old[url.path]
-            return renamed
+        // Apply the whole mapping simultaneously. An overwritten destination loses
+        // its old identity regardless of row order, while swaps keep both sources.
+        let destinations = Set(replacements.values.map(\.path))
+        hits = hits.compactMap { hit in
+            if let renamed = replacements[hit.url.path] {
+                return SearchPaneHit(url: renamed, identity: hit.identity)
+            }
+            return destinations.contains(hit.url.path) ? nil : hit
         }
     }
 }

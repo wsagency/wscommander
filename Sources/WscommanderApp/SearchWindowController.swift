@@ -19,6 +19,7 @@ private struct SearchDisplayResult: Sendable {
 private struct SpotlightSearchResults: Sendable {
     let report: DirectorySearchReport
     let metadata: [URL: SearchResultMetadata]
+    let hits: [SearchPaneHit]
 }
 
 struct SearchReadinessSnapshot {
@@ -417,7 +418,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         searchArchivesButton.isEnabled = !searching && modeChoice.selectedSegment == 0
         searchButton.isEnabled = !searching
         cancelButton.isEnabled = searching
-        feedButton.isEnabled = !searching && completedResults?.urls.isEmpty == false && feedHandler != nil
+        feedButton.isEnabled = !searching && completedResults?.isEmpty == false && feedHandler != nil
         if searching {
             progress.startAnimation(nil)
             announce(String(localized: "Search started.", comment: "Announcement when a file search begins."))
@@ -465,7 +466,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 let report: DirectorySearchReport
                 var metadata: [URL: SearchResultMetadata]
                 var skippedArchiveEntries = 0
-                let localHits: [URL]
+                let localHits: [SearchPaneHit]
                 if indexed {
                     let indexedResults = try await SpotlightDirectorySearcher().search(request) { update in
                         relay.submit(update) { [weak self] progress in
@@ -477,10 +478,10 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                     }
                     report = indexedResults.report
                     metadata = indexedResults.metadata
-                    localHits = report.results.map(\.url)
+                    localHits = indexedResults.hits
                 } else {
                     let worker = Task.detached(priority: .userInitiated) {
-                        try SearchCriteria.walk(roots: roots, criteria: criteria) { update in
+                        try SearchCriteria.walk(roots: roots, criteria: criteria, capturePaneHits: true) { update in
                             resultRelay.submit(update) { batch, visited, count in
                                 Task { @MainActor [weak self] in
                                     guard let self, self.searchGeneration == generation else { return }
@@ -519,7 +520,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                             skippedBinaryFiles: 0,
                             skippedLargeFiles: 0
                         )
-                        return (report, metadata, walk.matches.compactMap { $0.isArchiveMember ? nil : $0.url })
+                        return (report, metadata, walk.matches.compactMap(\.paneHit))
                     } onCancel: {
                         worker.cancel()
                     }
@@ -536,7 +537,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                     )
                 }
                 completedResults = SearchPaneResults(query: patterns.isEmpty ? "*" : patterns,
-                                                     roots: indexed ? [searchRoot] : roots, urls: localHits)
+                                                     roots: indexed ? [searchRoot] : roots, hits: localHits)
                 table.reloadData()
                 setSearching(false)
                 let method = indexed ? String(localized: "Indexed results (eventually consistent)", comment: "Description of results from Spotlight search.") : String(localized: "Complete results", comment: "Description of complete filesystem results.")
@@ -926,6 +927,7 @@ private struct SpotlightDirectorySearcher {
         try Task.checkCancellation()
         var results: [DirectorySearchResult] = []
         var metadata: [URL: SearchResultMetadata] = [:]
+        var hits: [SearchPaneHit] = []
         let count = MDQueryGetResultCount(query)
         for index in 0..<count {
             try Task.checkCancellation()
@@ -934,6 +936,8 @@ private struct SpotlightDirectorySearcher {
             guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String else { continue }
             let url = URL(fileURLWithPath: path).standardizedFileURL
             guard isWithinRoot(url, root: root), FileManager.default.fileExists(atPath: url.path) else { continue }
+            let creationDate = MDItemCopyAttribute(item, kMDItemFSCreationDate) as? Date
+            if let hit = SearchPaneHit(indexedURL: url, creationDate: creationDate) { hits.append(hit) }
             results.append(DirectorySearchResult(url: url, matches: [request.includeContents ? .content : .name]))
             metadata[url] = SearchResultMetadata(
                 size: (MDItemCopyAttribute(item, kMDItemFSSize) as? NSNumber)?.int64Value,
@@ -948,7 +952,7 @@ private struct SpotlightDirectorySearcher {
             skippedBinaryFiles: 0,
             skippedLargeFiles: 0
         )
-        return SpotlightSearchResults(report: report, metadata: metadata)
+        return SpotlightSearchResults(report: report, metadata: metadata, hits: hits.sorted { $0.url.path < $1.url.path })
     }
 
     private static func isWithinRoot(_ url: URL, root: URL) -> Bool {
