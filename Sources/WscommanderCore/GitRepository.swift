@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -25,6 +26,8 @@ public struct GitSnapshot: Sendable, Equatable {
     let device: dev_t
     let directory: URL
     let insideIgnoredDirectory: Bool
+    // Confirmation covers every porcelain record, even paths outside the pane's projection.
+    private let statusDigest: SHA256.Digest
 
     public func badge(for name: String) -> GitBadge? {
         guard name != ".." else { return nil }
@@ -35,56 +38,72 @@ public struct GitSnapshot: Sendable, Equatable {
     // Only keep the children of the open directory. The counts cover the entire tree.
     static func parse(_ data: Data, root: URL, directory: URL, info: stat, writable: Bool) throws -> Self {
         guard data.last == 0 else { throw GitError.invalidStatus }
-        let prefix = directory.path == root.path ? "" : String(directory.path.dropFirst(root.path.count + 1)) + "/"
+        let prefix = Array(directory.pathComponents.dropFirst(root.pathComponents.count))
         var branch: String?, oid: String?, ahead: Int?, behind: Int?
-        var changes = 0, conflict = false, ignored = false, skipOriginal = false
+        var changes = 0, conflict = false, ignored = false
         var badges: [String: GitBadge] = [:]
-        for bytes in data.split(separator: 0) {
-            if skipOriginal { skipOriginal = false; continue }
-            guard let line = String(bytes: bytes, encoding: .utf8) else { throw GitError.invalidStatus }
-            if line.hasPrefix("# ") {
-                if line.hasPrefix("# branch.head ") { branch = String(line.dropFirst(14)) }
-                if line.hasPrefix("# branch.oid ") { oid = String(line.dropFirst(13)) }
-                if line.hasPrefix("# branch.ab ") {
-                    let ab = line.dropFirst(12).split(separator: " ")
+
+        func project(_ path: Data, _ badge: GitBadge, renameSource: Bool = false) throws {
+            // A leading combining mark can form a grapheme with a space or slash.
+            // Separate the ASCII delimiters before decoding filename components.
+            let components = try path.split(separator: UInt8(ascii: "/")).map { bytes -> String in
+                guard let name = String(bytes: bytes, encoding: .utf8) else { throw GitError.invalidStatus }
+                return name
+            }
+            if badge == .ignored, path.last == UInt8(ascii: "/"), prefix.starts(with: components) { ignored = true }
+            guard components.starts(with: prefix), components.count > prefix.count else { return }
+            let direct = components.count == prefix.count + 1
+            // A rename removes the old file, but its enclosing folders have changed.
+            if (renameSource && direct) || (badge == .ignored && !direct) { return }
+            let name = components[prefix.count]
+            if (badges[name]?.rawValue ?? -1) < badge.rawValue { badges[name] = badge }
+        }
+
+        var records = data.split(separator: 0, omittingEmptySubsequences: false).dropLast().makeIterator()
+        while let bytes = records.next() {
+            if bytes.starts(with: "# ".utf8) {
+                if bytes.starts(with: "# branch.head ".utf8) { branch = String(bytes: bytes.dropFirst(14), encoding: .utf8) }
+                if bytes.starts(with: "# branch.oid ".utf8) { oid = String(bytes: bytes.dropFirst(13), encoding: .utf8) }
+                if bytes.starts(with: "# branch.ab ".utf8) {
+                    let ab = String(decoding: bytes.dropFirst(12), as: UTF8.self).split(separator: " ")
                     if ab.count == 2 { ahead = Int(ab[0]); behind = Int(ab[1].dropFirst()) }
                 }
                 continue
             }
             let fields: Int
-            switch line.first {
-            case "1": fields = 8
-            case "2": fields = 9; skipOriginal = true
-            case "u": fields = 10; conflict = true
-            case "?", "!": fields = 1
+            switch bytes.first {
+            case UInt8(ascii: "1"): fields = 8
+            case UInt8(ascii: "2"): fields = 9
+            case UInt8(ascii: "u"): fields = 10; conflict = true
+            case UInt8(ascii: "?"), UInt8(ascii: "!"): fields = 1
             default: throw GitError.invalidStatus
             }
-            let parts = line.split(separator: " ", maxSplits: fields, omittingEmptySubsequences: false)
+            let parts = bytes.split(separator: UInt8(ascii: " "), maxSplits: fields, omittingEmptySubsequences: false)
             guard parts.count == fields + 1, let path = parts.last, !path.isEmpty else { throw GitError.invalidStatus }
             let badge: GitBadge
-            switch line.first {
-            case "!": badge = .ignored
-            case "?": badge = .untracked
-            case "u": badge = .conflict
+            switch bytes.first {
+            case UInt8(ascii: "!"): badge = .ignored
+            case UInt8(ascii: "?"): badge = .untracked
+            case UInt8(ascii: "u"): badge = .conflict
             default:
                 guard parts[1].count == 2 else { throw GitError.invalidStatus }
-                badge = parts[1].last == "." ? .staged : .modified
+                badge = parts[1].last == UInt8(ascii: ".") ? .staged : .modified
             }
             if badge != .ignored { changes += 1 }
-            else if path.hasSuffix("/"), prefix.hasPrefix(path) { ignored = true }
-            guard path.hasPrefix(prefix) else { continue }
-            let relative = path.dropFirst(prefix.count)
-            guard let first = relative.split(separator: "/", maxSplits: 1).first else { continue }
-            // An ignored child doesn't mean that its containing folder is ignored.
-            if badge == .ignored, relative != first, relative != first + "/" { continue }
-            let name = String(first)
-            if (badges[name]?.rawValue ?? -1) < badge.rawValue { badges[name] = badge }
+            try project(path, badge)
+            if bytes.first == UInt8(ascii: "2") {
+                guard let source = records.next(), !source.isEmpty else { throw GitError.invalidStatus }
+                if parts[8].first == UInt8(ascii: "R") {
+                    try project(source, parts[1].first == UInt8(ascii: "R") ? .staged : .modified, renameSource: true)
+                }
+            }
         }
-        guard !skipOriginal, let branch, let oid, !branch.isEmpty, !oid.isEmpty else { throw GitError.invalidStatus }
+        guard let branch, let oid, !branch.isEmpty, !oid.isEmpty else { throw GitError.invalidStatus }
         return Self(root: root, branch: branch == "(detached)" ? nil : branch, oid: oid,
                     ahead: ahead, behind: behind, changes: changes, badges: badges,
                     canSwitch: writable && !conflict && oid != "(initial)", identity: info.st_ino,
-                    device: info.st_dev, directory: directory, insideIgnoredDirectory: ignored)
+                    device: info.st_dev, directory: directory, insideIgnoredDirectory: ignored,
+                    statusDigest: SHA256.hash(data: data))
     }
 }
 
@@ -185,6 +204,10 @@ public actor GitRepository {
             guard branch.name != expected.branch else { throw GitError.unsafeSwitch }
             args += ["--", branch.name]
         }
+        if expected.changes > 0 {
+            try protectIgnoredFiles(root, index: index, head: expected.oid, target: branch.oid)
+            guard try inspect(expected.directory) == expected else { throw GitError.unsafeSwitch }
+        }
         do {
             if expected.changes > 0 {
                 _ = try git(root, ["stash", "push", "--include-untracked"], writing: true)
@@ -196,6 +219,45 @@ public actor GitRepository {
             _ = try git(root, args, writing: true)
         } catch {
             throw expected.changes > 0 ? GitError.stashMayExist : GitError.switchFailed
+        }
+    }
+
+    // Stash resets the index and work tree to HEAD. Unlike switch --no-overwrite-ignore,
+    // that reset can remove an ignored file under a directory replacing a tracked file.
+    // Check both kinds of file/directory collision before stash creates any refs or writes.
+    private func protectIgnoredFiles(_ root: URL, index: Data, head: String, target: String) throws {
+        let ignored = try git(root, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])
+        guard !ignored.isEmpty else { return }
+        func components(_ path: Data) throws -> [String] {
+            try path.split(separator: UInt8(ascii: "/")).map {
+                guard let name = String(bytes: $0, encoding: .utf8) else { throw GitError.unsafeSwitch }
+                return name.lowercased()
+            }
+        }
+        var files = Set<[String]>(), parents = Set<[String]>()
+        for path in ignored.split(separator: 0) {
+            var names = try components(path)
+            files.insert(names)
+            while names.count > 1 {
+                names.removeLast()
+                if !parents.insert(names).inserted { break }
+            }
+        }
+        func check(_ path: Data) throws {
+            var names = try components(path)
+            guard !parents.contains(names) else { throw GitError.unsafeSwitch }
+            while !names.isEmpty {
+                guard !files.contains(names) else { throw GitError.unsafeSwitch }
+                names.removeLast()
+            }
+        }
+        for entry in index.split(separator: 0) {
+            guard let tab = entry.firstIndex(of: 9) else { throw GitError.unsafeSwitch }
+            try check(entry[entry.index(after: tab)...])
+        }
+        for oid in Set([head, target]) {
+            let paths = try git(root, ["ls-tree", "-r", "--name-only", "-z", oid])
+            for path in paths.split(separator: 0) { try check(path) }
         }
     }
 

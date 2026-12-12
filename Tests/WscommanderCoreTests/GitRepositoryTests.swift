@@ -110,6 +110,7 @@ final class GitRepositoryTests: XCTestCase {
         let target = try XCTUnwrap(branches.first { $0.name == "feature/test" })
         try write("tracked", "my edits")
         try write("untracked", "my new file")
+        try write("ignored", "unrelated ignored file")
         let dirty = try await snapshot()
         for state in [clean, dirty] {
             do {
@@ -122,6 +123,7 @@ final class GitRepositoryTests: XCTestCase {
         let after = try await snapshot()
         XCTAssertEqual(after.branch, "feature/test")
         XCTAssertEqual(after.changes, 0)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("ignored")), "unrelated ignored file")
         XCTAssertEqual(try git("show", "stash:tracked"), "my edits")
         XCTAssertEqual(try git("show", "stash^3:untracked"), "my new file")
     }
@@ -189,6 +191,92 @@ final class GitRepositoryTests: XCTestCase {
         for marker in ["monitor-ran", "filter-ran"] {
             XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(marker).path))
         }
+    }
+
+    private func assertStashRefused(_ state: GitSnapshot) async throws {
+        let branches = try await repo.branches(in: state)
+        let target = try XCTUnwrap(branches.first { $0.name == "feature/test" })
+        let index = root.appendingPathComponent(".git/index")
+        let indexBefore = try Data(contentsOf: index)
+        do {
+            try await repo.switchBranch(target, in: state, stash: true, admission: admission)
+            XCTFail("Unsafe stash was accepted")
+        } catch GitError.unsafeSwitch {}
+        XCTAssertEqual(try Data(contentsOf: index), indexBefore)
+        XCTAssertEqual(try git("branch", "--show-current"), "main\n")
+        XCTAssertEqual(try git("stash", "list"), "")
+    }
+
+    func testStashRefusesIgnoredDescendantOfUnstagedOrStagedDeletion() async throws {
+        try setupRepository()
+        let tracked = root.appendingPathComponent("tracked")
+        try FileManager.default.removeItem(at: tracked)
+        try FileManager.default.createDirectory(at: tracked, withIntermediateDirectories: false)
+        try write("tracked/ignored", "precious")
+        try write("tracked/new", "visible")
+        for staged in [false, true] {
+            if staged { try git("add", "-u") }
+            let state = try await snapshot()
+            XCTAssertGreaterThan(state.changes, 0)
+            try await assertStashRefused(state)
+            XCTAssertEqual(try String(contentsOf: tracked.appendingPathComponent("ignored")), "precious")
+            XCTAssertEqual(try String(contentsOf: tracked.appendingPathComponent("new")), "visible")
+        }
+    }
+
+    func testStashRefusesIgnoredFileAtDeletedTrackedPath() async throws {
+        try setupRepository()
+        try write("ignored", "committed")
+        try git("add", "-f", "ignored")
+        try git("commit", "-qm", "track ignored path")
+        try git("rm", "-q", "--cached", "ignored")
+        try write("ignored", "keep me")
+        try await assertStashRefused(snapshot())
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("ignored")), "keep me")
+    }
+
+    func testStashRejectsChangedPathsOutsideDisplayedFolderEvenWithSameCount() async throws {
+        try setupRepository()
+        let sub = root.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: false)
+        try write("before", "before")
+        let initial = try await repo.inspect(sub)
+        let confirmed = try XCTUnwrap(initial)
+        try FileManager.default.moveItem(at: root.appendingPathComponent("before"), to: root.appendingPathComponent("after"))
+        let updated = try await repo.inspect(sub)
+        XCTAssertEqual(updated?.changes, confirmed.changes)
+        XCTAssertEqual(updated?.badges, confirmed.badges)
+        XCTAssertNotEqual(updated, confirmed)
+        try await assertStashRefused(confirmed)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("after")), "before")
+    }
+
+    func testStagedRenameMarksBothParentsAndCountsOnce() async throws {
+        try setupRepository()
+        for folder in ["old", "new"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: false)
+        }
+        try write("old/moved", "unique contents")
+        try write("old/stays", "keep old folder visible")
+        try git("add", "old")
+        try git("commit", "-qm", "old folder")
+        try git("mv", "old/moved", "new/moved")
+        let state = try await snapshot()
+        XCTAssertEqual(state.changes, 1)
+        XCTAssertEqual(state.badges, ["old": .staged, "new": .staged])
+    }
+
+    func testLeadingCombiningMarkIsPartOfPathInsteadOfPorcelainSeparator() async throws {
+        try setupRepository()
+        let name = "\u{301}name"
+        try write(name, "untracked")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("sub"), withIntermediateDirectories: false)
+        try write("sub/" + name, "staged")
+        try git("add", "sub")
+        let state = try await snapshot()
+        XCTAssertEqual(state.badges, [name: .untracked, "sub": .staged])
+        let nested = try await repo.inspect(root.appendingPathComponent("sub"))
+        XCTAssertEqual(nested?.badges, [name: .staged])
     }
 
     func testIgnoredCollisionDoesNotReplaceFile() async throws {
