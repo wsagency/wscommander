@@ -695,6 +695,10 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     /// Saves to the current URL, confirming first when the file on disk is not the version this
     /// window loaded or last saved (including changes the user chose to keep editing over).
     func save(completion: ((Bool) -> Void)?) {
+        if remoteSession?.requiresLocalSave == true {
+            chooseSaveDestination(completion: completion)
+            return
+        }
         guard !changeTracker.requiresOverwriteConfirmation(TextFileSnapshot.current(at: fileURL)) else {
             let alert = NSAlert()
             alert.messageText = String(localized: "“\(fileURL.lastPathComponent)” was changed by another application since it was opened.", comment: "Editor alert before overwriting a file changed on disk.")
@@ -711,16 +715,18 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         write(to: fileURL, completion: completion)
     }
 
-    @objc func saveDocumentAs(_ sender: Any?) {
-        guard let window else { return }
+    @objc func saveDocumentAs(_ sender: Any?) { chooseSaveDestination(completion: nil) }
+
+    private func chooseSaveDestination(completion: ((Bool) -> Void)?) {
+        guard let window else { completion?(false); return }
         let panel = NSSavePanel()
         if onRemoteSave == nil { panel.directoryURL = fileURL.deletingLastPathComponent() }
         panel.nameFieldStringValue = fileURL.lastPathComponent
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard let self, response == .OK, let url = panel.url else { return }
-            self.saveAs(to: url, completion: nil)
+            guard let self, response == .OK, let url = panel.url else { completion?(false); return }
+            self.saveAs(to: url, completion: completion)
         }
     }
 
@@ -778,7 +784,11 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private func performWrite(to url: URL, completion: ((Bool) -> Void)?) {
         do {
             let data = try TextDocumentCodec.encode(textView.string, format: format)
-            if let remoteSession, remoteSession.fileURL == url { try remoteSession.validateWorkingCopy() }
+            if let remoteSession, remoteSession.fileURL == url {
+                guard !remoteSession.requiresLocalSave else { throw TextDocumentError.readOnly }
+                try RemoteEditSession.validateEncodedSize(data)
+                try remoteSession.validateWorkingCopy()
+            }
             let snapshot = try TextDocumentFile.write(data, to: url, discardingTextEncodingAttribute: format.encoding != savedEncoding)
             changeTracker.didLoadOrSave(snapshot)
             savedEncoding = format.encoding

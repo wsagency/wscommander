@@ -331,6 +331,33 @@ enum FileOpenRoutingSmoke {
         _ = dispatcher.invoke("file.edit")
         try check(app.textEditors.controllers.filter { $0.fileURL.lastPathComponent == remoteName }.count == 1,
                   "F4 duplicated a remote session.")
+        func removeSave(_ controller: TextEditorWindowController) throws {
+            let presenter = app.operationPresenter
+            let previous = Set(presenter.automationOperations.map(\.id))
+            try check(NSApp.sendAction(NSSelectorFromString("pauseQueue:"), to: presenter, from: nil), "Could not pause queue.")
+            defer { _ = NSApp.sendAction(NSSelectorFromString("resumeQueue:"), to: presenter, from: nil) }
+            controller.textView.string = "removed save"
+            controller.saveDocument(nil)
+            try wait("paused edit upload") {
+                presenter.automationOperations.contains { !previous.contains($0.id) && $0.state == .queued }
+            }
+            guard let row = presenter.automationOperations.first(where: { !previous.contains($0.id) }) else {
+                throw failure("Missing queued save.")
+            }
+            let remove = NSButton()
+            remove.identifier = NSUserInterfaceItemIdentifier(row.id.uuidString)
+            try check(NSApp.sendAction(NSSelectorFromString("removeQueuedOperation:"), to: presenter, from: remove),
+                      "Could not remove queued save.")
+            try wait("removed save cancellation") { controller.window?.attachedSheet != nil }
+            guard let body = controller.window?.attachedSheet?.contentView,
+                  let cancel = first(in: body, matching: { (button: NSButton) in button.title == "Cancel" }) else {
+                throw failure("Missing cancellation sheet.")
+            }
+            cancel.performClick(nil)
+            try wait("dismiss removed save") { controller.window?.attachedSheet == nil }
+        }
+        try removeSave(editor)
+        try check((try? Data(contentsOf: remoteFile)) == Data("remote payload\n".utf8), "Removed save was published.")
         editor.textView.string = "first save"
         editor.saveDocument(nil)
         editor.textView.string = "second save"
@@ -363,6 +390,53 @@ enum FileOpenRoutingSmoke {
         }
         editor.close()
         try wait("remote staging cleanup") { !FileManager.default.fileExists(atPath: staging.path) }
+        // A missing recovery directory and a substituted working file leave only the
+        // in-memory save. Closing must keep it and a confirmed quit must still be vetoed.
+        let recovery = directory.appendingPathComponent("unavailable")
+        let coordinator = RemoteEditCoordinator(app: app, recoveryRoot: recovery)
+        try wait("refreshed remote listing") { !left.isListingInProgress }
+        try select(remoteName)
+        guard let item = left.selectedEntries.first else { throw failure("Missing recovery fixture.") }
+        coordinator.open(item, in: left) { true }
+        try wait("recovery editor") { app.textEditors.controllers.contains { $0.fileURL.lastPathComponent == remoteName } }
+        guard let pending = app.textEditors.controllers.first(where: { $0.fileURL.lastPathComponent == remoteName }) else {
+            throw failure("Missing recovery editor.")
+        }
+        try removeSave(pending)
+        let working = pending.fileURL
+        try Data("unowned file".utf8).write(to: working, options: .atomic)
+        pending.close()
+        try wait("failed recovery") { mainWindow.attachedSheet != nil }
+        func dismissRecovery(_ title: String) throws {
+            guard let body = mainWindow.attachedSheet?.contentView,
+                  let button = first(in: body, matching: { (button: NSButton) in button.title == title }) else {
+                throw failure("Missing recovery action \(title).")
+            }
+            button.performClick(nil)
+            try wait("dismiss recovery sheet") { mainWindow.attachedSheet == nil }
+        }
+        try dismissRecovery("Cancel")
+        let quit = Timer(timeInterval: 0.1, repeats: false) { _ in
+            MainActor.assumeIsolated { NSApp.stopModal(withCode: .alertSecondButtonReturn) }
+        }
+        RunLoop.main.add(quit, forMode: .modalPanel)
+        try check(!coordinator.prepareToQuit(), "Allowed quit without a verified copy.")
+        try wait("quit recovery veto") { mainWindow.attachedSheet != nil }
+        try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: false)
+        guard let body = mainWindow.attachedSheet?.contentView,
+              let retry = first(in: body, matching: { (button: NSButton) in button.title == "Retry" }) else {
+            throw failure("Pending save could not be retried.")
+        }
+        retry.performClick(nil)
+        try wait("recovery retained after quit veto") {
+            guard let folder = try? FileManager.default.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil).first
+            else { return false }
+            return (try? Data(contentsOf: folder.appendingPathComponent(remoteName))) == Data("removed save".utf8)
+        }
+        try wait("verified recovery notice") { mainWindow.attachedSheet != nil }
+        try dismissRecovery("OK")
+        try check((try? Data(contentsOf: working)) == Data("unowned file".utf8), "Removed another file during recovery.")
+        try FileManager.default.removeItem(at: working.deletingLastPathComponent())
         try check(recording.requests.count == before, "Remote F4 launched another application.")
     }
 

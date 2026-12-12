@@ -13,6 +13,7 @@ public struct RemoteEditSession: Sendable {
 
     public let fileURL: URL
     public let version: Version
+    public let requiresLocalSave: Bool
     let folder: StagedEntry.Folder
     private let workingCopy: OSAllocatedUnfairLock<TextFileSnapshot>
     let profileID: String
@@ -33,6 +34,8 @@ public struct RemoteEditSession: Sendable {
               !item.name.utf8.contains(0), !item.name.contains("\r"), !item.name.contains("\n"),
               path.utf8.elementsEqual(RemotePaneLocationProvider.normalize(parent + "/" + item.name).utf8)
         else { throw RemoteFileSystemError.permissionDenied(item.name) }
+        guard let connection = await provider.sessions.connectedProfile(profileID: id), connection.generationID == generation
+        else { throw InteractiveRenameError.sourceChanged }
         let fs = try await provider.sessions.connectedSession(profileID: id, expectedGeneration: generation)
         let entry = try await metadata(fs, path: path)
         guard entry.size == item.size, entry.modified == item.modifiedAt else { throw RemoteFileSystemError.conflict(path) }
@@ -43,7 +46,8 @@ public struct RemoteEditSession: Sendable {
             guard let snapshot = TextFileSnapshot.current(at: file), folder.owns(file) else {
                 throw RemoteFileSystemError.conflict(file.path)
             }
-            return Self(fileURL: file, version: version, folder: folder, workingCopy: .init(initialState: snapshot),
+            return Self(fileURL: file, version: version, requiresLocalSave: connection.profile.protocolKind == .ftp,
+                        folder: folder, workingCopy: .init(initialState: snapshot),
                         profileID: id, generation: generation, path: path)
         } catch {
             if let kept = folder.remove() { throw RemoteFileSystemError.io(kept) }
@@ -86,6 +90,11 @@ public struct RemoteEditSession: Sendable {
         return Version(entry: entry, hash: SHA256.hash(data: data))
     }
 
+    public static func validateEncodedSize(_ data: Data) throws {
+        let limit = TextDocumentCodec.maximumEditableFileSize
+        guard data.count <= limit else { throw TextDocumentError.tooLarge(size: UInt64(data.count), limit: limit) }
+    }
+
     /// Reject replacement, linking or redirection of a staged editor file. A user can still
     /// save their text to another location without handing that location to the upload.
     public func validateWorkingCopy() throws {
@@ -120,7 +129,8 @@ public struct RemoteEditSession: Sendable {
         let recovery = try StagedEntry.createFolder(at: root.appendingPathComponent("Remote Edit \(UUID())", isDirectory: true))
         let url = recovery.url.appendingPathComponent(fileURL.lastPathComponent)
         do {
-            try Self.write(data, to: url, in: recovery)
+            let identity = try Self.write(data, to: url, in: recovery)
+            try Self.verifyRecovery(data, at: url, identity: identity, in: recovery)
             return url
         } catch {
             _ = recovery.remove()
@@ -128,12 +138,46 @@ public struct RemoteEditSession: Sendable {
         }
     }
 
-    static func write(_ data: Data, to url: URL, in folder: StagedEntry.Folder) throws {
+    /// A failed recovery write may leave the working copy as the only usable copy.
+    /// Do not advertise a path merely because a file is still there.
+    public func recoverOrKeepWorkingCopy(_ data: Data, in root: URL) throws -> URL {
+        do { return try recover(data, in: root) }
+        catch {
+            try validateWorkingCopy()
+            guard let identity = StagedEntry.identity(at: fileURL), folder.contents.contains(identity)
+            else { throw RemoteFileSystemError.conflict(fileURL.path) }
+            try Self.verifyRecovery(data, at: fileURL, identity: identity, in: folder)
+            try validateWorkingCopy()
+            return fileURL
+        }
+    }
+
+    private static func verifyRecovery(_ data: Data, at url: URL, identity: StagedEntry.Identity,
+                                       in folder: StagedEntry.Folder) throws {
+        let handle = try StagedEntry.openCreated(url, identity)
+        defer { try? handle.close() }
+        func verifyIdentity() throws -> TextFileSnapshot {
+            var info = stat(), directory = stat()
+            guard lstat(folder.url.path, &directory) == 0, StagedEntry.Identity(directory) == folder.created,
+                  directory.st_mode & S_IFMT == S_IFDIR, directory.st_mode & 0o077 == 0, directory.st_uid == geteuid(),
+                  fstat(handle.fileDescriptor, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0, info.st_size == data.count,
+                  StagedEntry.identity(at: url) == identity else { throw RemoteFileSystemError.conflict(url.path) }
+            return TextFileSnapshot(info)
+        }
+        let snapshot = try verifyIdentity()
+        guard (try handle.read(upToCount: data.count + 1) ?? Data()) == data,
+              try verifyIdentity() == snapshot else { throw RemoteFileSystemError.conflict(url.path) }
+    }
+
+    @discardableResult
+    static func write(_ data: Data, to url: URL, in folder: StagedEntry.Folder) throws -> StagedEntry.Identity {
         let created = try folder.createFile(at: url)
         let handle = FileHandle(fileDescriptor: created.descriptor, closeOnDealloc: true)
         try handle.write(contentsOf: data)
         try handle.synchronize()
         try handle.close()
+        return created.identity
     }
 }
 
@@ -165,6 +209,7 @@ public final class RemoteEditUpload: Sendable {
     /// During an edit the protocol clients compare the old bytes again inside their serialized
     /// upload, after sending the new file and before replacing or setting aside the old one.
     @TaskLocal static var replacing: URL?
+    @TaskLocal static var approvedEntry: RemoteEntry?
 
     func perform(_ operation: PaneOperation, provider: RemotePaneLocationProvider,
                  progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
@@ -179,6 +224,8 @@ public final class RemoteEditUpload: Sendable {
                 defer { value = nil }
                 return value
             }) else { throw CancellationError() }
+            try RemoteEditSession.validateEncodedSize(bytes)
+            guard !session.requiresLocalSave else { throw RemoteFileSystemError.permissionDenied(session.path) }
             let fs = try await provider.sessions.connectedSession(profileID: session.profileID, expectedGeneration: session.generation)
             guard await fs.canReplaceUploadedFile() else { throw RemoteFileSystemError.replacementUnsupported(session.path) }
             let entry = try await RemoteEditSession.metadata(fs, path: session.path)
@@ -196,11 +243,13 @@ public final class RemoteEditUpload: Sendable {
                 let saved = work.url.appendingPathComponent("saved")
                 try RemoteEditSession.write(bytes, to: saved, in: work)
                 try Task.checkCancellation()
-                let result = try await Self.$replacing.withValue(before) {
-                    try await StagedEntry.$delivering.withValue(work) {
-                        try await fs.upload(from: saved, to: session.path, conflict: .replace) { update in
-                            progress(.init(completedItems: 0, totalItems: 1, currentPath: update.path,
-                                           bytesCopied: Int64(clamping: update.bytesTransferred), totalBytes: Int64(bytes.count)))
+                let result = try await Self.$approvedEntry.withValue(current.entry) {
+                    try await Self.$replacing.withValue(before) {
+                        try await StagedEntry.$delivering.withValue(work) {
+                            try await fs.upload(from: saved, to: session.path, conflict: .replace) { update in
+                                progress(.init(completedItems: 0, totalItems: 1, currentPath: update.path,
+                                               bytesCopied: Int64(clamping: update.bytesTransferred), totalBytes: Int64(bytes.count)))
+                            }
                         }
                     }
                 }

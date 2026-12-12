@@ -634,6 +634,37 @@ final class RemoteTransferSafetyTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["remote.bin"], "the comparison stored something")
     }
 
+    func testRemoteEditFallbackRejectsDestinationChangedDuringStageProof() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path))
+        let original = fixture.left.appendingPathComponent("document")
+        let before = fixture.right.appendingPathComponent("before")
+        try Data("original".utf8).write(to: original)
+        try Data("original".utf8).write(to: before)
+        try Data("mine".utf8).write(to: local)
+        let changed = Data("external".utf8)
+        let initialNames = try FileManager.default.contentsOfDirectory(atPath: fixture.left.path).sorted()
+        let proofs = Counter()
+        let transport = DigestingSFTPTransport(
+            base: SFTPProcessTransport(executableURL: server, arguments: ["-d", fixture.left.path]),
+            offering: "check-file", hidePosixRename: true
+        ) { path in
+            if path.lastPathComponent.hasPrefix(".ws-"), proofs.increment() == 1 { try changed.write(to: original) }
+        }
+        let client = SFTPClient(profile: profile, transport: transport)
+        defer { Task { await client.disconnect() } }
+        let atomic = await client.canRenameReplacingFile()
+        XCTAssertFalse(atomic)
+        do {
+            _ = try await RemoteEditUpload.$replacing.withValue(before) {
+                try await client.upload(from: local, to: original.path, conflict: .replace)
+            }
+            XCTFail("The backup path allowed overwriting a changed file")
+        } catch { }
+        XCTAssertEqual(try Data(contentsOf: original), changed)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.left.path).sorted(), initialNames)
+    }
+
     /// An SFTP server that offers `check-file` is asked for a digest, and the move then reads
     /// the file once. OpenSSH's server does not offer it, so the test answers the request in
     /// its place, in front of the real server.
@@ -943,9 +974,15 @@ private final class DigestingSFTPTransport: SFTPByteTransport, @unchecked Sendab
     var opens: Int { lock.lock(); defer { lock.unlock() }; return openCount }
     var stderrText: String { base.stderrText }
 
-    init(base: any SFTPByteTransport, offering: String?) {
+    private let hidePosixRename: Bool
+    private let onDigest: (@Sendable (URL) throws -> Void)?
+
+    init(base: any SFTPByteTransport, offering: String?, hidePosixRename: Bool = false,
+         onDigest: (@Sendable (URL) throws -> Void)? = nil) {
         self.base = base
         self.offering = offering
+        self.hidePosixRename = hidePosixRename
+        self.onDigest = onDigest
     }
 
     func start() async throws { try await base.start() }
@@ -970,7 +1007,9 @@ private final class DigestingSFTPTransport: SFTPByteTransport, @unchecked Sendab
             let name = String(decoding: field(at: &offset), as: UTF8.self)
             if name == "check-file-name" || name == "md5-hash" {
                 precondition(name.hasPrefix(offering), "the client sent a request the server did not offer")
-                let bytes = try Data(contentsOf: URL(fileURLWithPath: String(decoding: field(at: &offset), as: UTF8.self)))
+                let path = URL(fileURLWithPath: String(decoding: field(at: &offset), as: UTF8.self))
+                let bytes = try Data(contentsOf: path)
+                try onDigest?(path)
                 let payload = name == "md5-hash"
                     ? Self.string(Data("md5-hash".utf8)) + Self.string(Data(Insecure.MD5.hash(data: bytes)))
                     : Self.string(Data("check-file".utf8)) + Self.string(Data("sha256".utf8)) + Data(SHA256.hash(data: bytes))
@@ -990,7 +1029,8 @@ private final class DigestingSFTPTransport: SFTPByteTransport, @unchecked Sendab
         if let answer { return answer }
         let packet = try await base.readPacket()
         guard packet.type == 2, let offering else { return packet }
+        let version = hidePosixRename ? packet.payload.prefix(4) : packet.payload
         return SFTPPacket(type: packet.type, id: packet.id,
-                          payload: packet.payload + Self.string(Data(offering.utf8)) + Self.string(Data("1".utf8)))
+                          payload: version + Self.string(Data(offering.utf8)) + Self.string(Data("1".utf8)))
     }
 }

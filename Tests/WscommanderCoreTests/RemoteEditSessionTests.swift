@@ -109,6 +109,54 @@ final class RemoteEditSessionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: recovered), data)
     }
 
+    func testFTPConnectionOffersOnlyLocalSaveThroughPaneSession() async throws {
+        let ftp = RemoteConnectionProfile(id: profile.id, host: "fixture.invalid", username: "test", protocolKind: .ftp)
+        provider = RemotePaneLocationProvider(profiles: [ftp]) { [fs] _ in fs }
+        let session = try await open()
+        defer { XCTAssertNil(session.cleanup()) }
+        XCTAssertTrue(session.requiresLocalSave)
+        let report = try await run(.init(session: session, expected: session.version, bytes: Data("new".utf8)))
+        XCTAssertFalse(report.succeeded)
+        let writes = await fs.writes
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    func testOversizedEncodedSaveIsRefusedBeforeUpload() async throws {
+        let session = try await open()
+        defer { XCTAssertNil(session.cleanup()) }
+        let bytes = Data(repeating: 65, count: Int(TextDocumentCodec.maximumEditableFileSize) + 1)
+        XCTAssertThrowsError(try RemoteEditSession.validateEncodedSize(bytes))
+        let report = try await run(.init(session: session, expected: session.version, bytes: bytes))
+        guard case .failed = report.items.first?.outcome else { return XCTFail("Oversize save succeeded") }
+        let writes = await fs.writes
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    func testRecoveryFallbackRequiresPrivateOriginalAndExactSavedBytes() async throws {
+        let session = try await open()
+        let url = session.fileURL
+        let saved = Data("saved".utf8)
+        try session.recordSave(TextDocumentFile.write(saved, to: url))
+        let missing = root.appendingPathComponent("missing")
+        XCTAssertEqual(try session.recoverOrKeepWorkingCopy(saved, in: missing), url)
+        XCTAssertThrowsError(try session.recoverOrKeepWorkingCopy(Data("other".utf8), in: missing))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        XCTAssertThrowsError(try session.recoverOrKeepWorkingCopy(saved, in: missing))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let other = root.appendingPathComponent("other")
+        try FileManager.default.moveItem(at: url, to: other)
+        XCTAssertThrowsError(try session.recoverOrKeepWorkingCopy(saved, in: missing))
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: other)
+        XCTAssertThrowsError(try session.recoverOrKeepWorkingCopy(saved, in: missing))
+        try FileManager.default.removeItem(at: url)
+        try saved.write(to: url)
+        XCTAssertThrowsError(try session.recoverOrKeepWorkingCopy(saved, in: missing))
+        let recovered = try session.recoverOrKeepWorkingCopy(saved, in: root)
+        XCTAssertNotEqual(recovered, url)
+        XCTAssertEqual(try Data(contentsOf: recovered), saved)
+        XCTAssertNotNil(session.cleanup())
+    }
+
     func testUntrustedEntryAndReplacementNeverAdopted() async throws {
         await fs.changeName("../outside")
         do { _ = try await open(); XCTFail("Traversal was accepted") } catch { }

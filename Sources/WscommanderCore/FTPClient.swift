@@ -178,6 +178,9 @@ public actor FTPClient: RemoteFileSystem {
         await acquireOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
+        // STOR has no exclusive, mode-bearing create. MLST "perm" describes allowed
+        // operations, not Unix permissions. Never send editor bytes under server defaults.
+        guard RemoteEditUpload.replacing == nil else { throw RemoteFileSystemError.permissionDenied(remotePath) }
         try await ensureConnected()
         let resolvedPath = Self.resolve(remotePath, relativeTo: profile.initialPath)
         let path = try Self.safeArgument(resolvedPath)
@@ -265,11 +268,7 @@ public actor FTPClient: RemoteFileSystem {
             // the lookups of the final name, so that those are not older than they have to be
             // when the rename is sent. An upload to a name that must be unused reads nothing back.
             let proof = try await proveStagedUpload(stagingPath, sentFrom: localURL, replacing: conflict == .replace)
-            if let before = RemoteEditUpload.replacing {
-                guard try await compareContents(path, equals: before) else { throw RemoteFileSystemError.conflict(path) }
-            }
             let current = try await nameEvidence(for: path)
-            if RemoteEditUpload.replacing != nil, current != .taken(.file) { throw RemoteFileSystemError.conflict(path) }
             try Self.requirePermission(replacing: conflict == .replace && current != .unused ? path : nil)
             if conflict != .replace {
                 // Without a decision to replace, the name must still be unused: RNTO would
