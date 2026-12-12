@@ -9,8 +9,7 @@ private final class GitReviewWindow: NSWindow {
     }
 }
 
-private func watchWorkingDirectory(_ file: GitReviewFile, snapshot: GitSnapshot) async throws -> DirectoryWatchSession {
-    let url = try await GitRepository.shared.workingURL(file, in: snapshot)
+private func watchWorkingDirectory(_ url: URL) async throws -> DirectoryWatchSession {
     try Task.checkCancellation()
     return try FSEventsDirectoryWatcher().watch(url.deletingLastPathComponent())
 }
@@ -19,7 +18,7 @@ private enum ReviewMode: Int { case unified, paired, blame, tree }
 
 private struct ReviewRow: Sendable {
     let cells: [String]
-    var path: String?
+    var treeFile: GitReviewFile?
 }
 
 // Prepare strings off the main actor. Only the visible rows get AppKit views.
@@ -37,7 +36,7 @@ private func reviewRows(_ file: GitReviewFile?, mode: ReviewMode, snapshot: GitS
                 guard rows.count < 150_000, depth < 128 else { throw GitError.unavailable }
                 let folder = depth < parent.count
                 rows.append(.init(cells: [String(repeating: "  ", count: depth) + components[depth] + (folder ? "/" : "")],
-                                  path: folder ? nil : item.path))
+                                  treeFile: folder ? nil : item))
             }
         }
         return rows
@@ -102,7 +101,22 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
     private var selection: GitReviewFile? {
         files.indices.contains(filesTable.selectedRow) ? files[filesTable.selectedRow] : nil
     }
-    var canOpen: Bool { selection != nil && selection?.scope != .revision && listTask == nil }
+    private var showingTree: Bool { mode.indexOfSelectedItem == ReviewMode.tree.rawValue }
+    private var treeSelection: GitReviewFile? {
+        rows.indices.contains(detail.selectedRow) ? rows[detail.selectedRow].treeFile : nil
+    }
+    private var workingSelection: GitReviewFile? {
+        guard listTask == nil, source.indexOfSelectedItem < 2,
+              let file = showingTree ? treeSelection : selection,
+              file.scope != .revision, file.status != "D" else { return nil }
+        return file
+    }
+    private(set) var canOpen = false {
+        didSet {
+            inspect.isEnabled = canOpen
+            edit.isEnabled = canOpen
+        }
+    }
 
     init(dispatcher: CommandDispatcher) {
         let window = GitReviewWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 650),
@@ -243,8 +257,6 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
         revision.isHidden = index < 2
         revision.isEnabled = false
         filesTable.isEnabled = false
-        inspect.isEnabled = false
-        edit.isEnabled = false
         status.stringValue = String(localized: "Loading…")
         listTask = Task { [weak self] in
             let repo = GitRepository.shared
@@ -298,10 +310,9 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
 
     private func stopPreview() {
         detailTask?.cancel()
-        openTask?.cancel()
-        watchTask?.cancel()
-        debounce?.cancel()
         rows = []
+        detail.deselectAll(nil)
+        cancelWorkingSelection()
         detail.reloadData()
     }
 
@@ -309,8 +320,6 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
         guard let snapshot, listTask == nil, !reloading, let mode = ReviewMode(rawValue: mode.indexOfSelectedItem) else { return }
         stopPreview()
         let file = selection
-        inspect.isEnabled = canOpen
-        edit.isEnabled = canOpen
         let titles: [String]
         if mode == .tree { titles = [String(localized: "Codebase Tree")] }
         else if mode == .blame { titles = [String(localized: "Commit and author"), String(localized: "Line")] }
@@ -329,21 +338,23 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
             return
         }
         status.stringValue = String(localized: "Loading…")
-        if let file, file.scope != .revision {
-            watch(file, snapshot: snapshot)
-        }
+        if mode != .tree { updateWorkingSelection() }
         detailTask = Task { [weak self] in
             do {
                 let result = try await reviewRows(file, mode: mode, snapshot: snapshot)
                 guard let self, !Task.isCancelled else { return }
                 self.rows = result
                 self.detail.reloadData()
-                let position = mode == .tree ? result.firstIndex { $0.path == file?.path } : nil
-                if let position {
-                    self.detail.selectRowIndexes([position], byExtendingSelection: false)
-                    self.detail.scrollRowToVisible(position)
-                } else if !result.isEmpty { self.detail.scrollRowToVisible(0) }
-                self.status.stringValue = result.isEmpty ? String(localized: "No text lines to display.") : file?.path ?? snapshot.root.path
+                if mode == .tree {
+                    self.status.stringValue = snapshot.root.path
+                    if let file, let position = result.firstIndex(where: { $0.treeFile?.path == file.path }) {
+                        self.detail.selectRowIndexes([position], byExtendingSelection: false)
+                        self.detail.scrollRowToVisible(position)
+                    }
+                } else {
+                    if !result.isEmpty { self.detail.scrollRowToVisible(0) }
+                    self.status.stringValue = result.isEmpty ? String(localized: "No text lines to display.") : file?.path ?? snapshot.root.path
+                }
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 switch error {
@@ -355,9 +366,24 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
         }
     }
 
-    private func watch(_ file: GitReviewFile, snapshot: GitSnapshot) {
+    private func cancelWorkingSelection() {
+        openTask?.cancel()
+        watchTask?.cancel()
+        debounce?.cancel()
+        canOpen = false
+    }
+
+    private func updateWorkingSelection() {
+        cancelWorkingSelection()
+        guard let snapshot else { return }
+        if showingTree { status.stringValue = treeSelection?.path ?? snapshot.root.path }
+        guard let file = workingSelection else { return }
         watchTask = Task { [weak self] in
-            guard let session = try? await watchWorkingDirectory(file, snapshot: snapshot) else { return }
+            guard let url = try? await GitRepository.shared.workingURL(file, in: snapshot),
+                  !Task.isCancelled, self?.workingSelection == file else { return }
+            self?.canOpen = true
+            // The tree reflects the index. Only working previews need a live diff refresh.
+            guard self?.showingTree == false, let session = try? await watchWorkingDirectory(url) else { return }
             defer { session.stop() }
             for await _ in session.events {
                 guard !Task.isCancelled else { return }
@@ -374,15 +400,18 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
     @objc private func openButton(_ sender: NSButton) { openWorkingFile(edit: sender === edit) }
 
     func openWorkingFile(edit: Bool) {
-        guard canOpen, let file = selection, let snapshot else { return }
+        // Revalidate even after enabling the buttons. A key can arrive before
+        // validation finishes, or the file may have changed since that check.
+        guard let file = workingSelection, let snapshot else { return }
         openTask?.cancel()
         openTask = Task { [weak self] in
             do {
                 let url = try await GitRepository.shared.workingURL(file, in: snapshot)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self?.workingSelection == file else { return }
                 self?.openFile?(url, edit)
             } catch {
                 guard !Task.isCancelled else { return }
+                self?.canOpen = false
                 self?.status.stringValue = String(localized: "No regular working file at this path.")
             }
         }
@@ -390,7 +419,7 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
 
     @objc private func selectTreeFile() {
         guard mode.indexOfSelectedItem == ReviewMode.tree.rawValue, rows.indices.contains(detail.clickedRow),
-              let path = rows[detail.clickedRow].path else { return }
+              let path = rows[detail.clickedRow].treeFile?.path else { return }
         mode.selectItem(at: 0)
         if let row = files.firstIndex(where: { $0.path == path }) {
             let same = filesTable.selectedRow == row
@@ -418,7 +447,11 @@ final class GitReviewWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        if notification.object as? NSTableView === filesTable { preview() }
+        if notification.object as? NSTableView === filesTable {
+            preview()
+        } else if showingTree, !rows.isEmpty {
+            updateWorkingSelection()
+        }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { tableView === filesTable ? files.count : rows.count }

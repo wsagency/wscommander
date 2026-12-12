@@ -471,6 +471,65 @@ extension GitRepositoryTests {
         let changes = try await repo.reviewChanges(in: state)
         let deleted = try await repo.reviewDiff(XCTUnwrap(changes.first), in: state)
         XCTAssertEqual(deleted, [.init(kind: .deleted, left: "first", right: nil)])
+        let tracked = try await repo.repositoryFiles(in: state)
+        XCTAssertEqual(tracked, changes)
+        let repositoryDiff = try await repo.reviewDiff(XCTUnwrap(tracked.first), in: state)
+        XCTAssertEqual(repositoryDiff, deleted)
+    }
+
+    func testReviewRepositoryFilesPreserveAllConflictSides() async throws {
+        try git("init", "-q", "-b", "main")
+        for path in ["both", "ours", "theirs"] { try write(path, "base\n") }
+        try git("add", ".")
+        try git("commit", "-qm", "base")
+        try git("branch", "topic")
+        for (branch, deleted, modified, text) in [("main", "theirs", "ours", "left"), ("topic", "ours", "theirs", "right")] {
+            try git("switch", "-q", branch)
+            try FileManager.default.removeItem(at: root.appendingPathComponent(deleted))
+            for path in ["both", "added", modified] { try write(path, text + "\n") }
+            try git("add", "-A")
+            try git("commit", "-qm", text)
+        }
+        try git("switch", "-q", "main")
+        XCTAssertThrowsError(try git("merge", "--no-edit", "topic"))
+        let state = try await snapshot()
+        let index = try Data(contentsOf: root.appendingPathComponent(".git/index"))
+        let tracked = try await repo.repositoryFiles(in: state)
+        let changed = try await repo.reviewChanges(in: state)
+        XCTAssertEqual(tracked, changed)
+        XCTAssertEqual(tracked.map(\.path), ["added", "both", "ours", "theirs"])
+        for file in tracked {
+            XCTAssertEqual(file.scope, .conflict)
+            let rows = try await repo.reviewConflict(file, in: state)
+            XCTAssertEqual(rows.count, 1)
+            XCTAssertEqual(rows.first?.base, file.path == "added" ? nil : "base")
+            XCTAssertEqual(rows.first?.ours, file.path == "theirs" ? nil : "left")
+            XCTAssertEqual(rows.first?.theirs, file.path == "ours" ? nil : "right")
+        }
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(".git/index")), index)
+    }
+
+    func testReviewCaseOnlyRenameDoesNotOpenDeletedOrStaleSpelling() async throws {
+        try setupRepository()
+        let original = try await snapshot()
+        let files = try await repo.repositoryFiles(in: original)
+        let stale = try XCTUnwrap(files.first { $0.path == "tracked" })
+        try git("mv", "tracked", "intermediate")
+        try git("mv", "intermediate", "Tracked")
+        let current = try await snapshot()
+        let changes = try await repo.reviewChanges(in: current)
+        let deleted = try XCTUnwrap(changes.first { $0.path == "tracked" && $0.status == "D" })
+        let added = try XCTUnwrap(changes.first { $0.path == "Tracked" && $0.status == "A" })
+        let actual = try await repo.workingURL(added, in: current)
+        XCTAssertEqual(actual.lastPathComponent, "Tracked")
+        for file in [deleted, stale] {
+            do {
+                _ = try await repo.workingURL(file, in: current)
+                XCTFail("Opened the renamed file using its old spelling")
+            } catch GitError.unavailable {}
+        }
+        let deletion = try await repo.reviewDiff(deleted, in: current)
+        XCTAssertEqual(deletion.first?.kind, .deleted)
     }
 
     func testReviewRejectsReplacedParentBeforeReadingWorkingFile() async throws {

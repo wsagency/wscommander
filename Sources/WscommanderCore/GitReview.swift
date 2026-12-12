@@ -83,13 +83,19 @@ extension GitRepository {
     }
 
     public func repositoryFiles(in snapshot: GitSnapshot) throws -> [GitReviewFile] {
+        // Preserve the actual stage IDs for conflicts and deletions. When both sides
+        // changed, prefer the index-to-worktree comparison for the repository row.
+        var changes = [Data: GitReviewFile]()
+        for file in try reviewChanges(in: snapshot) where file.scope != .untracked {
+            changes[Data(file.path.utf8)] = file
+        }
         let data = try reviewRead(snapshot, ["ls-files", "-z", "--deduplicate"])
         var files = [GitReviewFile]()
         for bytes in data.split(separator: 0) {
             try Task.checkCancellation()
             guard files.count < 100_000 else { throw GitError.unavailable }
             let path = try reviewPath(bytes)
-            files.append(.init(path, .repository, "", ":0:" + path, nil))
+            files.append(changes[bytes] ?? .init(path, .repository, "", ":0:" + path, nil))
         }
         return files
     }
@@ -161,7 +167,7 @@ extension GitRepository {
     private func withWorkingFile<T>(_ file: GitReviewFile, in snapshot: GitSnapshot,
                                     body: (Int32, stat) throws -> T) throws -> T {
         try Task.checkCancellation()
-        guard file.scope != .revision else { throw GitError.unavailable }
+        guard file.scope != .revision, file.status != "D" else { throw GitError.unavailable }
         let root = open(try physicalGitRoot(snapshot.root), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard root >= 0 else { throw GitError.unavailable }
         defer { close(root) }
@@ -175,6 +181,15 @@ extension GitRepository {
         guard fstat(fd, &info) == 0, info.st_dev == snapshot.device, info.st_mode & S_IFMT == S_IFREG else {
             throw GitError.unavailable
         }
+        // A case-insensitive lookup can open the new spelling of a renamed file.
+        // Match the kernel's paths for both descriptors, including every parent.
+        func openedPath(_ descriptor: Int32) throws -> String {
+            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+            guard fcntl(descriptor, F_GETPATH, &buffer) == 0,
+                  let path = String(validatingUTF8: buffer) else { throw GitError.unavailable }
+            return path
+        }
+        guard try openedPath(fd) == openedPath(root) + "/" + file.path else { throw GitError.unavailable }
         return try body(fd, info)
     }
 

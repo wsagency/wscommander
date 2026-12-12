@@ -13201,8 +13201,16 @@ private func runGitPaneSmoke(home: URL, app: AppDelegate) throws {
     print("GIT PANE PASS: header, badge, search, labels, dirty switch cancellation and navigation")
 
     let note = root.appendingPathComponent("note.txt")
-    try git("add", "note.txt")
+    let folder = root.appendingPathComponent("sources", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    let third = folder.appendingPathComponent("third.txt")
+    let deleted = folder.appendingPathComponent("z-gone.txt")
+    try Data("other\n".utf8).write(to: folder.appendingPathComponent("other.txt"))
+    try Data("third\n".utf8).write(to: third)
+    try Data("removed\n".utf8).write(to: deleted)
+    try git("add", "note.txt", "sources")
     try git("commit", "-qm", "base")
+    try FileManager.default.removeItem(at: deleted)
     try Data("index\n".utf8).write(to: note)
     try git("add", "note.txt")
     try Data("work\n".utf8).write(to: note)
@@ -13217,7 +13225,9 @@ private func runGitPaneSmoke(home: URL, app: AppDelegate) throws {
           let files = findSmokeView("git-review-files", in: content) as? NSTableView,
           let detail = findSmokeView("git-review-detail", in: content) as? NSTableView,
           let mode = findSmokeView("git-review-mode", in: content) as? NSPopUpButton,
-          let source = findSmokeView("git-review-source", in: content) as? NSPopUpButton else {
+          let source = findSmokeView("git-review-source", in: content) as? NSPopUpButton,
+          let inspect = findSmokeView("git-review-inspect", in: content) as? NSButton,
+          let edit = findSmokeView("git-review-edit", in: content) as? NSButton else {
         throw smokeError("Missing Git review controls.")
     }
     func reviewCell(_ column: Int, _ row: Int) -> String? {
@@ -13229,7 +13239,7 @@ private func runGitPaneSmoke(home: URL, app: AppDelegate) throws {
         _ = popup.sendAction(popup.action, to: popup.target)
     }
     try waitForSmokeCondition("Staged Git diff was not displayed.") {
-        files.numberOfRows == 2 && reviewCell(0, 1) == "+ index"
+        files.numberOfRows == 3 && reviewCell(0, 1) == "+ index"
     }
     files.selectRowIndexes([1], byExtendingSelection: false)
     select(mode, 2)
@@ -13251,18 +13261,46 @@ private func runGitPaneSmoke(home: URL, app: AppDelegate) throws {
                                           isARepeat: false, keyCode: code) else { throw smokeError("Missing key event.") }
         reviewWindow.sendEvent(event)
     }
+    guard detail.numberOfRows == 5, reviewCell(0, 1) == "sources/" else {
+        throw smokeError("Missing nested Git tree files.")
+    }
+    detail.selectRowIndexes([1], byExtendingSelection: false)
+    guard !review.canOpen, !inspect.isEnabled, !edit.isEnabled else { throw smokeError("Git folder enabled F3/F4.") }
+    // A single selection must work without the double-click navigation action.
+    detail.selectRowIndexes([2], byExtendingSelection: false)
+    try waitForSmokeCondition("Git tree did not enable file actions.") { inspect.isEnabled && edit.isEnabled }
     try sendFunctionKey(3, code: 99)
-    try waitForSmokeCondition("Git F3 did not open Lister.") {
-        app.fileInspectorWindowController?.window?.title.hasSuffix("note.txt") == true
+    try waitForSmokeCondition("Git F3 did not follow the selected tree file.") {
+        app.fileInspectorWindowController?.window?.title.hasSuffix("other.txt") == true
     }
     app.fileInspectorWindowController?.window?.close()
+    reviewWindow.makeFirstResponder(detail)
+    guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function],
+                                      timestamp: 0, windowNumber: reviewWindow.windowNumber, context: nil,
+                                      characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}",
+                                      isARepeat: false, keyCode: 125) else { throw smokeError("Missing down arrow.") }
+    detail.keyDown(with: down)
+    guard detail.selectedRow == 3 else { throw smokeError("Git tree keyboard selection did not advance.") }
     try sendFunctionKey(4, code: 118)
-    try waitForSmokeCondition("Git F4 did not open the editor.") { app.textEditors.controller(for: note) != nil }
-    app.textEditors.controller(for: note)?.window?.close()
+    try waitForSmokeCondition("Git F4 did not follow the keyboard-selected tree file.") {
+        app.textEditors.controller(for: third) != nil
+    }
+    guard app.textEditors.controller(for: note) == nil else { throw smokeError("Git opened the previous left row.") }
+    app.textEditors.controller(for: third)?.window?.close()
+    detail.selectRowIndexes([4], byExtendingSelection: false)
+    guard !review.canOpen, !inspect.isEnabled, !edit.isEnabled else { throw smokeError("Git deletion enabled F3/F4.") }
+    detail.deselectAll(nil)
+    guard !review.canOpen else { throw smokeError("Git tree with no selection enabled F3/F4.") }
     select(mode, 0)
+    select(source, 1)
+    try waitForSmokeCondition("Git repository files did not load.") { files.isEnabled && files.numberOfRows == 4 }
+    files.selectRowIndexes([3], byExtendingSelection: false)
+    try waitForSmokeCondition("Git Repository Files did not compare the unstaged deletion.") {
+        reviewCell(0, 0) == "− removed" && !review.canOpen
+    }
     select(source, 2)
     try waitForSmokeCondition("Git history did not replace working rows.") {
-        files.isEnabled && files.numberOfRows == 1 && !review.canOpen && reviewCell(0, 0)?.contains("new") == true
+        files.isEnabled && files.numberOfRows == 4 && !review.canOpen && reviewCell(0, 0)?.contains("new") == true
     }
     guard app.commandDispatcher.invoke("view.gitReview"), app.gitReview == nil,
           try String(contentsOf: note) == "updated\n" else { throw smokeError("Git review changed the file or stayed open.") }
@@ -13270,7 +13308,7 @@ private func runGitPaneSmoke(home: URL, app: AppDelegate) throws {
     try waitForSmokeCondition("Git review smoke did not restore its pane.") {
         !active.isListingInProgress && active.navigation.location == previous
     }
-    print("GIT REVIEW PASS: staged, live working diff, blame, tree, F3, F4, history and toggle")
+    print("GIT REVIEW PASS: staged, live diff, blame, tree selection, F3, keyboard F4, deletion, history and toggle")
 }
 
 @MainActor
