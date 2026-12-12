@@ -30,6 +30,7 @@ final class RemoteEditSessionTests: XCTestCase {
 
     func testOwnerOnlyAtomicSavesAndQueuedSnapshot() async throws {
         let session = try await open()
+        XCTAssertFalse(session.requiresLocalSave)
         let folder = session.fileURL.deletingLastPathComponent()
         for (url, mode) in [(folder, 0o700), (session.fileURL, 0o600)] {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)

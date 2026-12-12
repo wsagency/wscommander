@@ -46,7 +46,8 @@ public struct RemoteEditSession: Sendable {
             guard let snapshot = TextFileSnapshot.current(at: file), folder.owns(file) else {
                 throw RemoteFileSystemError.conflict(file.path)
             }
-            return Self(fileURL: file, version: version, requiresLocalSave: connection.profile.protocolKind == .ftp,
+            // Only SFTP implements the editor's approved-version and recovery checks.
+            return Self(fileURL: file, version: version, requiresLocalSave: connection.profile.protocolKind != .sftp,
                         folder: folder, workingCopy: .init(initialState: snapshot),
                         profileID: id, generation: generation, path: path)
         } catch {

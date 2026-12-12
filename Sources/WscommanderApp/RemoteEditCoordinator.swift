@@ -74,7 +74,7 @@ final class RemoteEditCoordinator {
                     self.saved(edit, url: url, data: data, snapshot: snapshot)
                 }
                 editor.window?.subtitle = session.requiresLocalSave
-                    ? String(localized: "FTP cannot preserve file permissions. Save a local copy.")
+                    ? String(localized: "This connection supports local saves only. Save a copy on your Mac.")
                     : String(localized: "Remote file · Saves upload automatically")
                 pane.setStatus(editor.window?.subtitle ?? "")
             } catch {
