@@ -22,6 +22,14 @@ Select a file and press F3 to open it in Lister, the read-only viewer. Lister pa
 - Press Cmd+F or F7 to find text, Cmd+G or F3 to find the next match, and Cmd+L to go to a line number or a `0x` hexadecimal byte offset.
 - Use the SHA-256 compute and validate actions to check the integrity of the file you are viewing.
 
+## Open a local file as text
+
+Select one file and choose **File > Open as Text** to read its source or **File > Force Edit as Text** to use the built-in editor. These commands bypass your usual apps for this file. You can also right-click the file to choose either command.
+
+- To make F3 and F4 use the built-in tools for matching files, enter extensions or filename patterns in **Settings > Viewer, Editor & Terminal > View as Text patterns**. These rules take priority over file extension overrides.
+- Separate entries with semicolons, as in `tfstate; *.log.?; .env.*`. Matching ignores case. Use `*` for any number of characters and `?` for one.
+- If Lister detects binary data, it shows **Hex**. Press 1 to inspect a read-only text approximation. The built-in editor refuses to edit binary data.
+
 ## Edit a file
 
 Select a local file and press F4 to edit it, or press Shift+F4 to create a text file and open it. The editor detects the text encoding and the line endings, and it can show a live Markdown preview next to the text.

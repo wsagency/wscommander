@@ -417,7 +417,7 @@ public enum AutomationCommandPolicy: String, Sendable {
     /// connections, the hotlist (which is stored), and commands that only work inside another window.
     static let otherDeniedCommands: Set<String> = renderingCommands.union([
         "application.quit", "application.onboarding", "application.checkForUpdates", "window.close", "settings.open", "navigation.openHotlist",
-        "file.inspect", "file.edit", "file.revealFinder",
+        "file.inspect", "file.openAsText", "file.edit", "file.forceEditAsText", "file.revealFinder",
         "search.openResult", "directoryChooser.choose", "directoryChooser.cancel",
         "net.connectServer", "net.disconnect", "remote.connect", "remote.connectSaved", "remote.disconnect",
         "file.openTerminal", "file.share",

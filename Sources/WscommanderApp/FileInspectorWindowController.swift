@@ -38,6 +38,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private let hexTable = ListerHexTableView()
     private var inspection: ListerFile?
     private var pagedReader: PagedFileReader? { inspection?.reader }
+    var prefersText: ((URL) -> Bool)?
     private var initialFormat: ListerFormat?
     private var manualFormat: ListerFormat?
     private var explicitFormat: ListerFormat? { manualFormat ?? initialFormat }
@@ -161,6 +162,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                                   onAutomaticRenderFailure: ((URL) -> Bool)?) {
         showsAutomationChosenFile = selectionIsFromAutomation || automationIsChoosingFile
         self.initialFormat = initialFormat == .text || initialFormat == .hex ? initialFormat : nil
+        if initialFormat == nil, prefersText?(url) == true { self.initialFormat = .text }
         manualFormat = nil
         self.onAutomaticRenderFailure = showsAutomationChosenFile || self.initialFormat != nil ? nil : onAutomaticRenderFailure
         window?.title = String(localized: "File Inspector — \(url.lastPathComponent)", comment: "Lister window title with the current file name.")
@@ -345,7 +347,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let url = self.url
         setFileSummary(String(localized: "Reading at most \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file))…", comment: "Lister status while reading a file prefix up to the byte limit."))
         updateHashControls()
-        let worker = Task.detached(priority: .userInitiated) { try ListerFile(url: url, prefixLimit: limit, fallback: fallback) }
+        let forceText = initialFormat == .text
+        let worker = Task.detached(priority: .userInitiated) {
+            try ListerFile(url: url, prefixLimit: limit, fallback: fallback, forceText: forceText)
+        }
         inspectionTask = Task { [weak self] in
             let result = await withTaskCancellationHandler {
                 await worker.result
@@ -357,7 +362,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             switch result {
             case .success(let file):
                 self.inspection = file
-                var format = self.explicitFormat ?? file.format
+                // Only a deliberate mode change inside the read-only Lister can
+                // request a lossy rendering after a binary detection.
+                var format = self.manualFormat ?? (self.initialFormat == .hex ? .hex : file.format)
+                if file.format == .hex { self.onAutomaticRenderFailure = nil }
                 if self.showsAutomationChosenFile { format = ListerFormatClassifier.inertMode(for: format) }
                 self.selectFormat(format)
                 let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.reader.fileSize), countStyle: .file)
@@ -438,18 +446,15 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         fileInfo.stringValue = fileSummary
         switch format {
         case .text:
-            if !file.decodesAsText && explicitFormat == nil {
-                guard !handOffAutomaticFailure() else { return }
-                selectFormat(.hex)
-                showHex()
-            } else {
-                onAutomaticRenderFailure = nil
-                showDocument(textView, horizontal: !wordWrap)
-                applyTextContent(file.text)
-                fileInfo.stringValue += " · \(file.encoding.displayName)"
-            }
+            onAutomaticRenderFailure = nil
+            showDocument(textView, horizontal: !wordWrap)
+            applyTextContent(file.text)
+            fileInfo.stringValue += " · \(file.encoding.displayName)"
         case .hex:
-            if !handOffAutomaticFailure() { showHex() }
+            if !file.decodesAsText {
+                fileInfo.stringValue = String(localized: "Binary content detected — showing Hex view") + " · " + fileSummary
+            }
+            showHex()
         case .image:
             showDocument(imageView, vertical: false)
             renderImage(from: file.reader)
@@ -1153,29 +1158,33 @@ private struct ListerFile: Sendable {
     let encoding: InspectorTextEncoding
     let decodesAsText: Bool
 
-    init(url: URL, prefixLimit: Int, fallback: InspectorTextEncoding?) throws {
+    init(url: URL, prefixLimit: Int, fallback: InspectorTextEncoding?, forceText: Bool) throws {
         try Task.checkCancellation()
         reader = try PagedFileReader(url: url)
         let prefix = try reader.read(offset: 0, count: prefixLimit)
-        let data = try Self.trimIncompleteUTF8Scalar(prefix, reader: reader)
+        let data = try Self.trimIncompleteScalar(prefix, reader: reader)
         bytesRead = UInt64(data.count)
-        format = ListerFormatClassifier.mode(for: url, prefix: data)
-        let preferred = Self.preferredEncoding(for: data, fallback: fallback)
-        let decoded = PagedFileReader.decode(data, encoding: preferred)
-        // The raw view can show replacement characters. Automatic mode and the editor
-        // use lossless decoding to decide whether the bytes are text. Foundation can
-        // silently drop a trailing byte during UTF-16 decoding, so use the byte stream
-        // directly when a round trip fails.
-        decodesAsText = (try? TextDocumentCodec.decode(data, encoding: decoded.encoding)) != nil
-        encoding = decodesAsText ? decoded.encoding : .utf8
-        let displayText = decodesAsText ? decoded.text : String(decoding: data, as: UTF8.self)
-        text = displayText.replacingOccurrences(of: "\0", with: "�")
+        let result = ListerFormatClassifier.classify(url, prefix: data, forceText: forceText,
+                                                      encoding: Self.preferredEncoding(for: data, fallback: fallback))
+        format = result.mode
+        decodesAsText = result.text != nil
+        encoding = result.encoding ?? .utf8
+        // Text mode remains available as an explicit, read-only escape hatch.
+        text = result.text ?? String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\0", with: "�")
     }
 
     /// Skip a scalar the prefix cuts short, after verifying the rest of its bytes on disk.
     /// A lookahead of at most three bytes distinguishes this from an invalid UTF-8 sequence.
-    private static func trimIncompleteUTF8Scalar(_ prefix: Data, reader: PagedFileReader) throws -> Data {
+    private static func trimIncompleteScalar(_ prefix: Data, reader: PagedFileReader) throws -> Data {
         guard prefix.count < reader.fileSize, !prefix.isEmpty else { return prefix }
+        if let encoding = PagedFileReader.utf16Encoding(in: prefix) {
+            // The selectable prefix sizes are even, but a surrogate pair can straddle the boundary.
+            let last = encoding == .utf16LittleEndian ? prefix.last! : prefix[prefix.endIndex - 2]
+            guard (0xd8...0xdb).contains(last) else { return prefix }
+            let next = try reader.read(offset: UInt64(prefix.count), count: 2)
+            guard next.count == 2, (0xdc...0xdf).contains(encoding == .utf16LittleEndian ? next[1] : next[0]) else { return prefix }
+            return prefix.dropLast(2)
+        }
         var lead = prefix.index(before: prefix.endIndex)
         while lead > prefix.startIndex, prefix.endIndex - lead < 4, prefix[lead] & 0xc0 == 0x80 {
             lead -= 1
@@ -1196,7 +1205,7 @@ private struct ListerFile: Sendable {
     }
 
     static func preferredEncoding(for data: Data, fallback: InspectorTextEncoding?) -> InspectorTextEncoding? {
-        if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) { return nil }
+        if PagedFileReader.utf16Encoding(in: data) != nil || data.starts(with: [0xef, 0xbb, 0xbf]) { return nil }
         if !data.prefix(128).contains(0), String(data: data, encoding: .utf8) != nil { return .utf8 }
         return fallback
     }

@@ -147,6 +147,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
         let viewerTitle = String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences.")
         addTab(viewerTitle, id: "viewer-editor-terminal", controls: fileOpenSettings.makeRows() + [
+            textRow(String(localized: "View as Text patterns"), id: "viewer.viewAsTextPatterns", tabID: "viewer-editor-terminal", tabTitle: viewerTitle, keywords: "force text glob extension filename lister editor F3 F4", value: settings.settings.viewerEditorTerminal.viewAsTextPatterns, placeholder: "tfstate; *.log.?; .env.*"),
             textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", tabID: "viewer-editor-terminal", tabTitle: viewerTitle, keywords: "terminal app bundle id iterm ghostty", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal"),
             checkbox(String(localized: "Syntax highlighting in viewer and editor", comment: "Settings option to enable syntax highlighting in the Lister and built-in editor."), id: "viewer.syntaxHighlightingEnabled", tabID: "viewer-editor-terminal", tabTitle: viewerTitle, keywords: "syntax highlight code editor lister", value: settings.settings.viewerEditorTerminal.syntaxHighlightingEnabled),
             checkbox(String(localized: "Load local images in Markdown preview", comment: "Settings option to load local raster images referenced by Markdown files."), id: "viewer.markdownLoadLocalImages", tabID: "viewer-editor-terminal", tabTitle: viewerTitle, keywords: "markdown local images preview", value: settings.settings.viewerEditorTerminal.markdownLoadLocalImages),
@@ -1073,6 +1074,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         case "operations.confirmTransferDestination":
             updated.operations.confirmTransferDestination = isOn
             changed = [.operations]
+        case "viewer.viewAsTextPatterns":
+            updated.viewerEditorTerminal.viewAsTextPatterns = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            changed = [.viewerEditorTerminal]
         case "viewer.terminalBundleIdentifier":
             let value = (sender as? NSTextField)?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !value.isEmpty else { showError(String(localized: "Terminal bundle ID cannot be empty.", comment: "Validation error for an empty terminal bundle identifier.")); return }
@@ -1168,6 +1172,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             case "operations.confirmPermanentDelete": (control as? NSButton)?.state = value.operations.confirmPermanentDelete ? .on : .off
             case "operations.deleteConfirmationDefault": (control as? NSPopUpButton)?.selectItem(at: value.operations.deleteConfirmationDefault == .delete ? 0 : 1)
             case "operations.confirmTransferDestination": (control as? NSButton)?.state = value.operations.confirmTransferDestination ? .on : .off
+            case "viewer.viewAsTextPatterns": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.viewAsTextPatterns
             case "viewer.terminalBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.terminalBundleIdentifier
             case "viewer.syntaxHighlightingEnabled": (control as? NSButton)?.state = value.viewerEditorTerminal.syntaxHighlightingEnabled ? .on : .off
             case "viewer.markdownLoadLocalImages": (control as? NSButton)?.state = value.viewerEditorTerminal.markdownLoadLocalImages ? .on : .off

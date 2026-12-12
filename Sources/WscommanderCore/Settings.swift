@@ -643,6 +643,7 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
     public var terminalBundleIdentifier: String
     public var inspectorWordWrap: Bool
     public var inspectorFontSize: Double
+    public var viewAsTextPatterns: String
     public private(set) var extensionOverrides: [String: FileExtensionOverride]
     public var externalViewerFallback: FileOpenApplication?
     /// A nil viewer fallback uses the Lister's normal automatic format selection.
@@ -660,7 +661,7 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
                 terminalBundleIdentifier: String = "com.apple.Terminal",
                 inspectorWordWrap: Bool = true, inspectorFontSize: Double = 12,
                 externalViewerApplicationPath: String? = nil, editorApplicationPath: String? = nil,
-                extensionOverrides: [String: FileExtensionOverride] = [:],
+                viewAsTextPatterns: String = "", extensionOverrides: [String: FileExtensionOverride] = [:],
                 externalViewerFallback: FileOpenApplication? = nil,
                 viewerReadOnlyFallback: ReadOnlyFileView? = nil, editorReadOnlyFallback: ReadOnlyFileView? = nil,
                 markdownLoadLocalImages: Bool = true, markdownLoadRemoteImages: Bool = true,
@@ -680,6 +681,7 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
         self.markdownLoadLocalImages = markdownLoadLocalImages
         self.markdownLoadRemoteImages = markdownLoadRemoteImages
         self.syntaxHighlightingEnabled = syntaxHighlightingEnabled
+        self.viewAsTextPatterns = viewAsTextPatterns
         self.extensionOverrides = [:]
         for key in extensionOverrides.keys.sorted() {
             guard let ext = Self.normalizedExtension(key), let rule = extensionOverrides[key],
@@ -732,12 +734,23 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// A plain token matches a name or extension. Globs always match the whole basename.
+    public func prefersText(for url: URL) -> Bool {
+        guard !viewAsTextPatterns.isEmpty else { return false }
+        let patterns = viewAsTextPatterns.split(separator: ";").map { part -> String in
+            let token = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty, !token.contains("*"), !token.contains("?") else { return token }
+            return token + ";*" + (token.hasPrefix(".") ? token : "." + token)
+        }
+        return FileNamePattern.Matcher(patterns: patterns.joined(separator: ";")).matches(url.lastPathComponent)
+    }
+
     public func viewer(for url: URL) -> FileOpenChoice {
-        override(for: url)?.viewer ?? defaultViewer
+        prefersText(for: url) ? .builtIn : override(for: url)?.viewer ?? defaultViewer
     }
 
     public func editor(for url: URL) -> FileOpenChoice {
-        override(for: url)?.editor ?? defaultEditor
+        prefersText(for: url) ? .builtIn : override(for: url)?.editor ?? defaultEditor
     }
 
     public mutating func setOverride(_ rule: FileExtensionOverride?, forExtension value: String) {
@@ -762,7 +775,7 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case inspectorBehavior, externalViewerBundleIdentifier, editorBehavior, editorBundleIdentifier
         case terminalBundleIdentifier, inspectorWordWrap, inspectorFontSize
-        case externalViewerApplicationPath, editorApplicationPath, extensionOverrides
+        case externalViewerApplicationPath, editorApplicationPath, viewAsTextPatterns, extensionOverrides
         case externalViewerFallback, viewerReadOnlyFallback, editorReadOnlyFallback
         case markdownLoadLocalImages, markdownLoadRemoteImages, syntaxHighlightingEnabled
     }
@@ -780,6 +793,7 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
                   inspectorFontSize: try values.decodeIfPresent(Double.self, forKey: .inspectorFontSize) ?? 12,
                   externalViewerApplicationPath: try values.decodeIfPresent(String.self, forKey: .externalViewerApplicationPath),
                   editorApplicationPath: try values.decodeIfPresent(String.self, forKey: .editorApplicationPath),
+                  viewAsTextPatterns: try values.decodeIfPresent(String.self, forKey: .viewAsTextPatterns) ?? "",
                   extensionOverrides: try values.decodeIfPresent([String: FileExtensionOverride].self, forKey: .extensionOverrides) ?? [:],
                   externalViewerFallback: try values.decodeIfPresent(FileOpenApplication.self, forKey: .externalViewerFallback),
                   viewerReadOnlyFallback: try values.decodeIfPresent(ReadOnlyFileView.self, forKey: .viewerReadOnlyFallback),

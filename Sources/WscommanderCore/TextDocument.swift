@@ -126,7 +126,7 @@ public enum TextDocumentError: Error, Equatable, LocalizedError, Sendable {
             let limitText = ByteCountFormatter.string(fromByteCount: Int64(clamping: limit), countStyle: .file)
             return String(localized: "The file is \(sizeText); the built-in editor opens files up to \(limitText).", bundle: .main, comment: "Text editor error when a file exceeds the size limit. The first value is the file size and the second the limit.")
         case .binaryContent:
-            return String(localized: "The file contains NUL bytes, so it looks like binary data rather than text.", bundle: .main, comment: "Text editor error for a binary file.")
+            return String(localized: "The file appears to contain binary data. Editing it as text could damage it.", bundle: .main, comment: "Text editor error for a binary file.")
         case .undecodable(let encoding):
             return String(localized: "The file is not valid \(encoding.displayName) text.", bundle: .main, comment: "Text editor error when bytes cannot be decoded with the chosen encoding.")
         case .unrepresentable(let encoding):
@@ -153,15 +153,9 @@ public enum TextDocumentCodec {
     /// (`PagedFileReader.decode`) chooses one. Decoding must be lossless: bytes that do not
     /// round-trip through the encoding are rejected rather than silently replaced.
     public static func decode(_ data: Data, encoding: InspectorTextEncoding? = nil) throws -> DecodedTextDocument {
-        let (text, detected) = PagedFileReader.decode(data, encoding: encoding)
+        let (text, detected) = try ListerFormatClassifier.validatedText(data, encoding: encoding)
         let byteOrderMark = TextDocumentFormat.byteOrderMark(for: detected)
         let hasByteOrderMark = !byteOrderMark.isEmpty && data.starts(with: byteOrderMark)
-        let payload = data.dropFirst(hasByteOrderMark ? byteOrderMark.count : 0)
-        guard text.data(using: detected.foundationEncoding, allowLossyConversion: false) == payload else {
-            if encoding == nil && payload.contains(0) { throw TextDocumentError.binaryContent }
-            throw TextDocumentError.undecodable(detected)
-        }
-        guard !text.utf16.contains(0) else { throw TextDocumentError.binaryContent }
         let lineEndings = TextLineEnding.analyze(text)
         let format = TextDocumentFormat(encoding: detected, includesByteOrderMark: hasByteOrderMark,
                                         lineEnding: lineEndings.dominant)
@@ -247,7 +241,7 @@ public enum TextDocumentFile {
     /// Reads and decodes a regular file, enforcing the editor size limit before reading.
     public static func load(from url: URL, encoding: InspectorTextEncoding? = nil,
                             sizeLimit: UInt64 = TextDocumentCodec.maximumEditableFileSize) throws -> LoadedTextDocument {
-        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC)
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard descriptor >= 0 else { throw TextDocumentError.ioFailure(errno) }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         var info = stat()

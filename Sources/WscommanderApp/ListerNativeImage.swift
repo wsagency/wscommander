@@ -87,11 +87,14 @@ actor ListerImageDecoder {
 @MainActor
 final class ListerImageView: NSImageView {
     private var sourceSize: NSSize?
+    // AppKit's NSImage representations can include the screen backing scale.
+    private(set) var decodedPixelSize: NSSize?
     var zoom: CGFloat?
 
     func display(_ decoded: ListerDecodedImage, in viewport: NSSize) {
         let size = NSSize(width: decoded.width, height: decoded.height)
         sourceSize = size
+        decodedPixelSize = NSSize(width: decoded.pixels.width, height: decoded.pixels.height)
         let bitmap = NSImage(cgImage: decoded.pixels, size: .zero)
         bitmap.cacheMode = .never
         imageScaling = .scaleNone
@@ -103,6 +106,7 @@ final class ListerImageView: NSImageView {
     func clear() {
         image = nil
         sourceSize = nil
+        decodedPixelSize = nil
         zoom = nil
     }
 

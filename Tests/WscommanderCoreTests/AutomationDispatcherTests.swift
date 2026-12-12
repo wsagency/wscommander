@@ -860,7 +860,7 @@ final class AutomationDispatcherTests: XCTestCase {
                            definition.id.rawValue)
         }
         for id in ["pane.open", "file.trash", "file.deletePermanently", "commandLine.execute", "commandPalette.execute",
-                   "application.quit", "file.openTerminal", "file.edit", "file.inspect", "userCommandEditor.save",
+                   "application.quit", "file.openTerminal", "file.edit", "file.inspect", "file.openAsText", "file.forceEditAsText", "userCommandEditor.save",
                    "remote.connect", "window.close"] {
             XCTAssertEqual(AutomationCommandPolicy.policy(for: CommandID(id)), .denied, id)
         }

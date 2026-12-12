@@ -27,16 +27,33 @@ public enum ListerFormatClassifier {
         markdownExtensions.contains(url.pathExtension.lowercased())
     }
 
-    public static func mode(for url: URL, prefix: Data? = nil) -> ListerFormat {
-        if isMarkdown(url) { return .markdown }
-        if let prefix {
-            if prefix.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return .image }
-            if prefix.starts(with: [0xFF, 0xD8, 0xFF]) || prefix.starts(with: Data("GIF87a".utf8))
-                || prefix.starts(with: Data("GIF89a".utf8)) { return .image }
-            if prefix.starts(with: Data("RIFF".utf8)), prefix.dropFirst(8).starts(with: Data("WEBP".utf8)) { return .image }
-            if prefix.starts(with: [0x25, 0x50, 0x44, 0x46, 0x2D]) { return .preview }
-        }
+    private static let textNames = FileNamePattern.Matcher(patterns:
+        ".env;.env.*;.npmrc;.eslintrc;.zshrc;.bashrc;.bash_profile;.profile;.gitignore;.gitattributes;.gitconfig;.editorconfig;Dockerfile*;Makefile*;GNUmakefile;Jenkinsfile;Procfile;*.conf.j2;*.tfstate;*.log.?;*.sql.bak")
 
+    public static func mode(for url: URL, prefix: Data? = nil, forceText: Bool = false) -> ListerFormat {
+        guard let prefix else { return forceText ? .text : namedFormat(url) ?? .hex }
+        return classify(url, prefix: prefix, forceText: forceText).mode
+    }
+
+    /// Keep a recognized media renderer unless this is a text request or a binary
+    /// masquerading as source. Never pass such a file to a web or Markdown renderer.
+    public static func classify(_ url: URL, prefix: Data, forceText: Bool = false,
+                                encoding: InspectorTextEncoding? = nil)
+        -> (mode: ListerFormat, text: String?, encoding: InspectorTextEncoding?) {
+        let named = forceText ? .text : namedFormat(url)
+        let decoded = try? validatedText(prefix, encoding: encoding)
+        let mode: ListerFormat
+        if let named {
+            mode = (named == .image || named == .preview || decoded != nil) ? named : .hex
+        } else {
+            mode = signature(prefix) ?? (decoded == nil ? .hex : .text)
+        }
+        return (mode, decoded?.text, decoded?.encoding)
+    }
+
+    private static func namedFormat(_ url: URL) -> ListerFormat? {
+        if textNames.matches(url.lastPathComponent) { return .text }
+        if isMarkdown(url) { return .markdown }
         let ext = url.pathExtension.lowercased()
         if webExtensions.contains(ext) { return .web }
         if imageExtensions.contains(ext) { return .image }
@@ -50,8 +67,7 @@ public enum ListerFormatClassifier {
             if type.conforms(to: .text) { return .text }
         }
 
-        if let prefix, isText(prefix) { return .text }
-        return .hex
+        return nil
     }
 
     /// The mode the Lister uses instead of `mode` when an automation client chose the file or
@@ -68,12 +84,51 @@ public enum ListerFormatClassifier {
         }
     }
 
-    private static func isText(_ data: Data) -> Bool {
-        guard !data.isEmpty else { return false }
-        if data.contains(0) { return false }
-        guard let text = String(data: data, encoding: .utf8) else { return false }
-        return text.unicodeScalars.allSatisfy { scalar in
-            !CharacterSet.controlCharacters.contains(scalar) || [0x09, 0x0A, 0x0D].contains(scalar.value)
+    private static let binarySignatures: [[UInt8]] = [
+        [0xfe, 0xed, 0xfa, 0xce], [0xce, 0xfa, 0xed, 0xfe], // Mach-O
+        [0xfe, 0xed, 0xfa, 0xcf], [0xcf, 0xfa, 0xed, 0xfe],
+        [0xca, 0xfe, 0xba, 0xbe], [0xbe, 0xba, 0xfe, 0xca], // Universal
+        [0xca, 0xfe, 0xba, 0xbf], [0xbf, 0xba, 0xfe, 0xca],
+        [0x7f, 0x45, 0x4c, 0x46], // ELF
+        [0x50, 0x4b, 3, 4], [0x50, 0x4b, 5, 6], [0x50, 0x4b, 7, 8], // ZIP
+        [0x1f, 0x8b], [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c], [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0],
+        Array("Rar!\r\n\u{1a}\u{7}".utf8), Array("BZh".utf8),
+        Array("SQLite format 3\0".utf8), Array("bplist00".utf8)
+    ]
+
+    private static func signature(_ data: Data) -> ListerFormat? {
+        if data.starts(with: [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10])
+            || data.starts(with: [0xff, 0xd8, 0xff]) || data.starts(with: "GIF87a".utf8)
+            || data.starts(with: "GIF89a".utf8)
+            || (data.starts(with: "RIFF".utf8) && data.dropFirst(8).starts(with: "WEBP".utf8)) { return .image }
+        if data.starts(with: "%PDF-".utf8) { return .preview }
+        if binarySignatures.contains(where: { data.starts(with: $0) }) { return .hex }
+        return nil
+    }
+
+    /// Shared by the bounded Lister prefix and the editor's complete document.
+    /// Check controls after decoding so UTF-16 padding isn't mistaken for NULs.
+    static func validatedText(_ data: Data, encoding: InspectorTextEncoding?) throws
+        -> (text: String, encoding: InspectorTextEncoding) {
+        guard signature(data) == nil else { throw TextDocumentError.binaryContent }
+        let decoded = PagedFileReader.decode(data, encoding: encoding)
+        let mark = TextDocumentFormat.byteOrderMark(for: decoded.encoding)
+        let payload = data.dropFirst(data.starts(with: mark) ? mark.count : 0)
+        guard decoded.text.data(using: decoded.encoding.foundationEncoding, allowLossyConversion: false) == payload else {
+            if encoding == nil && payload.contains(0) { throw TextDocumentError.binaryContent }
+            throw TextDocumentError.undecodable(decoded.encoding)
         }
+        guard !decoded.text.utf16.contains(0) else { throw TextDocumentError.binaryContent }
+        var controls = 0, count = 0
+        for scalar in decoded.text.unicodeScalars.prefix(4096) {
+            count += 1
+            switch scalar.value {
+            case 0...8, 11, 12, 14...31, 127...159: controls += 1
+            default: break
+            }
+        }
+        // Allow occasional escape codes in short logs, but reject dense control data.
+        if controls > max(3, count / 10) || controls * 3 > count { throw TextDocumentError.binaryContent }
+        return decoded
     }
 }

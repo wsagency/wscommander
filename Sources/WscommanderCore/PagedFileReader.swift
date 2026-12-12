@@ -437,16 +437,31 @@ public final class PagedFileReader: @unchecked Sendable {
         return fileSize
     }
 
+    /// Without a BOM, require repeated, consistently aligned zero high bytes.
+    /// A single embedded NUL or a run of zeros is not evidence of UTF-16.
+    public static func utf16Encoding(in data: Data) -> InspectorTextEncoding? {
+        if data.starts(with: [0xff, 0xfe]) { return .utf16LittleEndian }
+        if data.starts(with: [0xfe, 0xff]) { return .utf16BigEndian }
+        let sample = data.prefix(128)
+        guard sample.count >= 4, sample.count.isMultiple(of: 2) else { return nil }
+        var even = 0, odd = 0
+        for (index, byte) in sample.enumerated() where byte == 0 {
+            if index.isMultiple(of: 2) { even += 1 } else { odd += 1 }
+        }
+        // A non-ASCII scalar (including an emoji's low surrogate) can itself
+        // have a zero low byte. Require a clear bias, not perfect alternation.
+        let minimum = max(2, sample.count / 4 + 1)
+        if even >= minimum && even >= 4 * odd { return .utf16BigEndian }
+        if odd >= minimum && odd >= 4 * even { return .utf16LittleEndian }
+        return nil
+    }
+
     public static func decode(_ data: Data, encoding: InspectorTextEncoding? = nil) -> (text: String, encoding: InspectorTextEncoding) {
         let detected: InspectorTextEncoding
         if let encoding { detected = encoding }
         else if data.starts(with: [0xef, 0xbb, 0xbf]) { detected = .utf8 }
-        else if data.starts(with: [0xff, 0xfe]) { detected = .utf16LittleEndian }
-        else if data.starts(with: [0xfe, 0xff]) { detected = .utf16BigEndian }
-        else if data.count > 1 && data.prefix(128).filter({ $0 == 0 }).count > data.prefix(128).count / 4 {
-            let zeroEven = data.enumerated().filter { $0.offset.isMultiple(of: 2) && $0.element == 0 }.count
-            detected = zeroEven > data.count / 8 ? .utf16BigEndian : .utf16LittleEndian
-        } else if String(data: data, encoding: .utf8) != nil { detected = .utf8 }
+        else if let utf16 = utf16Encoding(in: data) { detected = utf16 }
+        else if String(data: data, encoding: .utf8) != nil { detected = .utf8 }
         else { detected = .windowsCP1252 }
         let bomLength: Int
         if detected == .utf8 && data.starts(with: [0xef, 0xbb, 0xbf]) { bomLength = 3 }

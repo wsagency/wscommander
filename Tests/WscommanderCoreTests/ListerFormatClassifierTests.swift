@@ -10,12 +10,12 @@ final class ListerFormatClassifierTests: XCTestCase {
         }
     }
 
-    func testMarkdownExtensionsSelectSafeNativeModeEvenWithHTMLOrInvalidBytes() {
+    func testMarkdownUsesNativeModeForHTMLAndHexForBinaryBytes() {
         for ext in ["md", "MARKDOWN", "mdown", "mkd"] {
             let url = URL(fileURLWithPath: "fixture.\(ext)")
             XCTAssertTrue(ListerFormatClassifier.isMarkdown(url))
             XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: Data("<script>ignored</script>".utf8)), .markdown)
-            XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: Data([0, 1, 2])), .markdown)
+            XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: Data([0, 1, 2])), .hex)
         }
         XCTAssertEqual(ListerFormatClassifier.inertMode(for: .markdown), .markdown)
         XCTAssertEqual(ListerFormatClassifier.inertMode(for: .web), .text)
@@ -55,5 +55,84 @@ final class ListerFormatClassifierTests: XCTestCase {
         XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: Data("GIF89a".utf8)), .image)
         XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: Data("RIFF\0\0\0\0WEBP".utf8)), .image)
         XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: Data("RIFF\0\0\0\0WAVE".utf8)), .hex)
+    }
+
+    func testDotfilesAndProjectNamesWorkWithoutARegisteredType() {
+        for name in [".env", ".ENV.local", ".env.production", ".ENV.KEY", ".npmrc", ".eslintrc", ".bashrc",
+                     ".zshrc", ".profile", ".gitignore", ".gitattributes", "Dockerfile", "dockerfile.dev",
+                     "Makefile", "MAKEFILE.release", "Jenkinsfile", "Procfile", "server.conf.j2",
+                     "state.tfstate", "app.log.1", "query.sql.bak"] {
+            let url = URL(fileURLWithPath: "/project/" + name)
+            XCTAssertEqual(ListerFormatClassifier.mode(for: url), .text, name)
+            XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: Data()), .text, name)
+        }
+    }
+
+    func testViewerAndEditorAgreeOnTextEncodings() throws {
+        let url = URL(fileURLWithPath: "/project/fixture.unusual")
+        let text = "Café déjà vu\r\n"
+        for (encoding, foundation) in [(InspectorTextEncoding.utf8, String.Encoding.utf8),
+                                      (.utf16LittleEndian, .utf16LittleEndian), (.utf16BigEndian, .utf16BigEndian),
+                                      (.windowsCP1252, .windowsCP1252), (.windowsCP1252, .isoLatin1)] {
+            let body = try XCTUnwrap(text.data(using: foundation))
+            for mark in [Data(), Data(TextDocumentFormat.byteOrderMark(for: encoding))] {
+                let bytes = mark + body
+                let result = ListerFormatClassifier.classify(url, prefix: bytes)
+                XCTAssertEqual(result.mode, .text)
+                XCTAssertEqual(result.encoding, encoding)
+                XCTAssertEqual(result.text, text)
+                let document = try TextDocumentCodec.decode(bytes)
+                XCTAssertEqual(document.format.encoding, encoding)
+                XCTAssertEqual(try TextDocumentCodec.encode(document.text, format: document.format), bytes)
+            }
+        }
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+            let unicode = "Hello 🙂"
+            let bytes = try XCTUnwrap(unicode.data(using: encoding))
+            XCTAssertEqual(ListerFormatClassifier.classify(url, prefix: bytes).text, unicode)
+            XCTAssertEqual(try TextDocumentCodec.decode(bytes).text, unicode)
+        }
+        let currency = try XCTUnwrap("€50".data(using: .windowsCP1252))
+        XCTAssertEqual(ListerFormatClassifier.classify(url, prefix: currency).text, "€50")
+    }
+
+    func testBinarySignaturesAndControlsOverrideNamesAndForceText() {
+        var binaries: [Data] = [
+            Data([0xfe, 0xed, 0xfa, 0xce]), Data([0xcf, 0xfa, 0xed, 0xfe]), Data([0xca, 0xfe, 0xba, 0xbe]),
+            Data([0x7f, 0x45, 0x4c, 0x46]), Data([0x50, 0x4b, 3, 4]), Data([0x50, 0x4b, 5, 6]),
+        ]
+        binaries += [
+            Data([0x1f, 0x8b]), Data("SQLite format 3\0".utf8), Data("bplist00".utf8),
+            Data("%PDF-1.7".utf8), Data("GIF89a".utf8), Data([0xff, 0xd8, 0xff]),
+            Data([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]), Data("RIFF1234WEBP".utf8),
+        ]
+        binaries += [
+            Data("ab\0c".utf8), Data("foo\0bar\0".utf8), Data(repeating: 0x1b, count: 32),
+            Data([0, 1, 0, 2, 0, 3, 0, 4]), Data([0xff, 0xfe, 0x41, 0, 0, 0]), Data([0xfe, 0xff, 0x42]),
+            Data(repeating: 65, count: 8192) + Data([0])
+        ]
+        for bytes in binaries {
+            for name in [".env", ".env.local", "Makefile", "data.txt", "data.md", "data.html", "custom.xyzzy"] {
+                let url = URL(fileURLWithPath: "/project/" + name)
+                XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: bytes, forceText: true), .hex, name)
+                if name != "custom.xyzzy" {
+                    XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: bytes), .hex, name)
+                }
+            }
+            XCTAssertThrowsError(try TextDocumentCodec.decode(bytes), "\(bytes.prefix(8) as NSData)")
+        }
+    }
+
+    func testOrdinaryMediaKeepsItsRendererUnlessTextIsRequested() {
+        for (name, bytes, mode) in [("photo.gif", Data("GIF87a".utf8), ListerFormat.image),
+                                    ("file.pdf", Data("%PDF-1.6".utf8), .preview),
+                                    ("slides.pptx", Data([0x50, 0x4b, 3, 4]), .preview),
+                                    ("track.wav", Data("RIFF\0\0\0\0WAVE".utf8), .preview)] {
+            let url = URL(fileURLWithPath: "/tmp/" + name)
+            XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: bytes), mode)
+            XCTAssertEqual(ListerFormatClassifier.mode(for: url, prefix: bytes, forceText: true), .hex)
+        }
+        let html = URL(fileURLWithPath: "/tmp/template.html")
+        XCTAssertEqual(ListerFormatClassifier.mode(for: html, prefix: Data("<p>Hello</p>".utf8), forceText: true), .text)
     }
 }

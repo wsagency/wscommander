@@ -266,6 +266,16 @@ public enum HelpCatalog {
                     ]
                 ),
                 HelpSection(
+                    heading: "Open a local file as text",
+                    anchor: "open-a-local-file-as-text",
+                    body: "Select one file and choose File > Open as Text to read its source or File > Force Edit as Text to use the built-in editor. These commands bypass your usual apps for this file. You can also right-click the file to choose either command.",
+                    bullets: [
+                        "To make F3 and F4 use the built-in tools for matching files, enter extensions or filename patterns in Settings > Viewer, Editor & Terminal > View as Text patterns. These rules take priority over file extension overrides.",
+                        "Separate entries with semicolons, as in tfstate; *.log.?; .env.*. Matching ignores case. Use * for any number of characters and ? for one.",
+                        "If Lister detects binary data, it shows Hex. Press 1 to inspect a read-only text approximation. The built-in editor refuses to edit binary data."
+                    ]
+                ),
+                HelpSection(
                     heading: "Edit a file",
                     anchor: "edit-a-file",
                     body: "Select a local file and press F4 to edit it, or press Shift+F4 to create a text file and open it. The editor detects the text encoding and the line endings, and it can show a live Markdown preview next to the text.",

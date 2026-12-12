@@ -1769,6 +1769,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             && !request.pane.hasPendingLocationChange
     }
 
+    func openSelectedAsText(edit: Bool) {
+        let pane = activePane
+        guard let request = beginFileOpen(in: pane) else { return }
+        guard pane.selectedEntries.count == 1, let entry = pane.selectedEntries.first,
+              !entry.isDirectory, case .local(let url) = entry.reference else {
+            pane.setStatus(String(localized: "Select one local file."))
+            return
+        }
+        if edit {
+            openInBuiltInEditor(url, request: request, externalApplication: nil)
+        } else {
+            presentInspector(for: url, orderedFileURLs: pane.orderedFileURLs, request: request, initialView: .text)
+        }
+    }
+
     @objc func inspectSelectedFile(_ sender: Any?) {
         let pane = activePane
         guard let request = beginFileOpen(in: pane) else { return }
@@ -1782,7 +1797,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return
         }
         let preferences = settingsCoordinator.settings.viewerEditorTerminal
-        if request.allowsExternal, case .application(let application) = preferences.viewer(for: url) {
+        if preferences.prefersText(for: url) {
+            presentInspector(for: url, orderedFileURLs: pane.orderedFileURLs, request: request, initialView: .text)
+        } else if request.allowsExternal, case .application(let application) = preferences.viewer(for: url) {
             openFile(url, in: application, request: request) { [weak self] message in
                 self?.openViewerFallback(for: url, request: request, excluding: application, after: message)
             }
@@ -1885,6 +1902,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                                        selectionIsFromAutomation: !request.allowsExternal,
                                                        onAutomaticRenderFailure: onAutomaticRenderFailure)
             fileInspectorWindowController = controller
+        }
+        controller.prefersText = { [weak self] url in
+            self?.settingsCoordinator.settings.viewerEditorTerminal.prefersText(for: url) == true
         }
         controller.onViewSettingsChanged = { [weak self, weak pane = request.pane] wordWrap, fontSize in
             guard let self else { return }

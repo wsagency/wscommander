@@ -357,6 +357,25 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         "codeLanguage": null
       },
       {
+        "heading": "Open a local file as text",
+        "anchor": "open-a-local-file-as-text",
+        "body": "Select one file and choose File > Open as Text to read its source or File > Force Edit as Text to use the built-in editor. These commands bypass your usual apps for this file. You can also right-click the file to choose either command.",
+        "bodyHtml": "Select one file and choose <strong>File &gt; Open as Text</strong> to read its source or <strong>File &gt; Force Edit as Text</strong> to use the built-in editor. These commands bypass your usual apps for this file. You can also right-click the file to choose either command.",
+        "bullets": [
+          "To make F3 and F4 use the built-in tools for matching files, enter extensions or filename patterns in Settings > Viewer, Editor & Terminal > View as Text patterns. These rules take priority over file extension overrides.",
+          "Separate entries with semicolons, as in tfstate; *.log.?; .env.*. Matching ignores case. Use * for any number of characters and ? for one.",
+          "If Lister detects binary data, it shows Hex. Press 1 to inspect a read-only text approximation. The built-in editor refuses to edit binary data."
+        ],
+        "bulletsHtml": [
+          "To make F3 and F4 use the built-in tools for matching files, enter extensions or filename patterns in <strong>Settings &gt; Viewer, Editor &amp; Terminal &gt; View as Text patterns</strong>. These rules take priority over file extension overrides.",
+          "Separate entries with semicolons, as in <code>tfstate; *.log.?; .env.*</code>. Matching ignores case. Use <code>*</code> for any number of characters and <code>?</code> for one.",
+          "If Lister detects binary data, it shows <strong>Hex</strong>. Press 1 to inspect a read-only text approximation. The built-in editor refuses to edit binary data."
+        ],
+        "callouts": [],
+        "code": null,
+        "codeLanguage": null
+      },
+      {
         "heading": "Edit a file",
         "anchor": "edit-a-file",
         "body": "Select a local file and press F4 to edit it, or press Shift+F4 to create a text file and open it. The editor detects the text encoding and the line endings, and it can show a live Markdown preview next to the text.",
@@ -376,7 +395,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         "codeLanguage": null
       }
     ],
-    "plainText": "Inspect a file in Lister\nSelect a file and press F3 to open it in Lister, the read-only viewer. Lister pages through large text files, binary data, images, Quick Look previews, HTML, and Markdown without loading the whole file, and it searches with Boyer–Moore–Horspool at several gigabytes per second.\n- Press 1 through 5 to switch between Text, Hex, Image, Preview, and Web modes. Markdown files also offer a formatted Markdown mode.\n- Press W to turn word wrap on or off, and N or P to open the next or previous file in the folder.\n- Press Cmd+F or F7 to find text, Cmd+G or F3 to find the next match, and Cmd+L to go to a line number or a 0x hexadecimal byte offset.\n- Use the SHA-256 compute and validate actions to check the integrity of the file you are viewing.\n\nEdit a file\nSelect a local file and press F4 to edit it, or press Shift+F4 to create a text file and open it. The editor detects the text encoding and the line endings, and it can show a live Markdown preview next to the text.\n- When you save, the editor writes to a temporary file next to the original, copies the POSIX permissions, ACLs, extended attributes, Finder tags, and creation date, and then replaces the original in one atomic step.\n- For hard-linked files and files with restricted metadata, the editor rewrites the file through a temporary backup, so a failed save leaves the original intact.\n- To use another app, or a different app for each file extension, open Settings > Viewer, Editor & Terminal."
+    "plainText": "Inspect a file in Lister\nSelect a file and press F3 to open it in Lister, the read-only viewer. Lister pages through large text files, binary data, images, Quick Look previews, HTML, and Markdown without loading the whole file, and it searches with Boyer–Moore–Horspool at several gigabytes per second.\n- Press 1 through 5 to switch between Text, Hex, Image, Preview, and Web modes. Markdown files also offer a formatted Markdown mode.\n- Press W to turn word wrap on or off, and N or P to open the next or previous file in the folder.\n- Press Cmd+F or F7 to find text, Cmd+G or F3 to find the next match, and Cmd+L to go to a line number or a 0x hexadecimal byte offset.\n- Use the SHA-256 compute and validate actions to check the integrity of the file you are viewing.\n\nOpen a local file as text\nSelect one file and choose File > Open as Text to read its source or File > Force Edit as Text to use the built-in editor. These commands bypass your usual apps for this file. You can also right-click the file to choose either command.\n- To make F3 and F4 use the built-in tools for matching files, enter extensions or filename patterns in Settings > Viewer, Editor & Terminal > View as Text patterns. These rules take priority over file extension overrides.\n- Separate entries with semicolons, as in tfstate; *.log.?; .env.*. Matching ignores case. Use * for any number of characters and ? for one.\n- If Lister detects binary data, it shows Hex. Press 1 to inspect a read-only text approximation. The built-in editor refuses to edit binary data.\n\nEdit a file\nSelect a local file and press F4 to edit it, or press Shift+F4 to create a text file and open it. The editor detects the text encoding and the line endings, and it can show a live Markdown preview next to the text.\n- When you save, the editor writes to a temporary file next to the original, copies the POSIX permissions, ACLs, extended attributes, Finder tags, and creation date, and then replaces the original in one atomic step.\n- For hard-linked files and files with restricted metadata, the editor rewrites the file through a temporary backup, so a failed save leaves the original intact.\n- To use another app, or a different app for each file extension, open Settings > Viewer, Editor & Terminal."
   },
   {
     "id": "transfers-queue",

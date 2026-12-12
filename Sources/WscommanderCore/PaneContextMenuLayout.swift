@@ -67,7 +67,8 @@ public enum PaneContextMenuTitle: Equatable, Sendable {
 public enum PaneContextMenuLayout {
     static let entryItems: [PaneContextMenuItem] = [
         .command("pane.open"), .openWith, .separator,
-        .command("file.inspect"), .command("file.edit"), .command("view.quickLook"), .separator,
+        .command("file.inspect"), .command("file.openAsText"), .command("file.edit"), .command("file.forceEditAsText"),
+        .command("view.quickLook"), .separator,
         .command("file.copy"), .command("file.move"), .command("file.rename"), .command("file.batchRename"),
         .command("file.trash"), .separator,
         .command("archive.pack"), .separator,
@@ -117,7 +118,7 @@ public enum PaneContextMenuLayout {
     /// selection, and several entries are renamed through Batch Rename instead of single-item Rename.
     static func isHidden(_ item: PaneContextMenuItem, for selection: PaneContextMenuSelection) -> Bool {
         switch item {
-        case .command("file.inspect"), .command("file.edit"): return !selection.isSingleFile
+        case .command("file.inspect"), .command("file.openAsText"), .command("file.edit"), .command("file.forceEditAsText"): return !selection.isSingleFile
         case .openWith: return selection.hasFolders || selection.fileCount == 0
         case .command("file.rename"): return selection.isMultiple
         case .command("file.batchRename"): return !selection.isMultiple

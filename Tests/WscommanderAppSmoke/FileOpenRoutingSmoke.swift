@@ -96,6 +96,33 @@ enum FileOpenRoutingSmoke {
             throw failure("Settings did not persist the mixed-case editor override.")
         }
 
+        try check(saved.prefersText(for: html), "Settings did not persist the text patterns.")
+        let forceStart = recording.requests.count
+        for (url, viewID, editID) in [(html, "file.inspect", "file.edit"), (text, "file.openAsText", "file.forceEditAsText")] {
+            try select(url.lastPathComponent)
+            try check(dispatcher.invoke(CommandID(viewID)), "Text view command was unavailable.")
+            try expectLister(url.lastPathComponent, mode: 0)
+            try wait("source text instead of an external viewer") {
+                guard let content = app.fileInspectorWindowController?.window?.contentView,
+                      let source: NSTextView = find("inspector-text-view", in: content) else { return false }
+                return source.string.contains(url == html ? htmlSource : "ordinary text")
+            }
+            closeLister()
+            try check(dispatcher.invoke(CommandID(editID)), "Text edit command was unavailable.")
+            try wait("built-in editor for the requested source") { app.textEditors.controller(for: url) != nil }
+            app.textEditors.controller(for: url)?.window?.close()
+        }
+        try select(pdf.lastPathComponent)
+        for id: CommandID in ["file.openAsText", "file.forceEditAsText"] {
+            try check(dispatcher.invoke(id), "Forced command unavailable on PDF.")
+            try expectLister(pdf.lastPathComponent, mode: 1)
+            try check(app.textEditors.controller(for: pdf) == nil, "A binary PDF reached the editor.")
+            closeLister()
+        }
+        try check(recording.requests.count == forceStart, "A text request launched an external app.")
+        try update { $0.viewAsTextPatterns = "" }
+        print("SMOKE ASSERT PASS: text patterns and explicit opens bypass external apps and preserve binary guards")
+
         try select(binary.lastPathComponent)
         let binaryStart = recording.requests.count
         try pressFileKey("\u{F706}", keyCode: 99)
@@ -204,12 +231,7 @@ enum FileOpenRoutingSmoke {
         try check(launches(since: failedImageStart, for: brokenImage) == [FileOpenApplication.previewBundleIdentifier],
                   "The Lister did not use the configured Preview fallback after image decoding failed.")
         finishPreview?(rejected)
-        try expectLister(brokenImage.lastPathComponent, mode: 0)
-        try wait("decoded replacement characters in read-only Text") {
-            guard let content = app.fileInspectorWindowController?.window?.contentView,
-                  let textView: NSTextView = find("inspector-text-view", in: content) else { return false }
-            return textView.string.contains("�")
-        }
+        try expectLister(brokenImage.lastPathComponent, mode: 1)
         closeLister()
 
         finishPreview = nil
@@ -356,10 +378,13 @@ enum FileOpenRoutingSmoke {
         guard let viewer: FileApplicationPicker = find("settings-viewer-default", in: content),
               let editor: FileApplicationPicker = find("settings-editor-default", in: content),
               let fallback: FileApplicationPicker = find("settings-viewer-fallback-app", in: content),
+              let patterns: NSTextField = find("settings-viewer-viewAsTextPatterns", in: content),
               let viewerMode: NSPopUpButton = find("settings-viewer-fallback-mode", in: content),
               let editorMode: NSPopUpButton = find("settings-editor-fallback-mode", in: content),
               let add: NSButton = find("settings-extension-add", in: content),
               let list: NSTableView = find("settings-extension-overrides", in: content) else { throw failure("Settings routing controls were unavailable.") }
+        patterns.stringValue = "*.htm?; tfstate"
+        if let action = patterns.action { _ = NSApp.sendAction(action, to: patterns.target, from: patterns) }
         try check(choose(in: viewer) { ($0.representedObject as? FileOpenApplication)?.bundleIdentifier == editorID },
                   "The installed-app picker did not list TextEdit.")
         try check(choose(in: fallback) { ($0.representedObject as? FileOpenApplication) == FileApplicationCatalog.systemPreview },

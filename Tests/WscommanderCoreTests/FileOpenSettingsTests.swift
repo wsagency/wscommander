@@ -24,6 +24,7 @@ final class FileOpenSettingsTests: XCTestCase {
         XCTAssertFalse(legacy.inspectorWordWrap)
         XCTAssertEqual(legacy.inspectorFontSize, 18)
         XCTAssertTrue(legacy.extensionOverrides.isEmpty)
+        XCTAssertTrue(legacy.viewAsTextPatterns.isEmpty)
         XCTAssertNil(legacy.externalViewerFallback)
         XCTAssertNil(legacy.viewerReadOnlyFallback)
         XCTAssertNil(legacy.editorReadOnlyFallback)
@@ -53,6 +54,26 @@ final class FileOpenSettingsTests: XCTestCase {
         XCTAssertNil(ViewerEditorTerminalSettings.normalizedExtension("tar.gz"))
         XCTAssertNil(ViewerEditorTerminalSettings.normalizedExtension("*.pdf"))
         XCTAssertNil(ViewerEditorTerminalSettings.normalizedExtension("../bin"))
+    }
+
+    func testTextPatternsOverrideExternalRoutesAndPersist() throws {
+        var settings = ViewerEditorTerminalSettings(viewAsTextPatterns: " html ; .abc; *.log.?; Build*; .env.*; ; ")
+        settings.defaultViewer = .application(viewer)
+        settings.defaultEditor = .application(editor)
+        settings.setOverride(.init(viewer: .application(viewer), editor: .application(editor)), forExtension: "HTML")
+        let saved = try JSONDecoder().decode(ViewerEditorTerminalSettings.self, from: JSONEncoder().encode(settings))
+        for name in ["index.HTML", "custom.ABC", "app.log.1", "BUILD", ".env.TEST"] {
+            let url = URL(fileURLWithPath: "/tmp/" + name)
+            XCTAssertTrue(saved.prefersText(for: url), name)
+            XCTAssertEqual(saved.viewer(for: url), .builtIn)
+            XCTAssertEqual(saved.editor(for: url), .builtIn)
+        }
+        for name in ["app.log.12", "dir.abc/file", "file.xhtml"] {
+            let url = URL(fileURLWithPath: "/tmp/" + name)
+            XCTAssertFalse(saved.prefersText(for: url), name)
+            XCTAssertEqual(saved.viewer(for: url), .application(viewer))
+            XCTAssertEqual(saved.editor(for: url), .application(editor))
+        }
     }
 
     func testSavedRoutesRetainManualBundlesAndExistingSettings() throws {

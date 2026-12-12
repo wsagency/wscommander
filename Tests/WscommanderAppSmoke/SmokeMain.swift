@@ -13438,7 +13438,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     guard pane.selectedEntries.map(\.name) == ["gamma.txt"], pane.cursorEntry?.name == "gamma.txt" else {
         throw smokeError("Right-clicking an unmarked row did not move the cursor and selection to it: \(pane.selectedEntries.map(\.name)).")
     }
-    let singleFileCommands = ["pane.open", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
+    let singleFileCommands = ["pane.open", "file.inspect", "file.openAsText", "file.edit", "file.forceEditAsText", "view.quickLook", "file.copy", "file.move", "file.rename",
                               "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
     guard let fileMenu, commandIDs(fileMenu) == singleFileCommands, hasOpenWith(fileMenu) else {
         throw smokeError("The single-file context menu has unexpected items: \(fileMenu.map(commandIDs) ?? []).")
@@ -14995,7 +14995,7 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     try waitFor("fit after zoom") { imageFitsViewport() && !scroll.hasHorizontalScroller && !scroll.hasVerticalScroller }
     controller.inspect(panoramaURL)
     try waitFor("display of a downsampled panorama") {
-        image()?.image?.representations.first?.pixelsWide == 4096
+        image()?.image != nil && (image() as? ListerImageView)?.decodedPixelSize?.width == 4096
     }
     controller.showImageActualSize()
     guard image()?.image?.size.width == 5000 else { throw smokeError("Downsampling changed the image's actual size.") }
@@ -15108,10 +15108,24 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     }
     print("SMOKE ASSERT PASS: a split Unicode character keeps a large UTF-8 file in Text")
 
+    for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+        let utf16 = fixtureDirectory.appendingPathComponent("utf16-\(encoding.rawValue).txt")
+        let prefix = String(repeating: "a", count: 32_767)
+        try (prefix + "🙂end").data(using: encoding)!.write(to: utf16)
+        controller.inspect(utf16)
+        try waitFor("a split UTF-16 surrogate pair") {
+            mode.selectedSegment == 0 && textView.string == prefix && status.stringValue.contains("UTF-16")
+        }
+    }
+
     var fallbackURLs: [URL] = []
     func recordFallback(_ url: URL) -> Bool { fallbackURLs.append(url); return false }
     controller.inspect(binaryURL, orderedFileURLs: [binaryURL, pngURL], initialFormat: .text, onAutomaticRenderFailure: recordFallback)
-    try waitFor("forced Text for undecodable bytes") { mode.selectedSegment == 0 && textView.string.contains("�") }
+    try waitFor("binary warning on a forced text request") {
+        mode.selectedSegment == 1 && status.stringValue.contains("Binary content detected")
+    }
+    try clickMode(0)
+    try waitFor("explicit read-only Text after the warning") { mode.selectedSegment == 0 && textView.string.contains("�") }
     controller.moveToNextFile()
     try waitFor("the next file's own format") { mode.selectedSegment == 2 && image()?.image != nil }
     controller.inspect(markdownURL, initialFormat: .hex, onAutomaticRenderFailure: recordFallback)
@@ -15127,25 +15141,28 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     guard fallbackURLs.isEmpty else { throw smokeError("A stale or manually selected renderer called the open fallback.") }
     controller.inspect(brokenImageURL, onAutomaticRenderFailure: recordFallback)
     try waitFor("automatic Image failure") { fallbackURLs == [brokenImageURL] }
-    controller.inspect(brokenMarkdownURL, onAutomaticRenderFailure: recordFallback)
-    try waitFor("automatic Markdown failure") { fallbackURLs == [brokenImageURL, brokenMarkdownURL] && mode.selectedSegment == 1 }
-    controller.inspect(binaryTextURL, onAutomaticRenderFailure: recordFallback)
-    try waitFor("automatic Text decode failure") { fallbackURLs == [brokenImageURL, brokenMarkdownURL, binaryTextURL] && mode.selectedSegment == 1 }
-    controller.inspect(binaryURL) { url in
+    for disguised in [brokenMarkdownURL, binaryTextURL, binaryURL] {
+        controller.inspect(disguised, onAutomaticRenderFailure: recordFallback)
+        try waitFor("binary data in Hex without external handoff") {
+            mode.selectedSegment == 1 && status.stringValue.contains("Binary content detected")
+        }
+        guard fallbackURLs == [brokenImageURL] else { throw smokeError("A binary guard invoked an external fallback.") }
+    }
+    controller.inspect(brokenImageURL) { url in
         fallbackURLs.append(url)
         controller.inspect(jsonURL)
         return true
     }
     try waitFor("an automatic fallback with a reentrant replacement") {
-        fallbackURLs.last == binaryURL && window.isVisible && mode.selectedSegment == 0 && textView.string.contains("Lister format fixture")
+        fallbackURLs.count == 2 && window.isVisible && mode.selectedSegment == 0 && textView.string.contains("Lister format fixture")
     }
-    controller.inspect(binaryURL) { url in
-        controller.inspect(url)
+    controller.inspect(brokenImageURL) { url in
+        controller.inspect(url, initialFormat: .hex)
         return true
     }
     try waitFor("the same file reopened by the fallback") { window.isVisible && mode.selectedSegment == 1 && scroll.documentView is NSTableView }
-    controller.inspect(binaryURL) { url in fallbackURLs.append(url); return true }
-    try waitFor("automatic Hex handing off and dismissing its Lister") { !window.isVisible && fallbackURLs.last == binaryURL }
+    controller.inspect(brokenImageURL) { url in fallbackURLs.append(url); return true }
+    try waitFor("automatic Image handing off and dismissing its Lister") { !window.isVisible && fallbackURLs.count == 3 }
     let callsBeforeAutomation = fallbackURLs.count
     ViewChangeTurn.automation { controller.inspect(pdfURL, onAutomaticRenderFailure: recordFallback) }
     try waitFor("an automation-selected PDF in Hex") { window.isVisible && mode.selectedSegment == 1 && scroll.documentView is NSTableView }

@@ -32,7 +32,7 @@ final class PaneContextMenuLayoutTests: XCTestCase {
         XCTAssertEqual(menu[1], .openWith)
         XCTAssertTrue(menu.contains(.share))
         XCTAssertEqual(commands(menu), [
-            "pane.open", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
+            "pane.open", "file.inspect", "file.openAsText", "file.edit", "file.forceEditAsText", "view.quickLook", "file.copy", "file.move", "file.rename",
             "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"
         ])
     }

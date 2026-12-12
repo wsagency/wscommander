@@ -140,6 +140,21 @@ final class KeyBindingTests: XCTestCase {
             }
         }
     }
+    func testLocalTextCommandsAreRebindableWithoutDefaultConflicts() throws {
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        for preset in KeyBindingPreset.allCases {
+            let bindings = Dictionary(uniqueKeysWithValues: registry.commands.map { ($0.id, $0.bindings(for: preset)) })
+            let conflicts = KeyBindingAnalyzer.conflicts(in: bindings)
+            for id: CommandID in ["file.openAsText", "file.forceEditAsText"] {
+                let command = try XCTUnwrap(registry.command(id: id))
+                XCTAssertEqual(command.availability, .localSelection(minimumCount: 1))
+                XCTAssertTrue(command.surfaces.isSuperset(of: [.menu, .palette]))
+                XCTAssertTrue(command.bindings(for: preset).isEmpty)
+                XCTAssertFalse(conflicts.contains { $0.firstCommand == id || $0.secondCommand == id })
+            }
+        }
+    }
+
     func testPermanentDeleteCommandHasPresetBindingsAndNoConflicts() throws {
         let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
         let id = CommandID("file.deletePermanently")
