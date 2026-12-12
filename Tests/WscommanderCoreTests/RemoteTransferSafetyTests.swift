@@ -634,6 +634,73 @@ final class RemoteTransferSafetyTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["remote.bin"], "the comparison stored something")
     }
 
+    func testRemoteEditRacesOnOpenSSH() async throws {
+        for race in EditRaceTransport.Race.allCases { try await exerciseEditRace(race, digestOnly: false) }
+    }
+
+    func testRemoteEditRacesWithoutPosixRename() async throws {
+        for race in EditRaceTransport.Race.allCases { try await exerciseEditRace(race, digestOnly: true) }
+    }
+
+    private func exerciseEditRace(_ race: EditRaceTransport.Race, digestOnly: Bool) async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path))
+        let folder = fixture.left.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let document = folder.appendingPathComponent("document")
+        let original = Data("original".utf8), mine = Data("mine".utf8)
+        try original.write(to: document)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: document.path)
+        let hook = EditRaceTransport(server: server, document: document, race: race)
+        let transport: any SFTPByteTransport = digestOnly
+            ? DigestingSFTPTransport(base: hook, offering: "check-file", hidePosixRename: true) : hook
+        let client = SFTPClient(profile: profile, transport: transport)
+        defer { Task { await client.disconnect() } }
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in client }
+        let location = PaneLocation.remote(profileID: profile.id, path: folder.path)
+        let listing = try await provider.list(location)
+        let session = try await RemoteEditSession.open(XCTUnwrap(listing.entries.first), in: location,
+                                                       provider: provider, root: fixture.right)
+        defer { XCTAssertNil(session.cleanup()) }
+        try session.recordSave(TextDocumentFile.write(mine, to: session.fileURL))
+        let upload = RemoteEditUpload(session: session, expected: session.version, bytes: mine)
+        let queue = PaneOperationQueue(executor: .init(remote: provider))
+        let id = await queue.enqueue(upload.operation.withSettings(.init()))
+        await queue.waitUntilFinished(id)
+        let report = await queue.snapshot().operations.first?.report
+        let injected = await hook.fired
+        let label = "race=\(race), digestOnly=\(digestOnly)"
+        XCTAssertEqual(injected, race != .none, label)
+        XCTAssertEqual(report?.succeeded, race == .none, label)
+        if race == .none {
+            guard case .uploaded = upload.result else { return XCTFail(label) }
+        } else {
+            XCTAssertNil(upload.result, label)
+            XCTAssertEqual(try Data(contentsOf: session.fileURL), mine, label)
+        }
+        let expected: Data
+        switch race {
+        case .none, .publishedMode: expected = mine
+        case .originalSwap, .fillGap, .publishedSwap: expected = Data("external".utf8)
+        default: expected = original
+        }
+        XCTAssertEqual(try Data(contentsOf: document), expected, label)
+        let mode = try FileManager.default.attributesOfItem(atPath: document.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, race == .publishedMode ? 0o644 : 0o600, label)
+        let remaining = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent != "document" }
+        switch race {
+        case .fillGap, .publishedMode, .publishedSwap:
+            let backup = try XCTUnwrap(remaining.first, label)
+            XCTAssertEqual(try Data(contentsOf: backup), original, label)
+            guard case .failed(let reason) = report?.items.first?.outcome else { return XCTFail(label) }
+            XCTAssertTrue(reason.contains(backup.lastPathComponent), label)
+        case .stageSwap, .stageSwapAfterClaim:
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(remaining.first)), Data("else".utf8), label)
+        default: XCTAssertTrue(remaining.isEmpty, label)
+        }
+    }
+
     func testRemoteEditFallbackRejectsDestinationChangedDuringStageProof() async throws {
         let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path))
@@ -960,6 +1027,80 @@ private actor MemoryRemote: RemoteFileSystem {
     }
 
     func disconnect() async {}
+}
+
+/// Uses only the fixture's directory. Change a pathname after OPEN, while the
+/// server's READ still sees the previous inode, or immediately after publication.
+private actor EditRaceTransport: SFTPByteTransport {
+    enum Race: CaseIterable {
+        case none, originalSwap, stageSwap, stageMode, stageSwapAfterClaim, stageModeAfterClaim
+        case fillGap, publishedSwap, publishedMode
+    }
+    private let base: SFTPProcessTransport
+    private let document: URL
+    private let race: Race
+    private var stage: URL?
+    private var reading: String?
+    private var claimed = false
+    private var published = false
+    private(set) var fired = false
+    nonisolated var stderrText: String { base.stderrText }
+
+    init(server: URL, document: URL, race: Race) {
+        self.document = document
+        self.race = race
+        base = SFTPProcessTransport(executableURL: server, arguments: ["-d", document.deletingLastPathComponent().path])
+    }
+
+    func start() async throws { try await base.start() }
+    func close() async { await base.close() }
+    func readPacket() async throws -> SFTPPacket { try await base.readPacket() }
+
+    private func replace(_ url: URL, with bytes: String) throws {
+        let date = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
+        try Data(bytes.utf8).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600, .modificationDate: date], ofItemAtPath: url.path)
+        fired = true
+    }
+
+    private func widen(_ url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        fired = true
+    }
+
+    func writePacket(_ packet: Data) async throws {
+        let type = packet[4]
+        if type == 3 || type == 18 {
+            let length = packet[9..<13].reduce(0) { ($0 << 8) | Int($1) }
+            let path = String(decoding: packet[13..<(13 + length)], as: UTF8.self)
+            if type == 3 {
+                if packet[16 + length] & 2 != 0 { stage = URL(fileURLWithPath: path) }
+                else { reading = path }
+            } else if path == document.path { claimed = true }
+            else if path == stage?.path {
+                if race == .fillGap { try replace(document, with: "external") }
+                published = true
+            }
+        }
+        if !fired, let stage, type == 5, let reading, reading != stage.path {
+            if reading == document.path && !claimed {
+                switch race {
+                case .originalSwap: try replace(document, with: "external")
+                case .stageSwap: try replace(stage, with: "else")
+                case .stageMode: try widen(stage)
+                default: break
+                }
+            } else if claimed && !published {
+                if race == .stageSwapAfterClaim { try replace(stage, with: "else") }
+                if race == .stageModeAfterClaim { try widen(stage) }
+            }
+        }
+        if !fired, published, type == 7 {
+            if race == .publishedSwap { try replace(document, with: "external") }
+            if race == .publishedMode { try widen(document) }
+        }
+        try await base.writePacket(packet)
+    }
 }
 
 /// The real SFTP server with one more extension: it names `offering` (`check-file` or `md5-hash`)

@@ -258,7 +258,9 @@ public final class RemoteEditUpload: Sendable {
                 }
             }
             let final = try await RemoteEditSession.metadata(fs, path: session.path)
-            guard final.size == nil || final.size == UInt64(bytes.count) else { throw RemoteFileSystemError.conflict(session.path) }
+            guard final.permissions == entry.permissions, final.size == nil || final.size == UInt64(bytes.count) else {
+                throw RemoteFileSystemError.conflict(session.path)
+            }
             outcome.withLock { $0 = .uploaded(.init(entry: final, hash: hash)) }
             return report(.completed)
         } catch is CancellationError {

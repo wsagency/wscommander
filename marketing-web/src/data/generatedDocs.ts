@@ -321,6 +321,10 @@ export const GUIDE_TOPICS: GuideTopic[] = [
       "f4",
       "shift+f4",
       "editor",
+      "sftp",
+      "ftp",
+      "remote editing",
+      "recovery",
       "atomic",
       "encoding",
       "utf-8",
@@ -328,7 +332,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
       "sha-256",
       "boyer moore"
     ],
-    "summary": "Inspect files in the read-only F3 Lister (Text, Hex, Image, Preview, Web, and Markdown modes) and edit them in the F4 editor, which saves atomically and preserves metadata.",
+    "summary": "Inspect files in Lister, edit local and remote text files with F4, and recover changes after an interrupted SFTP save.",
     "anchor": "guide-viewer-editor",
     "path": "/docs/viewer-editor",
     "url": "https://wscommander.com/docs/viewer-editor",
@@ -374,9 +378,57 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         "callouts": [],
         "code": null,
         "codeLanguage": null
+      },
+      {
+        "heading": "Edit a remote text file",
+        "anchor": "edit-a-remote-text-file",
+        "body": "In a connected SFTP or FTP pane, select a text file up to 32 MiB and press F4. The built-in editor opens a private working copy. Press F4 again on the same file to return to that window.",
+        "bodyHtml": "In a connected SFTP or FTP pane, select a text file up to 32 MiB and press F4. The built-in editor opens a private working copy. Press F4 again on the same file to return to that window.",
+        "bullets": [
+          "On SFTP, press Cmd+S to queue your changes. Follow the transfer in Window > Show/Hide Operations. Wait for Uploaded before disconnecting.",
+          "If the remote file changed, choose Overwrite Remote to replace the version you reviewed. WS Commander checks it again when the upload starts.",
+          "Choose Save Copy… to continue editing a local file, or Cancel to keep your changes in the editor without replacing the server file.",
+          "On FTP and FTPS, press Cmd+S and choose a local destination. The available FTP commands cannot guarantee private staging, preserve permissions, and prevent overwriting another writer’s changes."
+        ],
+        "bulletsHtml": [
+          "On SFTP, press Cmd+S to queue your changes. Follow the transfer in <strong>Window &gt; Show/Hide Operations</strong>. Wait for <strong>Uploaded</strong> before disconnecting.",
+          "If the remote file changed, choose <strong>Overwrite Remote</strong> to replace the version you reviewed. WS Commander checks it again when the upload starts.",
+          "Choose <strong>Save Copy…</strong> to continue editing a local file, or <strong>Cancel</strong> to keep your changes in the editor without replacing the server file.",
+          "On FTP and FTPS, press Cmd+S and choose a local destination. The available FTP commands cannot guarantee private staging, preserve permissions, and prevent overwriting another writer’s changes."
+        ],
+        "callouts": [
+          {
+            "kind": "note",
+            "text": "During an SFTP save, the file name can briefly disappear while WS Commander sets the original aside. The editor checks the original again and verifies the uploaded contents and permissions before removing the backup.",
+            "html": "During an SFTP save, the file name can briefly disappear while WS Commander sets the original aside. The editor checks the original again and verifies the uploaded contents and permissions before removing the backup."
+          }
+        ],
+        "code": null,
+        "codeLanguage": null
+      },
+      {
+        "heading": "Recover a remote edit",
+        "anchor": "recover-a-remote-edit",
+        "body": "If an upload fails or you remove it from the queue, keep the editor open and press Cmd+S to retry on the same connection. If you disconnected, use Save Copy… to keep your changes locally.",
+        "bodyHtml": "If an upload fails or you remove it from the queue, keep the editor open and press Cmd+S to retry on the same connection. If you disconnected, use <strong>Save Copy…</strong> to keep your changes locally.",
+        "bullets": [
+          "If another file takes the original name during an upload, leave it in place. Check the error for the backup path on the server.",
+          "If you close the editor with changes still waiting for upload, note the local copy’s path in the alert. Open that file to recover your text.",
+          "To stop pending uploads when quitting, choose Keep Copies and Quit. The app shows the paths of the verified copies.",
+          "If the app cannot verify a local copy, it keeps your edits in memory and blocks quitting. Free disk space and choose Retry or save a copy from the open editor."
+        ],
+        "bulletsHtml": [
+          "If another file takes the original name during an upload, leave it in place. Check the error for the backup path on the server.",
+          "If you close the editor with changes still waiting for upload, note the local copy’s path in the alert. Open that file to recover your text.",
+          "To stop pending uploads when quitting, choose <strong>Keep Copies and Quit</strong>. The app shows the paths of the verified copies.",
+          "If the app cannot verify a local copy, it keeps your edits in memory and blocks quitting. Free disk space and choose <strong>Retry</strong> or save a copy from the open editor."
+        ],
+        "callouts": [],
+        "code": null,
+        "codeLanguage": null
       }
     ],
-    "plainText": "Inspect a file in Lister\nSelect a file and press F3 to open it in Lister, the read-only viewer. Lister pages through large text files, binary data, images, Quick Look previews, HTML, and Markdown without loading the whole file, and it searches with Boyer–Moore–Horspool at several gigabytes per second.\n- Press 1 through 5 to switch between Text, Hex, Image, Preview, and Web modes. Markdown files also offer a formatted Markdown mode.\n- Press W to turn word wrap on or off, and N or P to open the next or previous file in the folder.\n- Press Cmd+F or F7 to find text, Cmd+G or F3 to find the next match, and Cmd+L to go to a line number or a 0x hexadecimal byte offset.\n- Use the SHA-256 compute and validate actions to check the integrity of the file you are viewing.\n\nEdit a file\nSelect a local file and press F4 to edit it, or press Shift+F4 to create a text file and open it. The editor detects the text encoding and the line endings, and it can show a live Markdown preview next to the text.\n- When you save, the editor writes to a temporary file next to the original, copies the POSIX permissions, ACLs, extended attributes, Finder tags, and creation date, and then replaces the original in one atomic step.\n- For hard-linked files and files with restricted metadata, the editor rewrites the file through a temporary backup, so a failed save leaves the original intact.\n- To use another app, or a different app for each file extension, open Settings > Viewer, Editor & Terminal."
+    "plainText": "Inspect a file in Lister\nSelect a file and press F3 to open it in Lister, the read-only viewer. Lister pages through large text files, binary data, images, Quick Look previews, HTML, and Markdown without loading the whole file, and it searches with Boyer–Moore–Horspool at several gigabytes per second.\n- Press 1 through 5 to switch between Text, Hex, Image, Preview, and Web modes. Markdown files also offer a formatted Markdown mode.\n- Press W to turn word wrap on or off, and N or P to open the next or previous file in the folder.\n- Press Cmd+F or F7 to find text, Cmd+G or F3 to find the next match, and Cmd+L to go to a line number or a 0x hexadecimal byte offset.\n- Use the SHA-256 compute and validate actions to check the integrity of the file you are viewing.\n\nEdit a file\nSelect a local file and press F4 to edit it, or press Shift+F4 to create a text file and open it. The editor detects the text encoding and the line endings, and it can show a live Markdown preview next to the text.\n- When you save, the editor writes to a temporary file next to the original, copies the POSIX permissions, ACLs, extended attributes, Finder tags, and creation date, and then replaces the original in one atomic step.\n- For hard-linked files and files with restricted metadata, the editor rewrites the file through a temporary backup, so a failed save leaves the original intact.\n- To use another app, or a different app for each file extension, open Settings > Viewer, Editor & Terminal.\n\nEdit a remote text file\nIn a connected SFTP or FTP pane, select a text file up to 32 MiB and press F4. The built-in editor opens a private working copy. Press F4 again on the same file to return to that window.\n- On SFTP, press Cmd+S to queue your changes. Follow the transfer in Window > Show/Hide Operations. Wait for Uploaded before disconnecting.\n- If the remote file changed, choose Overwrite Remote to replace the version you reviewed. WS Commander checks it again when the upload starts.\n- Choose Save Copy… to continue editing a local file, or Cancel to keep your changes in the editor without replacing the server file.\n- On FTP and FTPS, press Cmd+S and choose a local destination. The available FTP commands cannot guarantee private staging, preserve permissions, and prevent overwriting another writer’s changes.\nNote: During an SFTP save, the file name can briefly disappear while WS Commander sets the original aside. The editor checks the original again and verifies the uploaded contents and permissions before removing the backup.\n\nRecover a remote edit\nIf an upload fails or you remove it from the queue, keep the editor open and press Cmd+S to retry on the same connection. If you disconnected, use Save Copy… to keep your changes locally.\n- If another file takes the original name during an upload, leave it in place. Check the error for the backup path on the server.\n- If you close the editor with changes still waiting for upload, note the local copy’s path in the alert. Open that file to recover your text.\n- To stop pending uploads when quitting, choose Keep Copies and Quit. The app shows the paths of the verified copies.\n- If the app cannot verify a local copy, it keeps your edits in memory and blocks quitting. Free disk space and choose Retry or save a copy from the open editor."
   },
   {
     "id": "transfers-queue",

@@ -250,8 +250,8 @@ public enum HelpCatalog {
             symbolName: "doc.text.magnifyingglass",
             keywords: [
                 "f3", "lister", "inspector", "hex", "text", "image", "preview", "web", "markdown",
-                "f4", "shift+f4", "editor", "atomic", "encoding", "utf-8", "syntax", "sha-256",
-                "boyer moore"
+                "f4", "shift+f4", "editor", "sftp", "ftp", "remote editing", "recovery", "atomic",
+                "encoding", "utf-8", "syntax", "sha-256", "boyer moore"
             ],
             sections: [
                 HelpSection(
@@ -273,6 +273,31 @@ public enum HelpCatalog {
                         "When you save, the editor writes to a temporary file next to the original, copies the POSIX permissions, ACLs, extended attributes, Finder tags, and creation date, and then replaces the original in one atomic step.",
                         "For hard-linked files and files with restricted metadata, the editor rewrites the file through a temporary backup, so a failed save leaves the original intact.",
                         "To use another app, or a different app for each file extension, open Settings > Viewer, Editor & Terminal."
+                    ]
+                ),
+                HelpSection(
+                    heading: "Edit a remote text file",
+                    anchor: "edit-a-remote-text-file",
+                    body: "In a connected SFTP or FTP pane, select a text file up to 32 MiB and press F4. The built-in editor opens a private working copy. Press F4 again on the same file to return to that window.",
+                    bullets: [
+                        "On SFTP, press Cmd+S to queue your changes. Follow the transfer in Window > Show/Hide Operations. Wait for Uploaded before disconnecting.",
+                        "If the remote file changed, choose Overwrite Remote to replace the version you reviewed. WS Commander checks it again when the upload starts.",
+                        "Choose Save Copy… to continue editing a local file, or Cancel to keep your changes in the editor without replacing the server file.",
+                        "On FTP and FTPS, press Cmd+S and choose a local destination. The available FTP commands cannot guarantee private staging, preserve permissions, and prevent overwriting another writer’s changes."
+                    ],
+                    callouts: [
+                        HelpCallout(kind: .note, text: "During an SFTP save, the file name can briefly disappear while WS Commander sets the original aside. The editor checks the original again and verifies the uploaded contents and permissions before removing the backup.")
+                    ]
+                ),
+                HelpSection(
+                    heading: "Recover a remote edit",
+                    anchor: "recover-a-remote-edit",
+                    body: "If an upload fails or you remove it from the queue, keep the editor open and press Cmd+S to retry on the same connection. If you disconnected, use Save Copy… to keep your changes locally.",
+                    bullets: [
+                        "If another file takes the original name during an upload, leave it in place. Check the error for the backup path on the server.",
+                        "If you close the editor with changes still waiting for upload, note the local copy’s path in the alert. Open that file to recover your text.",
+                        "To stop pending uploads when quitting, choose Keep Copies and Quit. The app shows the paths of the verified copies.",
+                        "If the app cannot verify a local copy, it keeps your edits in memory and blocks quitting. Free disk space and choose Retry or save a copy from the open editor."
                     ]
                 )
             ]
