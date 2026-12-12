@@ -1,0 +1,259 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import WscommanderCore
+
+final class APFSClonePlanTests: XCTestCase {
+    private var root: URL!
+    private var first: URL { root.appendingPathComponent("a") }
+    private var second: URL { root.appendingPathComponent("b") }
+    private let bytes = Data(repeating: 0x32, count: 512 * 1024)
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try bytes.write(to: first)
+        try bytes.write(to: second)
+        var mount = statfs()
+        XCTAssertEqual(statfs(root.path, &mount), 0)
+        let type = withUnsafeBytes(of: &mount.f_fstypename) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        try XCTSkipUnless(type == "apfs", "These fixtures require APFS")
+    }
+
+    override func tearDownWithError() throws {
+        if let root { try FileManager.default.removeItem(at: root) }
+    }
+
+    private func plan() throws -> APFSClonePlan {
+        try APFSClonePlan(groups: DuplicateFinder.find(in: [root]).groups, selected: [first, second])
+    }
+
+    private func info(_ url: URL) throws -> stat {
+        var value = stat()
+        guard lstat(url.path, &value) == 0 else { throw CorePOSIXError(errno) }
+        return value
+    }
+
+    private func storage(_ url: URL) throws -> APFSClonePlan.Storage {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+        defer { close(fd) }
+        return try APFSClonePlan.Storage(fd)
+    }
+
+    private func assertNoStaging() throws {
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["a", "b"])
+    }
+
+    func testQueuedReplacementSharesBlocksPreservesTargetMetadataAndWritesIndependently() async throws {
+        XCTAssertEqual(chmod(second.path, 0o600), 0)
+        XCTAssertEqual(setxattr(first.path, "wsc.keeper", "source", 6, 0, 0), 0)
+        XCTAssertEqual(setxattr(second.path, "wsc.target", "target", 6, 0, 0), 0)
+        let old = try info(second)
+        let source = try info(first)
+        let request = try plan()
+        XCTAssertEqual(request.pairs.count, 1)
+        XCTAssertEqual(request.estimatedBytes, UInt64(bytes.count))
+        let queue = FileOperationQueue(operations: LocalFileOperations())
+        let id = await queue.enqueue(.deduplicate(request))
+        await queue.waitUntilFinished(id)
+        let snapshot = await queue.snapshot()
+        let report = try XCTUnwrap(snapshot.operations.first?.report)
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try info(first).st_ino, source.st_ino)
+        let new = try info(second)
+        XCTAssertNotEqual(new.st_ino, old.st_ino)
+        XCTAssertNotEqual(new.st_ino, source.st_ino)
+        XCTAssertTrue(DuplicateVersion(new).sameMetadata(as: DuplicateVersion(old)))
+        XCTAssertEqual(getxattr(second.path, "wsc.keeper", nil, 0, 0, 0), -1)
+        var value = [UInt8](repeating: 0, count: 6)
+        XCTAssertEqual(getxattr(second.path, "wsc.target", &value, value.count, 0, 0), 6)
+        XCTAssertEqual(Data(value), Data("target".utf8))
+        XCTAssertEqual(try storage(first).cloneID, try storage(second).cloneID)
+        XCTAssertEqual(try storage(second).privateBytes, 0)
+        XCTAssertEqual(try Data(contentsOf: second), bytes)
+        XCTAssertTrue(try plan().pairs.isEmpty)
+        let writer = try FileHandle(forWritingTo: second)
+        try writer.write(contentsOf: Data([0x42]))
+        try writer.close()
+        XCTAssertEqual(try Data(contentsOf: first), bytes)
+        XCTAssertEqual(try Data(contentsOf: second).first, 0x42)
+        XCTAssertEqual(try info(second).st_ino, new.st_ino)
+        try assertNoStaging()
+    }
+
+    func testPreservesTargetAccessControlList() throws {
+        // The well-known macOS "everyone" group. Denying execute leaves the fixture readable.
+        let text = "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:execute\n"
+        let list = try XCTUnwrap(acl_from_text(text))
+        defer { acl_free(UnsafeMutableRawPointer(list)) }
+        XCTAssertEqual(acl_set_file(second.path, ACL_TYPE_EXTENDED, list), 0)
+        let pair = try XCTUnwrap(plan().pairs.first)
+        try APFSClonePlan.replace(pair)
+        let copied = try XCTUnwrap(acl_get_file(second.path, ACL_TYPE_EXTENDED))
+        defer { acl_free(UnsafeMutableRawPointer(copied)) }
+        let description = try XCTUnwrap(acl_to_text(copied, nil))
+        defer { acl_free(UnsafeMutableRawPointer(description)) }
+        XCTAssertTrue(String(cString: description).contains(":deny:execute"))
+        XCTAssertEqual(try storage(first).cloneID, try storage(second).cloneID)
+    }
+
+    func testCrossDeviceGateAndSelection() throws {
+        let device = try info(first).st_dev
+        XCTAssertThrowsError(try APFSClonePlan.requireSameVolume(device, device &+ 1)) {
+            XCTAssertEqual(($0 as? CorePOSIXError)?.code, EXDEV)
+        }
+        let groups = try DuplicateFinder.find(in: [root]).groups
+        XCTAssertTrue(try APFSClonePlan(groups: groups, selected: [second]).pairs.isEmpty)
+        let other = root.appendingPathComponent("other")
+        try bytes.write(to: other)
+        let all = try DuplicateFinder.find(in: [root]).groups
+        XCTAssertEqual(try APFSClonePlan(groups: all, selected: [first, other]).pairs.map(\.target.url), [other])
+    }
+
+    func testRejectsHardLinksBundlesAndSymlinkedParents() throws {
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.linkItem(at: second, to: link)
+        XCTAssertTrue(try plan().pairs.isEmpty)
+        let bundle = root.appendingPathComponent("Tool.APP", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
+        let inner = bundle.appendingPathComponent("binary")
+        try bytes.write(to: inner)
+        let alias = root.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: bundle)
+        for file in [inner, alias.appendingPathComponent("binary")] {
+            let groups = try DuplicateFinder.find(in: [first, file]).groups
+            XCTAssertEqual(groups.count, 1)
+            XCTAssertTrue(try APFSClonePlan(groups: groups, selected: [first, file]).pairs.isEmpty)
+        }
+    }
+
+    func testSameBytesAtNewInodeAndChangedCanonicalAreNotApproved() throws {
+        let stale = try XCTUnwrap(plan().pairs.first)
+        try bytes.write(to: second, options: .atomic)
+        let now = try info(second)
+        XCTAssertThrowsError(try APFSClonePlan.replace(stale))
+        let pair = try XCTUnwrap(plan().pairs.first)
+        var changed = bytes
+        changed[changed.endIndex - 1] = 0xff
+        try changed.write(to: first)
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair))
+        XCTAssertEqual(try Data(contentsOf: first), changed)
+        XCTAssertEqual(try Data(contentsOf: second), bytes)
+        XCTAssertEqual(try info(second).st_ino, now.st_ino)
+        try assertNoStaging()
+    }
+
+    func testExistingClonesBecomeKeepersForAnEarlierPrivateCopy() throws {
+        let third = root.appendingPathComponent("c")
+        XCTAssertEqual(clonefile(second.path, third.path, 0), 0)
+        let request = try APFSClonePlan(groups: DuplicateFinder.find(in: [root]).groups, selected: [first, second, third])
+        XCTAssertEqual(request.pairs.map(\.target.url), [first])
+        XCTAssertEqual(request.pairs.map(\.keeper.url), [second])
+        try APFSClonePlan.replace(XCTUnwrap(request.pairs.first))
+        XCTAssertEqual(try storage(first).cloneID, try storage(third).cloneID)
+    }
+
+    func testLinkSubstitutionAfterScanAndTargetMetadataChangesAreRejected() throws {
+        let request = try XCTUnwrap(plan().pairs.first)
+        XCTAssertEqual(chmod(second.path, 0o400), 0)
+        XCTAssertThrowsError(try APFSClonePlan.replace(request))
+        let afterChange = try XCTUnwrap(plan().pairs.first)
+        try FileManager.default.removeItem(at: second)
+        try FileManager.default.createSymbolicLink(at: second, withDestinationURL: first)
+        XCTAssertThrowsError(try APFSClonePlan.replace(afterChange))
+        XCTAssertEqual(try info(second).st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try Data(contentsOf: first), bytes)
+        try assertNoStaging()
+    }
+
+    func testStagingNameTakeoverNeverDeletesAnUnrelatedFile() throws {
+        let pair = try XCTUnwrap(plan().pairs.first)
+        let other = Data("another file".utf8)
+        let before = try info(second)
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, staged in
+            if step == .beforeSwap { try other.write(to: staged, options: .atomic) }
+        })) { error in
+            guard let retained = (error as? APFSClonePlan.Retained)?.url else { return XCTFail("Expected recovery path") }
+            XCTAssertEqual(try? Data(contentsOf: retained), other)
+        }
+        XCTAssertEqual(try info(second).st_ino, before.st_ino)
+    }
+
+    func testPreSwapEditIsKept() throws {
+        let pair = try XCTUnwrap(plan().pairs.first)
+        let edit = Data("edited after verification".utf8)
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+            if step == .beforeSwap { try edit.write(to: self.second) }
+        }))
+        XCTAssertEqual(try Data(contentsOf: second), edit)
+        try assertNoStaging()
+    }
+
+    func testFailureAfterSwapRollsBackOriginalInode() throws {
+        let pair = try XCTUnwrap(plan().pairs.first)
+        let before = try info(second)
+        var observedSwap = false
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, backup in
+            if step == .afterSwap {
+                observedSwap = true
+                XCTAssertEqual(try self.info(backup).st_ino, before.st_ino)
+                XCTAssertNotEqual(try self.info(self.second).st_ino, before.st_ino)
+                throw CorePOSIXError(EIO)
+            }
+        }))
+        XCTAssertTrue(observedSwap)
+        XCTAssertEqual(try info(second).st_ino, before.st_ino)
+        XCTAssertEqual(try Data(contentsOf: second), bytes)
+        try assertNoStaging()
+    }
+
+    func testAutomationCannotSubmitEvenWithPermission() async throws {
+        XCTAssertEqual(AutomationCommandPolicy.policy(for: "utility.findDuplicates"), .denied)
+        let request = try plan()
+        let before = try info(second)
+        let queue = FileOperationQueue(operations: LocalFileOperations())
+        let id = await queue.enqueue(.deduplicate(request), id: UUID(), authority: OperationAuthority(holds: { true }))
+        await queue.waitUntilFinished(id)
+        let snapshot = await queue.snapshot()
+        guard case .failed = snapshot.operations.first?.state else { return XCTFail("Expected denied API operation") }
+        XCTAssertEqual(try info(second).st_ino, before.st_ino)
+        try assertNoStaging()
+    }
+
+    func testCancellationBeforeSwapCleansCloneAndKeepsOriginal() throws {
+        let pair = try XCTUnwrap(plan().pairs.first)
+        let before = try info(second)
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+            if step == .beforeSwap { throw CancellationError() }
+        })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(try info(second).st_ino, before.st_ino)
+        try assertNoStaging()
+    }
+
+    func testRollbackKeepsInPlaceEditToPublishedClone() throws {
+        let pair = try XCTUnwrap(plan().pairs.first)
+        let edit = Data("editing the clone".utf8)
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+            if step == .afterSwap { try edit.write(to: self.second) }
+        })) { error in
+            guard let backup = (error as? APFSClonePlan.Retained)?.url else { return XCTFail("Expected recovery path") }
+            XCTAssertEqual(try? Data(contentsOf: backup), self.bytes)
+        }
+        XCTAssertEqual(try Data(contentsOf: second), edit)
+        XCTAssertEqual(try Data(contentsOf: first), bytes)
+    }
+
+    func testRollbackDoesNotOverwriteNewArrival() throws {
+        let pair = try XCTUnwrap(plan().pairs.first)
+        let original = try info(second)
+        let arrival = Data("new arrival".utf8)
+        XCTAssertThrowsError(try APFSClonePlan.replace(pair, inspect: { step, _ in
+            if step == .afterSwap { try arrival.write(to: self.second, options: .atomic) }
+        })) { error in
+            guard let backup = (error as? APFSClonePlan.Retained)?.url else { return XCTFail("Expected recovery path, got \(error)") }
+            XCTAssertEqual(try? self.info(backup).st_ino, original.st_ino)
+            XCTAssertEqual(try? Data(contentsOf: backup), self.bytes)
+        }
+        XCTAssertEqual(try Data(contentsOf: second), arrival)
+    }
+}

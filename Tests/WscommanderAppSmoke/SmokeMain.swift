@@ -1054,6 +1054,7 @@ private final class AppKitSmoke {
     private var utilitySyncLeft: URL?
     private var utilitySyncRight: URL?
     private var utilitySyncExecuted = false
+    private var duplicateOriginalInode: ino_t?
     private var utilityLaunchWaitStartedAt: Date?
     private var utilityAdvanceCount = 0
     private var didCompleteIndexedSearch = false
@@ -2589,6 +2590,11 @@ private final class AppKitSmoke {
                let apply = findView(content, identifier: "utility-attribute-apply", as: NSButton.self) {
                 hidden.state = .on
                 apply.performClick(nil)
+                return
+            }
+            if duplicateOriginalInode != nil,
+               let confirm = findView(content, identifier: "utility-duplicate-clone-confirm", as: NSButton.self) {
+                confirm.performClick(nil)
                 return
             }
             if let confirmTrash = findView(content, identifier: "utility-duplicate-trash-confirm", as: NSButton.self) {
@@ -9382,6 +9388,28 @@ private final class AppKitSmoke {
                     }
                     return false
                 }
+                let target = left.appendingPathComponent("utility-duplicate-b.txt")
+                if let original = duplicateOriginalInode {
+                    guard let result = findView(duplicateContent, identifier: "utility-duplicate-clone-result", as: NSTextField.self) else {
+                        if let started = utilityLaunchWaitStartedAt, Date().timeIntervalSince(started) > 20 {
+                            let status = findView(duplicateContent, identifier: "utility-duplicate-summary", as: NSTextField.self)
+                            fail("Clone preview or queue did not finish: \(status?.stringValue ?? "no status")", timer: timer)
+                        }
+                        return false
+                    }
+                    var info = stat()
+                    guard result.stringValue.contains("Cloned: 1"), lstat(target.path, &info) == 0, info.st_ino != original,
+                          (try? Data(contentsOf: target)) == Data("Menu-driven utility smoke fixture\n".utf8) else {
+                        fail("APFS clone action did not replace the intended file: \(result.stringValue)", timer: timer)
+                        return false
+                    }
+                    duplicateOriginalInode = nil
+                    duplicateWindow.performClose(nil)
+                    utilityDialogActionLaunched = false
+                    utilityDialogScenarioStage += 1
+                    utilityLaunchWaitStartedAt = nil
+                    return false
+                }
                 let rootRows = (0..<duplicates.numberOfRows).filter { duplicates.level(forRow: $0) == 0 }
                 var selectedExpectedGroup = false
                 for row in rootRows {
@@ -9397,8 +9425,15 @@ private final class AppKitSmoke {
                           FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-duplicate-b.txt").path) else {
                         fail("Duplicate search unexpectedly changed its fixture files.", timer: timer); return false
                     }
-                    duplicateWindow.performClose(nil); utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
-                    utilityLaunchWaitStartedAt = nil
+                    var info = stat()
+                    guard lstat(target.path, &info) == 0,
+                          let clone = findView(duplicateContent, identifier: "utility-duplicate-clone", as: NSButton.self) else {
+                        fail("Missing APFS clone action or fixture.", timer: timer)
+                        return false
+                    }
+                    duplicateOriginalInode = info.st_ino
+                    utilityLaunchWaitStartedAt = Date()
+                    clone.performClick(nil)
                 } else {
                     let started = utilityLaunchWaitStartedAt ?? Date()
                     utilityLaunchWaitStartedAt = started
@@ -14181,7 +14216,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
                     DuplicateFile(url: fixture, name: fixture.lastPathComponent, size: 24, sha256: "smoke"),
                     DuplicateFile(url: fixture, name: fixture.lastPathComponent, size: 24, sha256: "smoke")
                 ], wastedBytes: 24)], scannedFiles: 2, inaccessible: []
-            ), trashURLs: { _, completion in completion() }, applicationLauncher: launcher,
+            ), trashURLs: { _, completion in completion() }, enqueueClones: { _, _ in }, applicationLauncher: launcher,
             selectURLsInPane: { _ in (selectedCount: 0, missingNames: []) }
         ),
         UtilityChecksumResultsWindowController(

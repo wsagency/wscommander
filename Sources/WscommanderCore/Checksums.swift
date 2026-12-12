@@ -44,11 +44,18 @@ public enum Checksums {
             throw CorePOSIXError(ESTALE)
         }
 
+        return try sha256(descriptor: descriptor, bufferSize: bufferSize)
+    }
+
+    /// Hash from the current offset of a held, readable regular file.
+    static func sha256(descriptor: Int32, bufferSize: Int = 256 * 1024,
+                       checkpoint: () -> Void = {}) throws -> ChecksumResult {
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 1)
         defer { buffer.deallocate() }
         var hasher = SHA256()
         var total: UInt64 = 0
         while true {
+            checkpoint()
             try Task.checkCancellation()
             let count = read(descriptor, buffer, bufferSize)
             if count == 0 { break }

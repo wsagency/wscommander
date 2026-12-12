@@ -205,6 +205,7 @@ public enum TrashOperationFailure {
 
 
 public enum FileOperation: Sendable {
+    case deduplicate(APFSClonePlan)
     case copy(sources: [URL], destinationDirectory: URL)
     case move(sources: [URL], destinationDirectory: URL)
     case rename(source: URL, destination: URL)
@@ -584,6 +585,7 @@ public struct LocalFileOperations: FileOperations {
         resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
         progress: @escaping @Sendable (FileOperationProgress) -> Void
     ) async -> FileOperationReport {
+        if case .deduplicate(let plan) = operation { return plan.perform(progress: progress) }
         let items = workItems(for: operation)
         var results: [FileOperationItemResult] = []
         results.reserveCapacity(items.count)
@@ -851,6 +853,7 @@ public struct LocalFileOperations: FileOperations {
             return [WorkItem(kind: .move, source: source, destination: destination)]
         case .createDirectory(let directory):
             return [WorkItem(kind: .createDirectory, source: nil, destination: directory)]
+        case .deduplicate: return [] // Handled as a plan before transfer work is built.
         case .trash(let sources, let protecting):
             return sources.map { WorkItem(kind: .trash, source: $0, destination: nil, protectedLocations: protecting) }
         }

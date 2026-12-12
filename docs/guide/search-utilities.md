@@ -53,3 +53,13 @@ Choose **Commands > Synchronize Directories…** to compare two folders recursiv
 - The **Files** menu contains **Split File…**, **Combine Files…**, **Compare by Content…** (Option+Cmd+D) for binary and text files, and **Change Attributes…** (Option+Cmd+A).
 - Checksums cover CRC-32, MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-512, and BLAKE3.
 - The same menu creates symbolic links and hard links, and encodes or decodes Base64, UUE, and XXE.
+
+## Share storage between duplicate files
+
+On a local APFS volume, choose **Commands > Find Duplicate Files…**. Select a group or at least two files in a group. Click **Deduplicate via APFS Clone** and review each pair and the estimated savings before you confirm.
+
+- Keep the file on the left as the original. WS Commander replaces the file on the right with a clone after checking both SHA-256 hashes. You can edit either file independently.
+- Check the result in **Duplicate Files**. Only completed replacements count toward estimated savings. Snapshots and shared blocks can affect the space you recover.
+- Run the search again if files change. WS Commander skips protected files, hard links and copies that already share all their data.
+
+> **Warning:** Replacing a file changes its file identity. Close editors first. You cannot undo completed replacements by cancelling the operation.

@@ -14,6 +14,13 @@ extension AppDelegate {
             trashURLs: { [unowned self] urls, afterRefresh in
                 self.run(.trash(sources: urls), afterRefresh: afterRefresh)
             },
+            enqueueClones: { [unowned self] plan, completion in
+                self.run(.deduplicate(plan), presentsSummary: false, onReport: { [weak self] report in
+                    completion(report)
+                    guard let self, self.window != nil, report.items.contains(where: { $0.outcome != .completed }) else { return }
+                    self.operationPresenter.presentSummary(.file(report), in: self.window)
+                })
+            },
             applicationLauncher: applicationLauncher
         )
     }

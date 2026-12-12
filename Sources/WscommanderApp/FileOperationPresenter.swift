@@ -1813,6 +1813,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     /// Answers every waiting conflict with Cancel and closes the visible conflict sheet.
     private static func itemCount(for operation: FileOperation) -> Int {
         switch operation {
+        case .deduplicate(let plan): return plan.pairs.count
         case .copy(let sources, _), .move(let sources, _), .trash(let sources, _): return sources.count
         case .rename, .copyItem, .moveItem, .createDirectory: return 1
         }
@@ -1826,7 +1827,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             return .local(destination.deletingLastPathComponent())
         case .createDirectory(let directory):
             return .local(directory)
-        case .trash:
+        case .trash, .deduplicate:
             return nil
         }
     }
@@ -1845,6 +1846,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             return "\(String(localized: "Move")) \(source.lastPathComponent) → \(destination.lastPathComponent)"
         case .createDirectory(let location):
             return "\(String(localized: "Create folder")) \(location.lastPathComponent)"
+        case .deduplicate:
+            return String(localized: "Deduplicate via APFS Clone")
         case .trash(let sources, _):
             return "\(String(localized: "Move to Trash")): \(sources.first?.lastPathComponent ?? "")"
         }

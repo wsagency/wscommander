@@ -2,23 +2,28 @@ import AppKit
 import WscommanderCore
 import UniformTypeIdentifiers
 
+typealias EnqueueAPFSClones = (APFSClonePlan, @escaping (FileOperationReport) -> Void) -> Void
+
 @MainActor
 final class CommanderUtilityMenus: NSObject {
     private let activePane: () -> PaneViewController
     private let otherPane: () -> PaneViewController
     private let leftPane: () -> PaneViewController
     private let rightPane: () -> PaneViewController
+    private let enqueueClones: EnqueueAPFSClones
     private let trashURLs: ([URL], @escaping () -> Void) -> Void
     private let applicationLauncher: any ExternalApplicationLaunching
     private init(activePane: @escaping () -> PaneViewController, otherPane: @escaping () -> PaneViewController,
                  leftPane: @escaping () -> PaneViewController, rightPane: @escaping () -> PaneViewController,
                  trashURLs: @escaping ([URL], @escaping () -> Void) -> Void,
+                 enqueueClones: @escaping EnqueueAPFSClones,
                  applicationLauncher: any ExternalApplicationLaunching) {
         self.activePane = activePane
         self.otherPane = otherPane
         self.leftPane = leftPane
         self.rightPane = rightPane
         self.trashURLs = trashURLs
+        self.enqueueClones = enqueueClones
         self.applicationLauncher = applicationLauncher
     }
 
@@ -28,10 +33,11 @@ final class CommanderUtilityMenus: NSObject {
                                  leftPane: @escaping () -> PaneViewController,
                                  rightPane: @escaping () -> PaneViewController,
                                  trashURLs: @escaping ([URL], @escaping () -> Void) -> Void,
+                                 enqueueClones: @escaping EnqueueAPFSClones,
                                  applicationLauncher: any ExternalApplicationLaunching) -> CommanderUtilityMenus {
         let controller = CommanderUtilityMenus(activePane: activePane, otherPane: otherPane,
                                                leftPane: leftPane, rightPane: rightPane, trashURLs: trashURLs,
-                                               applicationLauncher: applicationLauncher)
+                                               enqueueClones: enqueueClones, applicationLauncher: applicationLauncher)
         controller.registerHandlers(on: dispatcher)
         return controller
     }
@@ -312,7 +318,7 @@ final class CommanderUtilityMenus: NSObject {
             switch response {
             case .failure(let error): self.showError(error)
             case .success(let result):
-                UtilityDuplicateResultsWindowController.open(result, trashURLs: self.trashURLs,
+                UtilityDuplicateResultsWindowController.open(result, trashURLs: self.trashURLs, enqueueClones: self.enqueueClones,
                     applicationLauncher: self.applicationLauncher, selectURLsInPane: { [weak self] urls in
                     guard let self, let directory = self.localDirectory else { return (0, urls.map(\.lastPathComponent)) }
                     let inPaneURLs = urls.filter { $0.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL }
@@ -870,26 +876,37 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
     private var result: UtilityDuplicateResult
     private var groupItems: [Item] = []
     private let table = NSOutlineView()
+    private let enqueueClones: EnqueueAPFSClones
     private let trashURLs: ([URL], @escaping () -> Void) -> Void
     private let selectURLsInPane: ([URL]) -> (selectedCount: Int, missingNames: [String])
     private let applicationLauncher: any ExternalApplicationLaunching
     private let summary = NSTextField(labelWithString: "")
 
+    private let cloneButton = NSButton()
+    private let trashButton = NSButton()
+    private var preview: Task<APFSClonePlan, Error>?
+
     static func open(_ result: UtilityDuplicateResult, trashURLs: @escaping ([URL], @escaping () -> Void) -> Void,
+                     enqueueClones: @escaping EnqueueAPFSClones,
                      applicationLauncher: any ExternalApplicationLaunching,
                      selectURLsInPane: @escaping ([URL]) -> (selectedCount: Int, missingNames: [String])) {
-        let controller = UtilityDuplicateResultsWindowController(result: result, trashURLs: trashURLs,
+        let controller = UtilityDuplicateResultsWindowController(result: result, trashURLs: trashURLs, enqueueClones: enqueueClones,
                                                                   applicationLauncher: applicationLauncher,
                                                                   selectURLsInPane: selectURLsInPane)
         retainedControllers.append(controller)
         controller.showWindow(nil)
     }
-    func windowWillClose(_ notification: Notification) { Self.retainedControllers.removeAll { $0 === self } }
+    func windowWillClose(_ notification: Notification) {
+        preview?.cancel()
+        Self.retainedControllers.removeAll { $0 === self }
+    }
     init(result: UtilityDuplicateResult, trashURLs: @escaping ([URL], @escaping () -> Void) -> Void,
+         enqueueClones: @escaping EnqueueAPFSClones,
          applicationLauncher: any ExternalApplicationLaunching,
          selectURLsInPane: @escaping ([URL]) -> (selectedCount: Int, missingNames: [String])) {
         self.result = result
         self.trashURLs = trashURLs
+        self.enqueueClones = enqueueClones
         self.applicationLauncher = applicationLauncher
         self.selectURLsInPane = selectURLsInPane
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 560), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -907,22 +924,39 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
         let select = NSButton(title: String(localized: "Select in Pane", comment: "Select duplicate files in the active pane."), target: self, action: #selector(selectInPane(_:))); select.bezelStyle = .rounded
         select.setAccessibilityLabel(select.title)
         select.setAccessibilityIdentifier("utility-duplicate-select-in-pane")
-        let trash = NSButton(title: String(localized: "Move to Trash…", comment: "Move selected duplicate files to the Trash."), target: self, action: #selector(moveToTrash(_:))); trash.bezelStyle = .rounded; trash.setAccessibilityIdentifier("utility-duplicate-trash")
+        let trash = trashButton
+        trash.title = String(localized: "Move to Trash…")
+        trash.target = self
+        trash.action = #selector(moveToTrash(_:))
+        trash.bezelStyle = .rounded
+        trash.setAccessibilityIdentifier("utility-duplicate-trash")
+        cloneButton.title = String(localized: "Deduplicate via APFS Clone")
+        cloneButton.target = self
+        cloneButton.action = #selector(deduplicate(_:))
+        cloneButton.bezelStyle = .rounded
+        cloneButton.setAccessibilityIdentifier("utility-duplicate-clone")
+        cloneButton.setAccessibilityLabel(cloneButton.title)
+        cloneButton.toolTip = String(localized: "Select a group or at least two files from the same group on a local APFS volume.")
         trash.setAccessibilityLabel(trash.title)
         summary.setAccessibilityLabel(String(localized: "Duplicate search summary", comment: "Accessibility label for duplicate search group and wasted-space summary."))
-        let toolbar = NSStackView(); toolbar.orientation = .horizontal; toolbar.addArrangedSubview(summary); toolbar.addArrangedSubview(reveal); toolbar.addArrangedSubview(select); toolbar.addArrangedSubview(trash)
-        for (identifier, title, width) in [("group", String(localized: "Group / Wasted", comment: "Duplicate results table column for group and wasted space."), 170.0), ("name", String(localized: "Name", comment: "Duplicate results table column for item name."), 180.0), ("size", String(localized: "Size", comment: "Duplicate results table column for item size."), 100.0), ("path", String(localized: "Location", comment: "Duplicate results table column for item location."), 330.0)] {
+        let toolbar = NSStackView(views: [reveal, select, cloneButton, trash])
+        toolbar.orientation = .horizontal
+        window.contentMinSize = NSSize(width: max(750, toolbar.fittingSize.width + 24), height: 260)
+        summary.setAccessibilityIdentifier("utility-duplicate-summary")
+        summary.lineBreakMode = .byTruncatingTail
+        for (identifier, title, width) in [("group", String(localized: "Group / Duplicate data", comment: "Duplicate results table column for group and wasted space."), 170.0), ("name", String(localized: "Name", comment: "Duplicate results table column for item name."), 180.0), ("size", String(localized: "Size", comment: "Duplicate results table column for item size."), 100.0), ("path", String(localized: "Location", comment: "Duplicate results table column for item location."), 330.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier)); column.title = title; column.width = CGFloat(width); table.addTableColumn(column)
         }
         table.delegate = self; table.dataSource = self; table.allowsMultipleSelection = true
         table.setAccessibilityIdentifier("utility-duplicate-results-table")
         table.setAccessibilityLabel(String(localized: "Duplicate search results", comment: "Accessibility label for the duplicate files outline table."))
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
-        root.addArrangedSubview(toolbar); root.addArrangedSubview(scroll); window.contentView = root; window.center()
+        root.addArrangedSubview(summary); root.addArrangedSubview(toolbar); root.addArrangedSubview(scroll); window.contentView = root; window.center()
         window.initialFirstResponder = table
         table.nextKeyView = reveal
         reveal.nextKeyView = select
-        select.nextKeyView = trash
+        select.nextKeyView = cloneButton
+        cloneButton.nextKeyView = trash
         trash.nextKeyView = table
         if !result.inaccessible.isEmpty { summary.toolTip = String(localized: "Inaccessible: \(result.inaccessible.joined(separator: "\n"))", comment: "Tooltip listing inaccessible duplicate-search paths.") }
         reload()
@@ -931,7 +965,7 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
         groupItems = result.groups.indices.map { Item(groupIndex: $0) }
         let wasted = result.groups.reduce(UInt64(0)) { $0 + $1.wastedBytes }
         summary.stringValue = String.localizedStringWithFormat(
-            String(localized: "%1$lld duplicate group(s) · %2$lld bytes wasted · %3$lld files scanned", comment: "Duplicate search summary with group, wasted-byte and scanned-file counts."),
+            String(localized: "%1$lld duplicate group(s) · %2$lld duplicate bytes · %3$lld files scanned", comment: "Duplicate search summary with group, wasted-byte and scanned-file counts."),
             Int64(result.groups.count), Int64(clamping: wasted), Int64(result.scannedFiles)
         )
         table.reloadData()
@@ -956,6 +990,87 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
         summary.stringValue = String(localized: "Selected \(result.selectedCount) in active pane · \(result.missingNames.count) unavailable", comment: "Selected duplicate count and unavailable duplicate count in the active pane.")
         summary.toolTip = result.missingNames.isEmpty ? nil : String(localized: "Not in the active pane: \(result.missingNames.joined(separator: "\n"))", comment: "Tooltip listing duplicate paths missing from the active pane.")
     }
+    private func setBusy(_ busy: Bool) {
+        cloneButton.isEnabled = !busy
+        trashButton.isEnabled = !busy
+        table.isEnabled = !busy
+    }
+
+    @objc private func deduplicate(_ sender: Any?) {
+        let selection = Set(selectedURLs())
+        guard selection.count >= 2 else {
+            summary.stringValue = cloneButton.toolTip ?? ""
+            return
+        }
+        let groups = result.groups
+        setBusy(true)
+        summary.stringValue = String(localized: "Checking APFS files…")
+        let task = Task.detached(priority: .userInitiated) { try APFSClonePlan(groups: groups, selected: selection) }
+        preview = task
+        Task { [weak self] in
+            let plan = try? await task.value
+            guard let self, !task.isCancelled, let window = self.window else { return }
+            self.preview = nil
+            guard let plan, !plan.pairs.isEmpty else {
+                self.setBusy(false)
+                self.summary.stringValue = String(localized: "No eligible copies. Select matching, unchanged files on the same local APFS volume. Shared and protected files are skipped.")
+                self.summary.toolTip = self.summary.stringValue
+                return
+            }
+            self.confirm(plan, in: window)
+        }
+    }
+
+    private func confirm(_ plan: APFSClonePlan, in window: NSWindow) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = cloneButton.title
+        let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: plan.estimatedBytes), countStyle: .file)
+        alert.informativeText = String.localizedStringWithFormat(
+            String(localized: "Files to replace: %1$lld · Estimated savings: %2$@"), Int64(plan.pairs.count), amount
+        ) + "\n\n" + String(localized: "Each original on the left stays in place. Its clone replaces the file on the right. Both paths remain editable independently. This cannot be undone.")
+        let list = NSTextView()
+        list.isEditable = false
+        list.isRichText = false
+        list.string = plan.pairs.map { "\($0.keeper.url.path) → \($0.target.url.path)" }.joined(separator: "\n")
+        list.setAccessibilityLabel(cloneButton.title)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 120))
+        scroll.hasVerticalScroller = true
+        list.frame = scroll.contentView.bounds
+        list.autoresizingMask = [.width]
+        list.isVerticallyResizable = true
+        list.textContainer?.widthTracksTextView = true
+        scroll.documentView = list
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        let confirm = alert.addButton(withTitle: cloneButton.title)
+        confirm.setAccessibilityIdentifier("utility-duplicate-clone-confirm")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            guard response == .alertSecondButtonReturn else {
+                self.setBusy(false)
+                self.reload()
+                return
+            }
+            self.summary.stringValue = String(localized: "Deduplicating…")
+            self.enqueueClones(plan) { [weak self] report in self?.finished(plan, report: report) }
+        }
+    }
+
+    private func finished(_ plan: APFSClonePlan, report: FileOperationReport) {
+        setBusy(false)
+        let completed = zip(plan.pairs, report.items).compactMap { pair, item in item.outcome == .completed ? pair : nil }
+        let saved = completed.reduce(UInt64(0)) { $0 + $1.estimatedBytes }
+        let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: saved), countStyle: .file)
+        summary.stringValue = String.localizedStringWithFormat(
+            String(localized: "Cloned: %1$lld · Not completed: %2$lld · Estimated savings: %3$@"),
+            Int64(completed.count), Int64(plan.pairs.count - completed.count), amount
+        )
+        summary.toolTip = summary.stringValue
+        summary.setAccessibilityIdentifier("utility-duplicate-clone-result")
+        NSAccessibility.post(element: summary, notification: .valueChanged)
+    }
+
     @objc private func moveToTrash(_ sender: Any?) {
         let urls = selectedURLs()
         guard !urls.isEmpty, let window else { return }
@@ -1007,7 +1122,7 @@ final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutli
             let group = result.groups[item.groupIndex]
             switch identifier {
             case "group": value = String.localizedStringWithFormat(
-                String(localized: "Group %1$lld · %2$@ wasted", comment: "Duplicate group row and wasted-space amount."),
+                String(localized: "Group %1$lld · %2$@ duplicated", comment: "Duplicate group row and wasted-space amount."),
                 Int64(item.groupIndex + 1), ByteCountFormatter.string(fromByteCount: Int64(clamping: group.wastedBytes), countStyle: .file)
             )
             case "name": value = String.localizedStringWithFormat(

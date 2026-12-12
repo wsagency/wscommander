@@ -30,6 +30,9 @@ public struct DuplicateFile: Sendable, Equatable, Identifiable {
     public let name: String
     public let size: UInt64
     public let sha256: String
+    // Only the scanner can authorize a replacement. A path and a digest alone
+    // cannot distinguish an entry replaced since the results window opened.
+    internal fileprivate(set) var version: DuplicateVersion?
 
     public var id: String { url.path }
 
@@ -115,7 +118,7 @@ public enum DuplicateFinder {
             progress?(DuplicateFinderProgress(scannedFiles: scannedFiles, currentURL: url))
             let size = UInt64(info.st_size)
             guard options.includeEmptyFiles || size > 0 else { return }
-            candidates.append(Candidate(url: url, name: url.lastPathComponent, size: size))
+            candidates.append(Candidate(url: url, name: url.lastPathComponent, size: size, version: DuplicateVersion(info)))
         }
 
         for root in roots { try visit(root) }
@@ -155,7 +158,11 @@ public enum DuplicateFinder {
             }
             for nameGroup in nameGroups where nameGroup.count > 1 {
                 let files = nameGroup
-                    .map { DuplicateFile(url: $0.url, name: $0.name, size: key.size, sha256: key.digest) }
+                    .map { candidate in
+                        var file = DuplicateFile(url: candidate.url, name: candidate.name, size: key.size, sha256: key.digest)
+                        file.version = candidate.version
+                        return file
+                    }
                     .sorted { $0.url.path < $1.url.path }
                 groups.append(DuplicateGroup(
                     files: files,
@@ -267,6 +274,7 @@ private struct Candidate {
     let url: URL
     let name: String
     let size: UInt64
+    let version: DuplicateVersion
 }
 
 private struct PrefixKey: Hashable {

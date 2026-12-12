@@ -95,8 +95,10 @@ final class LocalizationCatalogTests: XCTestCase {
             "Connection status", "Connecting to server", "Connecting to server.", "Connection validation",
             "Cancel Connection", "Run shell command", "Open selection in application",
             "Run internal command %@", "Duplicate search summary", "Duplicate search results",
-            "%1$lld duplicate group(s) · %2$lld bytes wasted · %3$lld files scanned",
-            "Group %1$lld · %2$@ wasted", "%1$lld duplicate copies", "Checksum verification summary",
+            "%1$lld duplicate group(s) · %2$lld duplicate bytes · %3$lld files scanned",
+            "Deduplicate via APFS Clone", "Files to replace: %1$lld · Estimated savings: %2$@",
+            "Cloned: %1$lld · Not completed: %2$lld · Estimated savings: %3$@",
+            "Group %1$lld · %2$@ duplicated", "%1$lld duplicate copies", "Checksum verification summary",
             "Checksum verification results", "Mismatch", "Missing", "Malformed", "File or line: %@",
             "Result: %@", "Line %1$lld"
         ]
