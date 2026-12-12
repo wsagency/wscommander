@@ -220,9 +220,13 @@ final class AnalyticsStoreTests: XCTestCase {
             let id = await queue.enqueue(operation)
             await queue.waitUntilFinished(id)
         }
-        let action = SyncAction(relativePath: "a.txt", kind: .copyLeftToRight, source: fixture.file,
-                                destination: target, overwritesExisting: false, enabled: true)
-        _ = await DirectorySync().execute(.init(comparisons: [], actions: [action]), analytics: store)
+        let sync = DirectorySync()
+        let comparison = try sync.compare(left: fixture.left, right: fixture.right, includePattern: "a.txt")
+        let plan = sync.plan(comparisons: comparison.comparisons, leftRoot: fixture.left, rightRoot: fixture.right,
+                             direction: .leftToRight)
+        let result = await sync.execute(plan, analytics: store)
+        XCTAssertEqual(result.outcomes.map(\.outcome), [.completed])
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: fixture.file))
         let report = store.report(.all)
         XCTAssertEqual(report[.checksums], 1)
         XCTAssertGreaterThanOrEqual(report.routes["stream"]?.bytes ?? 0, 11)
