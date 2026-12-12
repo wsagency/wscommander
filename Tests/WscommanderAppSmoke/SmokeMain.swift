@@ -13825,17 +13825,64 @@ private extension AppKitSmoke {
         try manager.configure(profile, schedule: .off, debounce: 3)
         guard let grant = try mock.automation(profile.id) else { throw smokeFailure("Missing watch fixture") }
         var runs = 0
-        let monitor = SyncWatch(grant: grant, delay: { seconds in
+        var monitor: SyncWatch!
+        monitor = SyncWatch(grant: grant, delay: { seconds in
             guard seconds == 3 else { throw SyncRunError.invalidSchedule }
             await Task.yield()
-        }, run: { runs += 1 })
+        }, run: {
+            runs += 1
+            if runs == 1 {
+                // Both trees signalled while the first run was in progress.
+                monitor.signal()
+                monitor.signal()
+                await Task.yield()
+            }
+        })
+        defer { monitor.stop(); monitor = nil }
         for _ in 0..<10 { monitor.signal() }
-        for _ in 0..<100 where runs == 0 { await Task.yield() }
+        for _ in 0..<100 where runs < 2 { await Task.yield() }
         monitor.signal()
         monitor.stop()
         monitor.signal()
         for _ in 0..<10 { await Task.yield() }
-        guard runs == 1 else { throw smokeFailure("Watch debounce or cancellation failed") }
+        guard runs == 2 else { throw smokeFailure("Watch debounce, follow-up or cancellation failed") }
+
+        // Exercise the real event stream and runner with an isolated, watch-only grant.
+        let nested = targetPath.appendingPathComponent("watch-source/nested")
+        let destination = targetPath.appendingPathComponent("watch-copy")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let editor = SyncProfile(name: "Editor fixture", left: nested.deletingLastPathComponent(), right: destination)
+        try mock.save(editor)
+        try manager.configure(editor, schedule: .off, debounce: 1)
+        guard let approval = try mock.automation(editor.id) else { throw smokeFailure("Missing editor approval") }
+        var outcomes: [Result<Int, SyncRunError>] = []
+        let runner = SyncRunner(store: mock)
+        let live = SyncWatch(grant: approval) {
+            outcomes.append(await runner.run(name: editor.name, trigger: .watch(approval.token)))
+        }
+        live.attach()
+        defer { live.stop() }
+        let lock = open(mock.directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard lock >= 0 else { throw smokeFailure("Unable to open fixture lock") }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw smokeFailure("Unable to lock fixture") }
+        try TextDocumentFile.write(Data("editor".utf8), to: nested.appendingPathComponent("note.txt"))
+        let log = mock.directory.appendingPathComponent("runs.log")
+        let deadline = Date().addingTimeInterval(12)
+        while (try? String(contentsOf: log, encoding: .utf8).contains("watch \(editor.id.uuidString) busy")) != true {
+            guard Date() < deadline else { throw smokeFailure("Editor write did not trigger a busy watch") }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard flock(lock, LOCK_UN) == 0 else { throw smokeFailure("Unable to unlock fixture") }
+        while outcomes.count < 2 {
+            guard Date() < deadline else { throw smokeFailure("Busy watch did not reconcile after unlock") }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard outcomes.first == .success(2), outcomes.last == .success(0),
+              try String(contentsOf: destination.appendingPathComponent("nested/note.txt")) == "editor" else {
+            throw smokeFailure("Editor copy did not settle to a no-op")
+        }
     }
 
     private func runHelpSystemSmoke() throws {

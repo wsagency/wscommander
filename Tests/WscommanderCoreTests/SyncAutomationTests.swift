@@ -98,6 +98,100 @@ final class SyncAutomationTests: XCTestCase {
         XCTAssertThrowsError(try scheduler.configure(profile, schedule: .interval(minutes: 5), debounce: nil))
     }
 
+    func testWatchRetriesBusyLockWithoutAnotherHintAndLogsOnlyIdentity() async throws {
+        try scheduler.configure(profile, schedule: .off, debounce: 1)
+        let job = try XCTUnwrap(store.automation(profile.id))
+        let lock = try store.acquireLock()
+        let sleeps = RetryRecorder(fd: lock)
+        defer { sleeps.release() }
+        try Data("fixture".utf8).write(to: left.appendingPathComponent("private-name"))
+        let result = await runner.run(name: profile.name, trigger: .watch(job.token)) { seconds in
+            sleeps.record(seconds)
+            if sleeps.values.count == 7 { sleeps.release() }
+            if sleeps.values.count > 7 { throw SyncRunError.failed }
+        }
+        XCTAssertEqual(sleeps.values, [1, 2, 4, 8, 16, 30, 30])
+        XCTAssertEqual(result, .success(1))
+        XCTAssertEqual(try String(contentsOf: right.appendingPathComponent("private-name")), "fixture")
+        let log = try String(contentsOf: store.directory.appendingPathComponent("runs.log"))
+        let busy = log.split(separator: "\n").filter { $0.hasSuffix(" busy") }
+        XCTAssertEqual(busy.count, 1)
+        XCTAssertTrue(busy.first?.hasSuffix("watch \(profile.id.uuidString) busy") == true)
+        for secret in [profile.name, root.path, job.token.uuidString, "private-name"] { XCTAssertFalse(log.contains(secret)) }
+    }
+
+    func testCancelledWatchRetryCannotApplyAfterUnlock() async throws {
+        try scheduler.configure(profile, schedule: .off, debounce: 1)
+        let job = try XCTUnwrap(store.automation(profile.id))
+        let lock = try store.acquireLock()
+        try Data().write(to: left.appendingPathComponent("pending"))
+        let waiting = expectation(description: "Watch reached backoff")
+        let run = runner
+        let task = Task {
+            await run.run(name: job.profile.name, trigger: .watch(job.token)) { _ in
+                waiting.fulfill()
+                try await Task.sleep(for: .seconds(60))
+            }
+        }
+        await fulfillment(of: [waiting], timeout: 3)
+        task.cancel()
+        close(lock)
+        _ = await task.value
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: right.path).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.checkpointURL(profile).path))
+    }
+
+    func testWatchRevalidatesApprovalAfterBackoff() async throws {
+        try scheduler.configure(profile, schedule: .off, debounce: 1)
+        let job = try XCTUnwrap(store.automation(profile.id))
+        let sleeps = RetryRecorder(fd: try store.acquireLock())
+        defer { sleeps.release() }
+        let manager = scheduler
+        try Data().write(to: left.appendingPathComponent("pending"))
+        let result = await runner.run(name: job.profile.name, trigger: .watch(job.token)) { _ in
+            sleeps.release()
+            try manager.configure(job.profile, schedule: .off, debounce: nil)
+        }
+        XCTAssertEqual(result, .failure(.changedProfile))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: right.path).isEmpty)
+    }
+
+    func testRecursiveWatchSeesNestedEditorWriteAndSkipsScratchNames() async throws {
+        let nested = left.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        XCTAssertTrue(DirectorySync.isStagingName(".wsc-sync-" + UUID().uuidString))
+        XCTAssertFalse(DirectorySync.isStagingName(".wsc-sync-user.txt"))
+        let session = try FSEventsDirectoryWatcher(latency: 0.05, recursive: true).watch(left)
+        defer { session.stop() }
+        let file = nested.appendingPathComponent("editor.txt")
+        try TextDocumentFile.write(Data("fixture".utf8), to: file)
+        let observed = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for await _ in session.events { return true }
+                return false
+            }
+            group.addTask { try? await Task.sleep(for: .seconds(5)); return false }
+            let first = await group.next()
+            group.cancelAll()
+            return first
+        }
+        XCTAssertEqual(observed, true)
+    }
+
+    private final class RetryRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var descriptor: Int32
+        private var intervals: [Int] = []
+        init(fd: Int32) { descriptor = fd }
+        func record(_ seconds: Int) { lock.withLock { intervals.append(seconds) } }
+        var values: [Int] { lock.withLock { intervals } }
+        func release() {
+            lock.withLock {
+                if descriptor >= 0 { close(descriptor); descriptor = -1 }
+            }
+        }
+    }
+
     func testCalendarIntervalUpdateAndRemovalWithMockLaunchd() throws {
         let calls = Recorder()
         let manager = SyncScheduler(store: store, agents: agents, launcher: launcher) { calls.record($0) }

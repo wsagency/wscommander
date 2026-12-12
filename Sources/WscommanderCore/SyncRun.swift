@@ -74,11 +74,38 @@ public struct SyncRunner: Sendable {
     }
 
     public func run(name: String, trigger: SyncTrigger = .command) async -> Result<Int, SyncRunError> {
+        await run(name: name, trigger: trigger, retryDelay: { try await Task.sleep(for: .seconds($0)) })
+    }
+
+    /// Keep a watch hint alive while another sync holds the store. A single busy
+    /// record describes this wait. Never hold a descriptor across the backoff.
+    private func lockForRun(name: String, trigger: SyncTrigger,
+                            retryDelay: @Sendable (Int) async throws -> Void) async throws -> Int32 {
+        var seconds = 1
+        while true {
+            try Task.checkCancellation()
+            do { return try store.acquireLock() }
+            catch SyncFailure.busy {
+                guard case .watch = trigger else { throw SyncFailure.busy }
+                // Read-only lookup while contended. Authorize again under the lock before scanning.
+                let profile = try store.uniqueProfile(name)
+                guard let job = try store.automation(profile.id), job.profile == profile,
+                      job.permits(trigger) else { throw SyncRunError.changedProfile }
+                if seconds == 1 { try log(trigger, profile.id, "busy") }
+                try await retryDelay(seconds)
+                seconds = min(30, seconds * 2)
+            }
+        }
+    }
+
+    func run(name: String, trigger: SyncTrigger,
+             retryDelay: @Sendable (Int) async throws -> Void) async -> Result<Int, SyncRunError> {
         var id: UUID?
         let result: Result<Int, SyncRunError>
         do {
-            let lock = try store.acquireLock()
+            let lock = try await lockForRun(name: name, trigger: trigger, retryDelay: retryDelay)
             defer { close(lock) }
+            try Task.checkCancellation()
             let profile = try store.uniqueProfile(name)
             id = profile.id
             try log(trigger, id, "started")
@@ -95,7 +122,8 @@ public struct SyncRunner: Sendable {
             let engine = DirectorySync()
             let plan = try engine.preview(profile, store: store)
             guard plan.rows.allSatisfy({ row in
-                !row.replacesOrRemoves && row.category != .conflict && row.category != .incompatible
+                !row.replacesOrRemoves && !DirectorySync.isStagingName((row.path as NSString).lastPathComponent)
+                    && row.category != .conflict && row.category != .incompatible
                     && row.category != .deletedLeft && row.category != .deletedRight && row.renamedFrom == nil
             }) else { throw SyncRunError.needsReview }
             try authorize()
@@ -107,7 +135,11 @@ public struct SyncRunner: Sendable {
             try log(trigger, id, "completed \(count)")
             return .success(count)
         } catch let error as SyncRunError { result = .failure(error) }
-        catch SyncFailure.busy { result = .failure(.busy) }
+        catch is CancellationError { return .failure(.failed) }
+        catch SyncFailure.busy {
+            id = try? store.uniqueProfile(name).id
+            result = .failure(.busy)
+        }
         catch SyncFailure.unsafeRoots { result = .failure(.unavailable) }
         catch { result = .failure(.failed) }
         if case .failure(let failure) = result {

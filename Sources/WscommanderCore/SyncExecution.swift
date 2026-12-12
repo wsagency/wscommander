@@ -2,6 +2,12 @@ import Darwin
 import Foundation
 
 extension DirectorySync {
+    private static let stagingPrefix = ".wsc-sync-"
+
+    static func isStagingName(_ name: String) -> Bool {
+        name.hasPrefix(stagingPrefix) && UUID(uuidString: String(name.dropFirst(stagingPrefix.count))) != nil
+    }
+
     /// Apply only selected, visible actions. Stop at the first error. Completed changes and
     /// recovery files remain on disk, but an interrupted run never advances the checkpoint.
     @discardableResult
@@ -103,7 +109,7 @@ extension DirectorySync {
                 if old != nil {
                     stage = try versionPath(root: root, folder: folder, path: row.path, create: true)
                 } else {
-                    stage = parent.appendingPathComponent(".wsc-sync-" + UUID().uuidString)
+                    stage = parent.appendingPathComponent(Self.stagingPrefix + UUID().uuidString)
                 }
                 var stagedIdentity: StagedEntry.Identity?
                 var installed = false

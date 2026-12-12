@@ -89,9 +89,10 @@ final class SyncWatch {
     }
 
     func attach() {
+        guard !stopped else { return }
         sessions.forEach { $0.stop() }
         observers.forEach { $0.cancel() }
-        let watcher = FSEventsDirectoryWatcher(recursiveIgnoringSelf: true)
+        let watcher = FSEventsDirectoryWatcher(recursive: true)
         sessions = [grant.profile.left, grant.profile.right].compactMap { try? watcher.watch($0) }
         observers = sessions.map { session in
             Task { [weak self] in

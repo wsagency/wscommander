@@ -110,10 +110,10 @@ public final class DirectoryWatchSession: @unchecked Sendable {
 public struct FSEventsDirectoryWatcher: DirectoryWatching {
     private let latency: TimeInterval
 
-    private let recursiveIgnoringSelf: Bool
+    private let recursive: Bool
 
-    public init(latency: TimeInterval = 0.2, recursiveIgnoringSelf: Bool = false) {
-        self.recursiveIgnoringSelf = recursiveIgnoringSelf
+    public init(latency: TimeInterval = 0.2, recursive: Bool = false) {
+        self.recursive = recursive
         self.latency = max(latency, 0.01)
     }
 
@@ -153,7 +153,7 @@ public struct FSEventsDirectoryWatcher: DirectoryWatching {
         }
         let controller = FSEventStreamController(
             continuation: pair.continuation,
-            watchedRoots: roots, recursiveIgnoringSelf: recursiveIgnoringSelf
+            watchedRoots: roots, recursive: recursive
         )
         try controller.start(watching: directory, latency: latency)
         return DirectoryWatchSession(events: pair.stream, controller: controller)
@@ -162,15 +162,15 @@ public struct FSEventsDirectoryWatcher: DirectoryWatching {
 
 private final class FSEventStreamController: @unchecked Sendable {
     private let continuation: AsyncStream<DirectoryChangeBatch>.Continuation
-    fileprivate let recursiveIgnoringSelf: Bool
+    fileprivate let recursive: Bool
     fileprivate let watchedRoots: Set<String>
     private let lock = NSLock()
     private var stream: FSEventStreamRef?
     private var started = false
     private var stopped = false
 
-    init(continuation: AsyncStream<DirectoryChangeBatch>.Continuation, watchedRoots: Set<String>, recursiveIgnoringSelf: Bool) {
-        self.recursiveIgnoringSelf = recursiveIgnoringSelf
+    init(continuation: AsyncStream<DirectoryChangeBatch>.Continuation, watchedRoots: Set<String>, recursive: Bool) {
+        self.recursive = recursive
         self.continuation = continuation
         self.watchedRoots = watchedRoots
     }
@@ -184,8 +184,8 @@ private final class FSEventStreamController: @unchecked Sendable {
             release: nil,
             copyDescription: nil
         )
-        var flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot)
-        if recursiveIgnoringSelf { flags |= FSEventStreamCreateFlags(kFSEventStreamCreateFlagIgnoreSelf) }
+        // The editor and file commands share our process. IgnoreSelf would lose their writes.
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot)
         guard let stream = FSEventStreamCreate(
             kCFAllocatorDefault,
             fseventStreamCallback,
@@ -263,7 +263,11 @@ private let fseventStreamCallback: FSEventStreamCallback = { _, clientInfo, numb
             relevantCount += 1
         } else {
             let path = String(cString: pathsPointer[index])
-            if controller.recursiveIgnoringSelf || FSEventsDirectoryWatcher.isDirectChildOrSelf(path, ofWatchedRoots: controller.watchedRoots) {
+            if controller.recursive {
+                // A failed copy can create and remove a scratch file on every attempt.
+                // Keep final-name events, including edits made while a copy was in flight.
+                if !DirectorySync.isStagingName((path as NSString).lastPathComponent) { relevantCount += 1 }
+            } else if FSEventsDirectoryWatcher.isDirectChildOrSelf(path, ofWatchedRoots: controller.watchedRoots) {
                 relevantCount += 1
             }
         }
