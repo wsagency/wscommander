@@ -268,15 +268,36 @@ public actor SFTPClient: RemoteFileSystem {
             }
         }
 
+        let edit: EditReplacement?
+        if let before = RemoteEditUpload.replacing {
+            guard conflict == .replace, let original = existingAttributes,
+                  let mode = original.permissions, mode & ~0o777 == UInt32(S_IFREG),
+                  original.owner != nil, original.group != nil else {
+                throw RemoteFileSystemError.permissionDenied(path)
+            }
+            if let approved = RemoteEditUpload.approvedEntry,
+               Self.entry(name: approved.name, attributes: original) != approved {
+                throw RemoteFileSystemError.conflict(path)
+            }
+            edit = EditReplacement(before: before, original: original, mode: mode & 0o777)
+        } else {
+            edit = nil
+        }
+
         // The turn on the connection and the lookup took their time: an automation API
         // operation that lost its permission meanwhile does not begin this file. It is asked
         // directly before every attempt to create the staged file.
         let (stagingPath, handle) = try await exclusively(replacing: path, before: { try OperationAuthority.current?.requireFileChanges() }) { candidate in
-            try await self.openFile(candidate, flags: SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive)
+            try await self.openFile(candidate, flags: SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive,
+                                    privateFile: edit != nil)
         }
         /// True once the server took the last byte: the staged file then holds the whole file.
         var arrived = false
+        var publishedEdit = false
         do {
+            if let edit {
+                try await verifyEditHandle(handle, path: stagingPath, edit: edit, mode: 0o600)
+            }
             try await writeFile(
                 handle: handle,
                 path: remotePath,
@@ -285,14 +306,16 @@ public actor SFTPClient: RemoteFileSystem {
                 progress: progress
             )
             try Task.checkCancellation()
-            try await closeHandle(handle)
-            arrived = true
-            try await commitUploadedFile(
-                stagingPath: stagingPath,
-                destination: path,
-                replacingExisting: existingAttributes != nil,
-                sentFrom: localURL
-            )
+            if let edit {
+                arrived = true
+                try await commitEdit(edit, handle: handle, stage: stagingPath, destination: path,
+                                     sentFrom: localURL, published: &publishedEdit)
+            } else {
+                try await closeHandle(handle)
+                arrived = true
+                try await commitUploadedFile(stagingPath: stagingPath, destination: path,
+                                             replacingExisting: existingAttributes != nil, sentFrom: localURL)
+            }
             if size == 0 { progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: 0)) }
             return .completed
         } catch {
@@ -305,7 +328,8 @@ public actor SFTPClient: RemoteFileSystem {
             } else {
                 await closeHandleAfterFailure(handle)
             }
-            let cleanup = await discardStagedUpload(stagingPath, sentFrom: localURL, arrived: arrived)
+            // After a successful rename the old staging name is free for someone else to use.
+            let cleanup = publishedEdit ? nil : await discardStagedUpload(stagingPath, sentFrom: localURL, arrived: arrived)
             throw RemoteFileSystemError.endingUpload(error, cleanup: cleanup, stagedPath: stagingPath) {
                 Self.normalized($0, from: transport, path: remotePath)
             }
@@ -457,6 +481,11 @@ public actor SFTPClient: RemoteFileSystem {
         try Task.checkCancellation()
         try await ensureInitialized()
         let path = try resolve(remotePath)
+        return try await compareContents(path, equals: localURL)
+    }
+
+    private func compareContents(_ remotePath: String, equals localURL: URL) async throws -> Bool {
+        let path = remotePath
         let attributes = try await attributes(path: path, requestType: .stat)
         guard let totalSize = attributes.size else {
             throw RemoteFileSystemError.invalidResponse("SFTP STAT did not report the file size.")
@@ -466,12 +495,18 @@ public actor SFTPClient: RemoteFileSystem {
         guard local.size == totalSize, !attributes.isDirectory else { return false }
         let handle = try await openFile(path, flags: SFTPOpenFlags.read)
         do {
+            var equal = true
             try await readFile(handle: handle, path: remotePath, size: totalSize, progress: { _ in }) { data, offset in
-                guard try local.has(data, at: offset) else { throw ContentDiffers() }
+                if equal, try !local.has(data, at: offset) {
+                    // Drain replies on an edit mismatch so a displaced file can be
+                    // restored on this connection, without reopening the transport.
+                    guard RemoteEditUpload.replacing != nil else { throw ContentDiffers() }
+                    equal = false
+                }
             }
             try Task.checkCancellation()
             try await closeHandle(handle)
-            return true
+            return equal
         } catch {
             if error is CancellationError || Task.isCancelled {
                 await terminateAfterCancellation(handlesToClose: [handle])
@@ -693,11 +728,16 @@ public actor SFTPClient: RemoteFileSystem {
         return handle
     }
 
-    private func openFile(_ path: String, flags: UInt32) async throws -> Data {
+    private func openFile(_ path: String, flags: UInt32, privateFile: Bool = false) async throws -> Data {
         let response = try await sendRequest(type: .open) { packet in
             packet.putString(path)
             packet.putUInt32(flags)
-            packet.putEmptyAttributes()
+            if privateFile {
+                packet.putUInt32(SFTPAttributeFlags.permissions)
+                packet.putUInt32(0o600)
+            } else {
+                packet.putEmptyAttributes()
+            }
         }
         let handle = try Self.readHandle(response, path: path)
         handles.insert(handle)
@@ -921,10 +961,8 @@ public actor SFTPClient: RemoteFileSystem {
     private static func readAttributes(from reader: inout SFTPPacketReader) throws -> SFTPFileAttributes {
         let flags = try reader.readUInt32()
         let size = flags & SFTPAttributeFlags.size != 0 ? try reader.readUInt64() : nil
-        if flags & SFTPAttributeFlags.uidGid != 0 {
-            _ = try reader.readUInt32()
-            _ = try reader.readUInt32()
-        }
+        let owner = flags & SFTPAttributeFlags.uidGid != 0 ? try reader.readUInt32() : nil
+        let group = flags & SFTPAttributeFlags.uidGid != 0 ? try reader.readUInt32() : nil
         let permissions = flags & SFTPAttributeFlags.permissions != 0 ? try reader.readUInt32() : nil
         var modified: Date?
         if flags & SFTPAttributeFlags.accessModifyTime != 0 {
@@ -942,7 +980,7 @@ public actor SFTPClient: RemoteFileSystem {
                 _ = try reader.readString()
             }
         }
-        return SFTPFileAttributes(size: size, permissions: permissions, modified: modified)
+        return SFTPFileAttributes(size: size, owner: owner, group: group, permissions: permissions, modified: modified)
     }
 
     private static func entry(name: String, attributes: SFTPFileAttributes) -> RemoteEntry {
@@ -1089,6 +1127,129 @@ public actor SFTPClient: RemoteFileSystem {
         /// that comparison's handle was opened is not seen: the accepted residual of a
         /// replacement, and of a cleanup, on a server without digests.
         case digestOrReadBack
+    }
+
+    private struct EditReplacement {
+        let before: URL
+        let original: SFTPFileAttributes
+        let mode: UInt32
+
+        func matches(_ attributes: SFTPFileAttributes, mode: UInt32) -> Bool {
+            attributes.permissions == UInt32(S_IFREG) | mode &&
+                attributes.owner == original.owner && attributes.group == original.group
+        }
+    }
+
+    private func verifyEditHandle(_ handle: Data, path: String, edit: EditReplacement, mode: UInt32) async throws {
+        let response = try await sendRequest(type: .fstat) { $0.putString(handle) }
+        var reader = SFTPPacketReader(response.payload)
+        guard response.type == SFTPMessageType.attributes,
+              edit.matches(try Self.readAttributes(from: &reader), mode: mode) else {
+            throw RemoteFileSystemError.permissionDenied(path)
+        }
+    }
+
+    private func verifyOriginal(_ edit: EditReplacement, at path: String) async throws {
+        guard try await attributes(path: path, requestType: .lstat) == edit.original,
+              try await compareContents(path, equals: edit.before),
+              try await attributes(path: path, requestType: .lstat) == edit.original else {
+            throw RemoteFileSystemError.conflict(path)
+        }
+        // Preserve the digest requirement on servers without posix-rename, including
+        // immediately before deleting the displaced version.
+        if !supportsPosixRename {
+            guard let digest = try await serverDigest(of: path), try digest.matches(edit.before) else {
+                throw RemoteFileSystemError.conflict(path)
+            }
+        }
+    }
+
+    private func verifyEditFile(_ edit: EditReplacement, at path: String, mode: UInt32, sentFrom localURL: URL) async throws {
+        let start = try await attributes(path: path, requestType: .lstat)
+        guard edit.matches(start, mode: mode) else { throw RemoteFileSystemError.conflict(path) }
+        let matches: Bool
+        if let digest = try await serverDigest(of: path) {
+            matches = try digest.matches(localURL)
+        } else {
+            guard supportsPosixRename else { throw RemoteFileSystemError.replacementUnsupported(path) }
+            matches = try await compareContents(path, equals: localURL)
+        }
+        guard matches, try await attributes(path: path, requestType: .lstat) == start else {
+            throw RemoteFileSystemError.conflict(path)
+        }
+    }
+
+    /// SFTP v3 has no conditional replace. Even posix-rename can destroy a change that
+    /// took the destination name while READ was still comparing its former occupant.
+    /// Claim the actual entry with a non-replacing rename and check it under its new
+    /// name. Keep it until both the publication and the displaced version are verified.
+    private func commitEdit(_ edit: EditReplacement, handle: Data, stage: String, destination: String,
+                            sentFrom localURL: URL, published: inout Bool) async throws {
+        try await verifyEditFile(edit, at: stage, mode: 0o600, sentFrom: localURL)
+        try await verifyOriginal(edit, at: destination)
+        let backup: String
+        do {
+            backup = try await exclusively(replacing: destination, before: { try Task.checkCancellation() }) { candidate in
+                try await self.renameRemote(destination, to: candidate)
+            }.path
+        } catch let unanswered as UnansweredRename {
+            // An unanswered claim does not prove that the candidate belonged to this save.
+            throw ServerRemnant.adding(RemoteFileSystemError.existingFileMayBeSetAside(at: unanswered.destination),
+                                       to: unanswered.failure)
+        }
+
+        do {
+            try await verifyOriginal(edit, at: backup)
+            // Change mode only through the exclusive handle, never through a mutable path.
+            try await verifyEditHandle(handle, path: stage, edit: edit, mode: 0o600)
+            if edit.mode != 0o600 {
+                let response = try await sendRequest(type: .fsetstat) { packet in
+                    packet.putString(handle)
+                    packet.putUInt32(SFTPAttributeFlags.permissions)
+                    packet.putUInt32(edit.mode)
+                }
+                try Self.requireSuccess(response, path: stage)
+                try await verifyEditHandle(handle, path: stage, edit: edit, mode: edit.mode)
+            }
+            try await closeHandle(handle)
+            try await verifyEditFile(edit, at: stage, mode: edit.mode, sentFrom: localURL)
+            try Task.checkCancellation()
+            // If another writer has filled the gap, v3 RENAME refuses to replace it.
+            try await renameRemote(stage, to: destination)
+            published = true
+            try await verifyEditFile(edit, at: destination, mode: edit.mode, sentFrom: localURL)
+            try await verifyOriginal(edit, at: backup)
+            try Task.checkCancellation()
+        } catch {
+            // A confirmed claim may have displaced a newer version. Return that file too,
+            // even if its bytes differ from the approved version. Never overwrite a new
+            // occupant or treat a failed verification as permission to delete the backup.
+            let restored = await Task.detached { [self] in
+                await restoreEdit(backup, to: destination, edit: edit)
+            }.value
+            if !restored {
+                throw ServerRemnant.adding(RemoteFileSystemError.existingFileSetAside(at: backup), to: error)
+            }
+            throw error
+        }
+        do { try await removeRemoteFile(backup) }
+        catch { throw ServerRemnant.adding(RemoteFileSystemError.previousFileKept(at: backup), to: error) }
+    }
+
+    private func restoreEdit(_ backup: String, to destination: String, edit: EditReplacement) async -> Bool {
+        do {
+            try await ensureInitialized()
+            let displaced = try await attributes(path: backup, requestType: .lstat)
+            guard let mode = displaced.permissions, mode & UInt32(S_IFMT) == UInt32(S_IFREG),
+                  displaced.owner == edit.original.owner, displaced.group == edit.original.group else { return false }
+            do {
+                _ = try await attributes(path: destination, requestType: .lstat)
+                return false
+            } catch RemoteFileSystemError.notFound {
+                try await renameRemote(backup, to: destination)
+                return true
+            }
+        } catch { return false }
     }
 
     /// Publishes the staged upload under `destination`. With `replacingExisting` that replaces a
@@ -1803,8 +1964,10 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     }
 }
 
-private struct SFTPFileAttributes {
+private struct SFTPFileAttributes: Equatable {
     let size: UInt64?
+    let owner: UInt32?
+    let group: UInt32?
     let permissions: UInt32?
     let modified: Date?
 
@@ -1851,6 +2014,8 @@ private enum SFTPMessageType {
     static let read: UInt8 = 5
     static let write: UInt8 = 6
     static let lstat: UInt8 = 7
+    static let fstat: UInt8 = 8
+    static let fsetstat: UInt8 = 10
     static let openDirectory: UInt8 = 11
     static let readDirectory: UInt8 = 12
     static let remove: UInt8 = 13
@@ -1874,6 +2039,8 @@ private enum SFTPRequestType {
     case read
     case write
     case lstat
+    case fstat
+    case fsetstat
     case openDirectory
     case readDirectory
     case remove
@@ -1890,6 +2057,8 @@ private enum SFTPRequestType {
         case .read: SFTPMessageType.read
         case .write: SFTPMessageType.write
         case .lstat: SFTPMessageType.lstat
+        case .fstat: SFTPMessageType.fstat
+        case .fsetstat: SFTPMessageType.fsetstat
         case .openDirectory: SFTPMessageType.openDirectory
         case .readDirectory: SFTPMessageType.readDirectory
         case .remove: SFTPMessageType.remove

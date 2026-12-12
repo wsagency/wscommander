@@ -51,6 +51,7 @@ public struct PaneOperation: Sendable {
     public let conflictPolicy: PaneConflictPolicy
     /// Set only by the app for an interactive copy using a configured SMB route.
     public let directCopy: DirectCopyPlan?
+    var remoteEdit: RemoteEditUpload?
     /// Set for automation API operations: a local source that is renamed, moved, or deleted is
     /// checked against these locations again immediately before it is touched.
     public let protectedLocations: ProtectedLocations?
@@ -74,22 +75,28 @@ public struct PaneOperation: Sendable {
         self.directCopy = kind == .copy ? directCopy : nil
     }
     public func withSettings(_ settings: OperationSettings) -> Self {
-        Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
+        var copy = Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
              protectedLocations: protectedLocations, directCopy: directCopy)
+        copy.remoteEdit = remoteEdit
+        return copy
     }
     public func withConflictPolicy(_ conflictPolicy: PaneConflictPolicy) -> Self {
-        Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
+        var copy = Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
              protectedLocations: protectedLocations, directCopy: directCopy)
+        copy.remoteEdit = remoteEdit
+        return copy
     }
     public func protecting(_ protectedLocations: ProtectedLocations) -> Self {
-        Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
+        var copy = Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
              protectedLocations: protectedLocations, directCopy: directCopy)
+        copy.remoteEdit = remoteEdit
+        return copy
     }
     /// Copies sources into `destination`; a `name` gives the single source a new name there.
     public static func copy(_ sources: [PaneEntryReference], to destination: PaneLocation, named name: String? = nil) -> Self {
@@ -261,6 +268,9 @@ public struct PaneFileOperations: Sendable {
                  confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation,
                  remoteGenerations: [String: Int]?, beforeTransferItem: TransferCheckpoint?,
                  progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
+        if let edit = operation.remoteEdit {
+            return await edit.perform(operation, provider: remote, progress: progress)
+        }
         if let directCopy = operation.directCopy {
             return await directCopy.perform(operation, beforeItem: beforeTransferItem, progress: progress)
         }

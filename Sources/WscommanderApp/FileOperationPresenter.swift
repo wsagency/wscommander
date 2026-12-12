@@ -172,6 +172,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var phase: PaneOperationPhase?
         var hasStarted = false
         var reportsInOperations = false
+        var notifyOnRemoval = false
         var result: String?
         var hasUnfinishedWork = true
         var preparingSubmission = false
@@ -462,9 +463,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     /// `mayStart` and `authority` are given for automation API operations: see `withdrawUnpermittedOperations`.
     func run(_ operation: PaneOperation, in window: NSWindow, mayStart: (@Sendable () -> Bool)? = nil,
-             authority: OperationAuthority? = nil,
+             authority: OperationAuthority? = nil, notifyOnRemoval: Bool = false,
              completion: @escaping (PaneOperationReport) -> Void) {
-        enqueuePaneOperation(operation, in: window, mayStart: mayStart, authority: authority,
+        enqueuePaneOperation(operation, in: window, mayStart: mayStart, authority: authority, notifyOnRemoval: notifyOnRemoval,
                              completion: { report, _ in completion(report) })
     }
 
@@ -617,7 +618,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     private func enqueuePaneOperation(_ operation: PaneOperation, in window: NSWindow,
                                       mayStart: (@Sendable () -> Bool)? = nil, authority: OperationAuthority? = nil,
-                                      reportsInOperations: Bool = false,
+                                      reportsInOperations: Bool = false, notifyOnRemoval: Bool = false,
                                       completion: @escaping (PaneOperationReport, Bool) -> Void) {
         guard !isTerminating, let paneQueue else {
             completion(PaneOperationReport(items: [], wasCancelled: true), false)
@@ -627,7 +628,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let id = operation.id
         let permission = mayStart.map(StartPermission.init)
         addPaneRow(operation, phase: .backgroundWaiting, startPermission: permission, authority: authority,
-                   reportsInOperations: reportsInOperations, completion: completion)
+                   reportsInOperations: reportsInOperations, notifyOnRemoval: notifyOnRemoval, completion: completion)
         enqueueSequencer.submit(id) { [weak self] in
             guard let self else { return }
             guard !isTerminating else {
@@ -642,7 +643,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     private func addPaneRow(_ operation: PaneOperation, phase: PaneOperationPhase,
                             startPermission: StartPermission? = nil, authority: OperationAuthority? = nil,
-                            reportsInOperations: Bool = false, completion: @escaping (PaneOperationReport, Bool) -> Void) {
+                            reportsInOperations: Bool = false, notifyOnRemoval: Bool = false, completion: @escaping (PaneOperationReport, Bool) -> Void) {
         let id = operation.id
         let totalItems = operation.itemCount
         let transferKind: PaneOperationKind?
@@ -654,7 +655,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             id: id, title: Self.title(for: operation),
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
             transferKind: transferKind, destination: operation.destination, isDirectCopy: operation.directCopy != nil, usesPaneQueue: true,
-            phase: phase, reportsInOperations: reportsInOperations, startPermission: startPermission, authority: authority
+            phase: phase, reportsInOperations: reportsInOperations, notifyOnRemoval: notifyOnRemoval, startPermission: startPermission, authority: authority
         ))
         paneCompletions[id] = completion
         pruneDisplayedHistory()
@@ -1167,11 +1168,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     private func forgetRemovedOperation(_ id: UUID) {
+        let notify = rows.first(where: { $0.id == id })?.notifyOnRemoval == true
         rows.removeAll { $0.id == id }
         completions.removeValue(forKey: id)
-        paneCompletions.removeValue(forKey: id)
+        let completion = paneCompletions.removeValue(forKey: id)
         progressRegistry.remove(id)
         updateQueueUI()
+        // Editor sessions own pending bytes until their upload settles, even on Remove.
+        if notify { completion?(.init(items: [], wasCancelled: true), false) }
     }
 
     private func operationStarted(_ id: UUID) {

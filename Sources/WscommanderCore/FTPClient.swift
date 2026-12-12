@@ -178,6 +178,9 @@ public actor FTPClient: RemoteFileSystem {
         await acquireOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
+        // STOR has no exclusive, mode-bearing create. MLST "perm" describes allowed
+        // operations, not Unix permissions. Never send editor bytes under server defaults.
+        guard RemoteEditUpload.replacing == nil else { throw RemoteFileSystemError.permissionDenied(remotePath) }
         try await ensureConnected()
         let resolvedPath = Self.resolve(remotePath, relativeTo: profile.initialPath)
         let path = try Self.safeArgument(resolvedPath)
@@ -569,6 +572,11 @@ public actor FTPClient: RemoteFileSystem {
         try Task.checkCancellation()
         try await ensureConnected()
         let safePath = try Self.safeArgument(Self.resolve(remotePath, relativeTo: profile.initialPath))
+        return try await compareContents(safePath, equals: localURL)
+    }
+
+    private func compareContents(_ remotePath: String, equals localURL: URL) async throws -> Bool {
+        let safePath = remotePath
         let local = try LocalComparison(localURL)
         defer { local.close() }
         var dataTask: URLSessionStreamTask?

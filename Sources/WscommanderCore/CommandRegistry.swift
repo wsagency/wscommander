@@ -54,6 +54,7 @@ public enum CommandAvailability: Equatable, Sendable {
     case requiresPaneCapabilities(PaneCapabilities)
     case localPane
     case localSelection(minimumCount: Int)
+    case editableSelection
     case ubiquitousSelection(minimumCount: Int)
     case selection(minimumCount: Int)
     case localOtherPane
@@ -70,6 +71,10 @@ public enum CommandAvailability: Equatable, Sendable {
         case .localPane:
             let available = context.locationKind == .local
             return CommandAvailabilityResult(isAvailable: available, reasonCode: available ? nil : "pane.localRequired")
+        case .editableSelection:
+            if context.locationKind == .local { return CommandAvailability.localSelection(minimumCount: 1).evaluate(context) }
+            let available = context.locationKind == .remote && context.selectionCount == 1 && context.capabilities.contains(.write)
+            return CommandAvailabilityResult(isAvailable: available, reasonCode: available ? nil : "pane.capabilityUnavailable")
         case .localSelection(let minimumCount):
             let available = context.locationKind == .local && context.selectionCount >= minimumCount
             let reason = context.locationKind != .local ? "selection.localRequired" : "selection.required"
@@ -242,7 +247,7 @@ public enum BuiltInCommands {
                 tc: [key(.function(8), [.shift])],
                 mac: [key(.deleteBackward, [.option, .command])],
                 availability: .requiresPaneCapabilities([.delete])),
-        command("file.edit", "Edit Selected File", .file, fbar, menu: ["File"], tc: [key(.function(4))], availability: .localSelection(minimumCount: 1), functionBarIdentifier: "f4"),
+        command("file.edit", "Edit Selected File", .file, fbar, menu: ["File"], tc: [key(.function(4))], availability: .editableSelection, functionBarIdentifier: "f4"),
         command("file.forceEditAsText", "Force Edit as Text", .file, app, menu: ["File"], availability: .localSelection(minimumCount: 1)),
         command("file.newTextFile", "New Text File…", .file, [.menu, .palette], menu: ["File"],
                 tc: [key(.function(4), [.shift])], availability: .requiresPaneCapabilities([.create])),

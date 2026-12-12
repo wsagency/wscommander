@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var pendingRemoteProfileStoreError: String?
     private var didPresentRemoteProfileStoreError = false
     private let remoteSessions = RemotePaneSessionRegistry()
+    private lazy var remoteEdits = RemoteEditCoordinator(app: self)
     var remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     var operationPresenter = FileOperationPresenter()
@@ -402,11 +403,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             }
             return .terminateCancel
         }
+        guard remoteEdits.prepareToQuit() else {
+            cancelPendingUpdateRelaunch()
+            return .terminateCancel
+        }
         isTerminating = true
         functionKeyModeController?.applicationWillTerminate()
         operationPresenter.cancelOperationsForTermination(in: window) {
-            NestedArchiveCache.cleanupSession()
-            sender.reply(toApplicationShouldTerminate: true)
+            Task { @MainActor in
+                await self.remoteEdits.finishTermination()
+                NestedArchiveCache.cleanupSession()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
         }
         closeNetworkWindows()
         automationController?.stop()
@@ -1985,6 +1993,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc func editSelectedFile(_ sender: Any?) {
         let pane = activePane
         guard let request = beginFileOpen(in: pane) else { return }
+        if case .remote = request.location {
+            guard request.allowsExternal, pane.selectedEntries.count == 1, let entry = pane.selectedEntries.first,
+                  entry.kind == .file, pane.currentCapabilities.contains(.write) else {
+                pane.setStatus(String(localized: "Select one remote file in the pane to edit it."))
+                return
+            }
+            remoteEdits.open(entry, in: pane) { [weak self] in self?.isCurrentFileOpen(request) == true }
+            return
+        }
         guard let entry = pane.selectedEntries.first, !entry.isDirectory, case .local(let url) = entry.reference else {
             pane.setStatus(String(localized: "Edit is available only for local files."))
             return
