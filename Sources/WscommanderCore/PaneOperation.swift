@@ -187,6 +187,8 @@ public struct PaneUnconfirmedName: Sendable, Equatable {
 
 public enum PaneOperationOutcome: Sendable, Equatable {
     case completed, skipped, failed(String), cancelled, unsupported(String)
+    /// Remote editor readback matched, but the server could not confirm the saved version.
+    case uploadUnconfirmed
     /// A move that copied the item and kept its source, with the sentence that says why: the
     /// destination is a server that computes no digest of a file, so nothing shows that the
     /// upload is what is there. The copy is in place, and the operation goes on with its next item.

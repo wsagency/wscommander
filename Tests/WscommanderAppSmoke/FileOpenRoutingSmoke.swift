@@ -413,8 +413,10 @@ enum FileOpenRoutingSmoke {
         editor.textView.string = "second save"
         editor.saveDocument(nil)
         try wait("queued remote saves") {
-            (try? Data(contentsOf: remoteFile)) == Data("second save".utf8) && window.subtitle.contains("Uploaded")
+            (try? Data(contentsOf: remoteFile)) == Data("second save".utf8) && window.subtitle.contains("Upload unconfirmed")
         }
+        try check(app.operationPresenter.automationOperations.contains { $0.state == .failed("Upload unconfirmed") },
+                  "The Operations list reported a readback-only upload as completed.")
         try Data("other edits".utf8).write(to: remoteFile)
         editor.textView.string = "conflicting save"
         editor.saveDocument(nil)
@@ -436,13 +438,14 @@ enum FileOpenRoutingSmoke {
         }
         overwrite.performClick(nil)
         try wait("explicit remote overwrite") {
-            (try? Data(contentsOf: remoteFile)) == Data("conflicting save".utf8) && window.subtitle.contains("Uploaded")
+            (try? Data(contentsOf: remoteFile)) == Data("conflicting save".utf8) && window.subtitle.contains("Upload unconfirmed")
         }
-        try check(window.subtitle.contains("Remote backup at"), "Missing backup path for a server without digests.")
+        try check(!window.subtitle.contains("Uploaded") && window.subtitle.contains("Remote backup at"), "Missing backup path for a server without digests.")
         editor.close()
         try wait("remote staging cleanup") { !FileManager.default.fileExists(atPath: staging.path) }
         try wait("remote backup and local recovery notice") { mainWindow.attachedSheet != nil }
         guard let notice = mainWindow.attachedSheet?.contentView,
+              first(in: notice, matching: { (field: NSTextField) in field.stringValue == "Upload unconfirmed" }) != nil,
               let info = first(in: notice, matching: { (field: NSTextField) in field.stringValue.contains("Backups kept on the server") }),
               let localLine = info.stringValue.components(separatedBy: "\n").first,
               localLine.hasPrefix("Your local copy is at "), localLine.hasSuffix(".") else {

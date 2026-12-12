@@ -249,6 +249,8 @@ final class OperationPresentationCoordinator {
                 case .unsupported(let message):
                     let cleanedMessage = OperationResultLineFormatter.reasonWithoutRepeatedName(name, from: message)
                     return String.localizedStringWithFormat(String(localized: "%1$@ — Unsupported: %2$@"), name, cleanedMessage)
+                case .uploadUnconfirmed:
+                    return String(localized: "Upload unconfirmed")
                 case .copied(let message):
                     // The sentence names the item and says that its source was kept.
                     return message
@@ -257,7 +259,7 @@ final class OperationPresentationCoordinator {
             // A move that only copied is an issue the summary points out: the source is still there.
             let hasFailure = report.items.contains { item in
                 switch item.outcome {
-                case .failed, .unsupported, .copied: true
+                case .failed, .unsupported, .copied, .uploadUnconfirmed: true
                 default: false
                 }
             }

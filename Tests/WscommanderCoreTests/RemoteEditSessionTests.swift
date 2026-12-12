@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import WscommanderCore
@@ -186,6 +187,9 @@ private actor EditFileSystem: RemoteFileSystem {
     func allowReplacement() { replace = true }
     func failUploads() { fail = true }
     func canReplaceUploadedFile() -> Bool { replace }
+    func contentDigest(of path: String) -> RemoteContentDigest? {
+        RemoteContentDigest(algorithm: .sha256, bytes: Data(SHA256.hash(data: data)))
+    }
     func list(path: String) -> [RemoteEntry] {
         [.init(name: name, isDirectory: false, isSymlink: false, size: UInt64(data.count),
                modified: Date(timeIntervalSince1970: 123), permissions: nil)]
