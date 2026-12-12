@@ -146,6 +146,32 @@ final class ThirteenthReviewUploadPolicyTests: XCTestCase {
 
     // MARK: A move to a server (the stub)
 
+    func testAnalyticsCountsEveryUploadedArchiveChildOnceInEitherMoveOrder() async throws {
+        let first = try file("first.txt", Data("one".utf8))
+        let retained = try folder("retained")
+        try Data("abcd".utf8).write(to: retained.appendingPathComponent("a"))
+        try Data("efghij".utf8).write(to: retained.appendingPathComponent("b"))
+        for order in [["first.txt", "retained"], ["retained", "first.txt"]] {
+            let directory = try folder(UUID().uuidString)
+            let archive = directory.appendingPathComponent("items.zip")
+            _ = try ZipArchiveWriter.create(from: [first, retained], at: archive)
+            let server = MemoryServer(digests: true, missingDigest: "/retained/a")
+            let store = AnalyticsStore(url: directory.appendingPathComponent("analytics.json"))
+            let queue = PaneOperationQueue(executor: operations(server), analytics: store)
+            let sources = order.map { PaneEntryReference.archive(archiveURL: archive, path: $0) }
+            let operation = PaneOperation.move(sources, to: .remote(profileID: "r", path: "/"))
+            let id = await queue.enqueue(operation, id: UUID(), mayStart: { true })
+            await queue.waitUntilFinished(id)
+            let report = store.report(.all)
+            XCTAssertEqual(report[.jobs], 1)
+            XCTAssertEqual(report.routes["sftpWrite"]?.bytes, 13)
+            XCTAssertEqual(report.operations["copy"]?.bytes, 10)
+            XCTAssertEqual(report.operations["move"]?.bytes, 3)
+            XCTAssertEqual(report[.agentCopyBytes], 10)
+            XCTAssertEqual(report[.agentMoveBytes], 3)
+        }
+    }
+
     func testAnalyticsSplitMixedMoveByPublishedItemAndKeepOneJob() async throws {
         let first = try file("first.txt", Data("one".utf8))
         let second = try file("second.txt", Data("second".utf8))

@@ -273,6 +273,17 @@ final class AnalyticsStoreTests: XCTestCase {
 }
 
 extension AnalyticsStoreTests {
+    func testStorageRejectsUnrelatedRegularFile() throws {
+        let other = try AutomationFixture(self).root.appendingPathComponent("other.json")
+        let sentinel = Data("preserve".utf8)
+        try sentinel.write(to: other)
+        let file = AnalyticsFile(url: other)
+        XCTAssertThrowsError(try file.read())
+        XCTAssertThrowsError(try file.write(Data()))
+        XCTAssertThrowsError(try file.reset())
+        XCTAssertEqual(try Data(contentsOf: other), sentinel)
+    }
+
     func testPersistenceRefusesSymlinkedDirectoryAndUnexpectedFileTypes() throws {
         let fixture = try AutomationFixture(self)
         let fm = FileManager.default

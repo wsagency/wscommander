@@ -9,6 +9,7 @@ struct AnalyticsFile {
     private func withDirectory<T>(create: Bool, _ body: (Int32, String) throws -> T) throws -> T? {
         var components = url.pathComponents
         guard url.isFileURL, components.first == "/", components.count >= 3,
+              components.last == "analytics.json",
               components.allSatisfy({ !$0.utf8.contains(0) && $0 != ".." && $0 != "." }) else {
             throw POSIXError(.EINVAL)
         }

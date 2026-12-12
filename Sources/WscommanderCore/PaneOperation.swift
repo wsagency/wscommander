@@ -712,7 +712,7 @@ public struct PaneFileOperations: Sendable {
                         results.append(.init(source: source, destination: nil, outcome: .skipped))
                     } else if case .move = operation.kind, let kept = target.sourceKept {
                         // The move only copied: the source stays, and the item says so.
-                        TransferMeasurement.current?.retainedSource(bytes: itemProgress?.coveredBytes ?? reporter.itemBytes)
+                        TransferMeasurement.current?.retainedSource(bytes: target.publishedBytes ?? itemProgress?.coveredBytes ?? reporter.itemBytes)
                         results.append(.init(source: source, destination: target.reference, outcome: .copied(kept)))
                     } else {
                         if case .move = operation.kind, !target.sourceHandled, target.fullyTransferred {
@@ -731,7 +731,7 @@ public struct PaneFileOperations: Sendable {
                         results.append(.init(source: source, destination: target.reference, outcome: .completed))
                     }
                     if let byteProgress { byteProgress.completeItem() }
-                    else { progress(reporter.completed(index: index + 1, path: label(source))) }
+                    else { progress(reporter.completed(index: index + 1, path: label(source), publishedBytes: target.publishedBytes)) }
                 }
             }
         } catch is CancellationError {
@@ -1281,6 +1281,8 @@ public struct PaneFileOperations: Sendable {
         /// Set for a move that only copied, with the sentence that says why the source is
         /// kept (`uploadedCopyKeepsSource`). Nothing is removed then.
         var sourceKept: String?
+        /// Logical bytes actually published when staging and multiple uploads share one item.
+        var publishedBytes: Int64?
         /// Present only after a rewrite, even if its committed version could not be read back.
         var archiveRewrite: ArchiveRewrite?
     }
@@ -1492,7 +1494,8 @@ public struct PaneFileOperations: Sendable {
                 return CopyResult(reference: .remote(profileID: id, path: uploaded.path),
                                   skipped: uploaded.completed == 0 && uploaded.skipped > 0, fullyTransferred: uploaded.skipped == 0,
                                   removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) },
-                                  sourceKept: uploaded.unverified ? Self.copiedOnly(name) : nil)
+                                  sourceKept: uploaded.unverified ? Self.copiedOnly(name) : nil,
+                                  publishedBytes: uploaded.publishedBytes)
             }
         case (.local(let sourceURL), .archive(let archiveURL, let innerPath)):
             return try await addToArchive(
@@ -2171,10 +2174,11 @@ private extension PaneFileOperations {
                     settings: OperationSettings, createRoot: Bool = true, forMove: Bool = false,
                     reserving batchNames: Set<String>,
                     conflict: @escaping ConflictResolver,
-                    progress: @escaping @Sendable (UInt64) -> Void) async throws -> (completed: Int, skipped: Int, unverified: Bool, path: String) {
+                    progress: @escaping @Sendable (UInt64) -> Void) async throws -> (completed: Int, skipped: Int, unverified: Bool, path: String, publishedBytes: Int64) {
         let fs = try await remoteFileSystem(profileID)
         var completed = 0, skipped = 0, unverified = false
         var publishedRoot = destination
+        var publishedBytes: Int64 = 0
         func upload(_ item: URL, to remotePath: String, isRoot: Bool, reserving names: Set<String>) async throws {
             try Task.checkCancellation()
             try OperationAuthority.current?.requireFileChanges()
@@ -2202,6 +2206,7 @@ private extension PaneFileOperations {
                 try await fs.upload(from: item, to: path, conflict: policy) { progress($0.bytesTransferred) }
             }
             guard uploaded.outcome == .completed else { skipped += 1; return }
+            publishedBytes = FileOperationProgress.addingBytes(publishedBytes, max(0, info.st_size))
             if isRoot { publishedRoot = uploaded.path }
             if settings.verifyCopiesWithChecksum, !(try await localFileMatchesRemote(item, path: uploaded.path, fileSystem: fs)) {
                 throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote extraction.", bundle: .main, comment: "Pane operation error."))
@@ -2214,7 +2219,7 @@ private extension PaneFileOperations {
             completed += 1
         }
         try await upload(root, to: destination, isRoot: true, reserving: batchNames)
-        return (completed, skipped, unverified, publishedRoot)
+        return (completed, skipped, unverified, publishedRoot, publishedBytes)
     }
 }
 /// Answers the conflicts of one operation: with its policy, with what the user answered for
@@ -2328,6 +2333,8 @@ private final class PaneOperationProgressReporter: @unchecked Sendable {
     private let totalItems: Int
     private let deliver: @Sendable (FileOperationProgress) -> Void
     private var bytesCopied: Int64 = 0
+    private var completedPayload: Int64 = 0
+    private var previousBytes: Int64 = 0
     private var lastItem = -1
     private var lastTransferBytes: UInt64 = 0
     var itemBytes: Int64 { lock.withLock { Int64(clamping: lastTransferBytes) } }
@@ -2338,13 +2345,21 @@ private final class PaneOperationProgressReporter: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if lastItem != index { lastItem = index; lastTransferBytes = 0 }
         let delta = value >= lastTransferBytes ? value - lastTransferBytes : value
-        bytesCopied += Int64(clamping: delta); lastTransferBytes = value
-        return FileOperationProgress(completedItems: index, totalItems: totalItems, currentPath: path, bytesCopied: bytesCopied)
+        bytesCopied = FileOperationProgress.addingBytes(bytesCopied, Int64(clamping: delta))
+        lastTransferBytes = value
+        return snapshot(index: index, path: path)
     }
-    func completed(index: Int, path: String) -> FileOperationProgress {
+    func completed(index: Int, path: String, publishedBytes: Int64? = nil) -> FileOperationProgress {
         lock.lock(); defer { lock.unlock() }
+        // Keep transfer activity for speed estimates, but count the extracted payload only once.
+        completedPayload = FileOperationProgress.addingBytes(completedPayload, publishedBytes ?? (bytesCopied - previousBytes))
+        previousBytes = bytesCopied
         lastItem = index; lastTransferBytes = 0
-        return FileOperationProgress(completedItems: index, totalItems: totalItems, currentPath: path, bytesCopied: bytesCopied)
+        return snapshot(index: index, path: path)
+    }
+    private func snapshot(index: Int, path: String) -> FileOperationProgress {
+        FileOperationProgress(completedItems: index, totalItems: totalItems, currentPath: path, bytesCopied: bytesCopied,
+                              completedBytes: FileOperationProgress.addingBytes(completedPayload, bytesCopied - previousBytes))
     }
 }
 
