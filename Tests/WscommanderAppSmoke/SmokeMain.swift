@@ -357,7 +357,7 @@ enum WscommanderAppSmoke {
                 try runPaneContextMenuSmoke(appDelegate: appDelegate, home: home)
                 print("SMOKE PHASE PASS: context-menu (row, marked-selection, folder, mixed-selection, empty-area, Brief, Copy Path, Open With)")
             }
-            if smoke.succeeded, requestedPhase == nil || requestedPhase == .paneStatus {
+            if smoke.succeeded, requestedPhase == .paneStatus {
                 try runGitPaneSmoke(home: home, app: appDelegate)
             }
             if requestedPhase != .deleteNoTrash {
@@ -7003,6 +7003,13 @@ private final class AppKitSmoke {
         let cancelSource = targetPath.appendingPathComponent("cancel-conflict.txt")
         let cancelDestination = leftPath.appendingPathComponent("cancel-conflict.txt")
         if !didCreateCancelConflict {
+            // The termination conflict below permanently disables F3/F4.
+            // Exercise Git Review while the app still accepts file opens.
+            if requestedPhase == nil {
+                let home = targetPath.deletingLastPathComponent().deletingLastPathComponent()
+                do { try runGitPaneSmoke(home: home, app: appDelegate) }
+                catch { fail(error.localizedDescription, timer: timer); return }
+            }
             do {
                 try Data("source remains".utf8).write(to: cancelSource)
                 try Data("destination remains".utf8).write(to: cancelDestination)
