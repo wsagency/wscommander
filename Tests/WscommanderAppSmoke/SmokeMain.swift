@@ -3906,7 +3906,16 @@ private final class AppKitSmoke {
         try await wait("the connected-client indicator") {
             window.subtitle.contains("api-smoke") && controller.clients.contains { $0.name == "api-smoke" }
         }
-        print("SMOKE ASSERT PASS: connected client is shown in the main window: \(window.subtitle)")
+        let hud = controller.hud
+        try await wait("the live automation status bar") {
+            hud.activity.window === window && hud.activity.title.contains("api-smoke") && !hud.bar.isHidden
+        }
+        hud.activity.performClick(nil)
+        try await wait("the live automation audit popover") {
+            hud.popover.isShown && (findSmokeView("automation-hud-audit", in: hud.inspector.view) as? NSTableView)?.numberOfRows == 1
+        }
+        hud.popover.close()
+        print("SMOKE ASSERT PASS: the HUD and its live audit popover show the connected client")
 
         // 3. State, navigation (including a failed one), listing, and selection.
         let state = try await value("app.state")
@@ -3955,6 +3964,17 @@ private final class AppKitSmoke {
 
         // 5. A copy goes through the operation queue and is visible in the Operations window.
         try setAutomation { $0.allowMutations = true }
+        hud.pause.performClick(nil)
+        try await refusal("operation.copy", ["sources": [local(marker)], "destination": local(targetPath)], .permissionDenied)
+        let pausedState = try await value("app.state")
+        guard controller.writesPaused, pausedState["permissions"]?["mutations"] == false,
+              appDelegate.settingsCoordinator.settings.automation.allowMutations,
+              appDelegate.operationPresenter.automationOperations.count == rowsBefore else {
+            throw smokeFailure("Pausing writes failed to preserve settings, reads or queue isolation.")
+        }
+        hud.pause.performClick(nil)
+        guard !controller.writesPaused else { throw smokeFailure("The HUD did not resume new writes.") }
+        print("SMOKE ASSERT PASS: the HUD blocks writes, permits reads and resumes without changing settings")
         // command.run is an allow-list of commands that cannot change files. Everything that
         // can stays with the user, also with "Allow file changes" on: the transfer commands,
         // every utility, attributes, links, sync, duplicates, and the clipboard.
@@ -4480,6 +4500,22 @@ private final class AppKitSmoke {
               auditURL.path.hasPrefix(ownedHome + "/") else {
             throw smokeFailure("The audit log is missing calls or its file is not owner-only inside the smoke home.")
         }
+        let otherClient = try AutomationSocketClient(socketURL: socketURL)
+        try await wait("both clients to connect") { controller.clients.count == 2 }
+        hud.stop.performClick(nil)
+        guard controller.sessionsStopped, !controller.isListening, controller.clients.isEmpty, !hud.bar.isHidden,
+              !FileManager.default.fileExists(atPath: socketURL.path), (try? AutomationSocketClient(socketURL: socketURL)) == nil,
+              (try? await call("app.state")) == nil,
+              (try? await Task.detached { try otherClient.call("app.state", timeout: 2) }.value) == nil else {
+            throw smokeFailure("Stop left a connection or endpoint available.")
+        }
+        try setAutomation { $0.allowMutations = false }
+        guard !controller.isListening else { throw smokeFailure("A permission change restarted the stopped endpoint.") }
+        hud.stop.performClick(nil)
+        let fresh = try AutomationSocketClient(socketURL: socketURL)
+        guard case .success(let restartedState) = try await Task.detached(operation: { try fresh.call("api.hello", timeout: 2) }).value,
+              restartedState["permissions"]?["mutations"] == false else { throw smokeFailure("Restart did not honor current settings.") }
+        print("SMOKE ASSERT PASS: Stop closed both clients and blocked reconnects until explicit restart")
         try setAutomation { $0.enabled = false }
         try await wait("the endpoint to stop") {
             !controller.isListening && !FileManager.default.fileExists(atPath: socketURL.path) && window.subtitle.isEmpty
@@ -14240,6 +14276,20 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     var auditWindows = controllers.compactMap(\.window) + [treeWindow, commandLineWindow, userBarWindow, mainWindow]
     if let operationsWindow { auditWindows.append(operationsWindow) }
     if let sheet = userBarWindow.attachedSheet { auditWindows.append(sheet) }
+    // Give the actual popover content an audit host and exercise the status controls
+    // without enabling the API or accepting any connections for the audit.
+    let inspector = AutomationInspector()
+    let inspectorWindow = NSWindow(contentViewController: inspector)
+    inspectorWindow.title = String(localized: "Automation activity")
+    inspectorWindow.isReleasedWhenClosed = false
+    inspectorWindow.makeKeyAndOrderFront(nil)
+    inspectorWindow.initialFirstResponder = findSmokeView("automation-hud-audit", in: inspector.view)
+    auditWindows.append(inspectorWindow)
+    let hud = appDelegate.automationController?.hud
+    hud?.refresh(clients: ["AX"], recent: nil, active: [], entries: [])
+    hud?.pause.isEnabled = true
+    mainWindow.recalculateKeyViewLoop()
+    defer { appDelegate.automationController?.refreshActivity() }
     var violationLines: [String] = []
     if let renameWindow = controllers[4].window, let content = renameWindow.contentView,
        let counterField = findSmokeView("batch-rename-counter-width", in: content) as? NSTextField,

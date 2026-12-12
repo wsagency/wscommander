@@ -211,6 +211,7 @@ public final class AutomationSearchSessions: @unchecked Sendable {
     public static let maximumVisitedEntries = 1_000_000
     private let lock = NSLock()
     private var sessions: [UUID: Session] = [:]
+    private var isShutdown = false
     private let maximumVisited: Int
 
     public init(maximumVisitedEntries: Int = AutomationSearchSessions.maximumVisitedEntries) {
@@ -221,6 +222,7 @@ public final class AutomationSearchSessions: @unchecked Sendable {
                       startedBy owner: ObjectIdentifier? = nil) throws -> UUID {
         lock.lock()
         defer { lock.unlock() }
+        guard !isShutdown else { throw CancellationError() }
         guard sessions.values.filter({ $0.state == "running" }).count < Self.maximumRunning else {
             throw AutomationError(.busy, "Too many searches are running; stop one or wait for it to finish.")
         }
@@ -310,6 +312,15 @@ public final class AutomationSearchSessions: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Close admission under the same lock as start. A request still awaiting pane
+    /// state cannot leave an orphaned search behind after the listener stops.
+    func shutdown() {
+        lock.withLock {
+            isShutdown = true
+            sessions.values.forEach { $0.task?.cancel() }
+        }
+    }
+
     /// Searches that have not ended or been stopped.
     var activeCount: Int {
         lock.lock()
@@ -335,10 +346,11 @@ public struct AutomationAuditEntry: Sendable, Equatable, Identifiable {
     public let tier: String
     public let target: String
     public let outcome: String
+    public let durationMS: Int
 
     public var json: JSONValue {
         ["time": .date(date), "client": .string(client), "pid": .int(Int64(processID)), "method": .string(method),
-         "tier": .string(tier), "target": .string(target), "outcome": .string(outcome)]
+         "tier": .string(tier), "target": .string(target), "outcome": .string(outcome), "durationMS": .int(Int64(durationMS))]
     }
 }
 
@@ -346,6 +358,8 @@ public struct AutomationAuditEntry: Sendable, Equatable, Identifiable {
 public final class AutomationAuditLog: @unchecked Sendable {
     public static let maximumFileBytes = 1_048_576
     private let lock = NSLock()
+    // Serialize disk changes, but never make a UI snapshot wait for the filesystem.
+    private let writer = NSLock()
     private var recent: [AutomationAuditEntry] = []
     private var checkedRotatedLog = false
     private let capacity: Int
@@ -364,21 +378,25 @@ public final class AutomationAuditLog: @unchecked Sendable {
         return recent
     }
 
-    public func record(client: String, processID: Int32, method: String, tier: String, target: String, outcome: String) {
+    public func record(client: String, processID: Int32, method: String, tier: String, target: String, outcome: String, durationMS: Int = 0) {
         let entry = AutomationAuditEntry(id: UUID(), date: Date(), client: client, processID: processID,
-                                         method: method, tier: tier, target: target, outcome: outcome)
+                                         method: method, tier: tier, target: target, outcome: outcome, durationMS: durationMS)
+        writer.lock()
         lock.lock()
         recent.append(entry)
         if recent.count > capacity { recent.removeFirst(recent.count - capacity) }
-        if let fileURL { append(entry, to: fileURL) }
         lock.unlock()
+        if let fileURL { append(entry, to: fileURL) }
+        writer.unlock()
         onChange?()
     }
 
     /// Empties the log and removes its two files (the log and its rotated predecessor).
     public func clear() {
+        writer.lock()
         lock.lock()
         recent.removeAll()
+        lock.unlock()
         if let fileURL {
             for path in [fileURL.path, fileURL.appendingPathExtension("1").path] {
                 var info = stat()
@@ -386,7 +404,7 @@ public final class AutomationAuditLog: @unchecked Sendable {
                 if lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG { unlink(path) }
             }
         }
-        lock.unlock()
+        writer.unlock()
         onChange?()
     }
 
@@ -428,11 +446,18 @@ public final class AutomationAuditLog: @unchecked Sendable {
         line.withUnsafeBytes { _ = write(descriptor, $0.baseAddress, $0.count) }
     }
 
-    /// A short description of what a request addresses: paths and identifiers, never file contents.
+    static func singleLine(_ text: String, limit: Int) -> String {
+        let scalars = text.unicodeScalars.prefix(limit).filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+        }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    /// Keep a bounded, single-line allowlist even for refused requests with unvalidated parameters.
     public static func target(of params: JSONValue) -> String {
-        func describe(_ value: JSONValue) -> String? {
+        func describe(_ value: JSONValue, allowArray: Bool = true) -> String? {
             switch value {
-            case .string(let text): return String(text.prefix(200))
+            case .string(let text): return singleLine(text, limit: 200)
             case .int(let number): return String(number)
             case .bool(let flag): return String(flag)
             case .object(let members):
@@ -441,15 +466,20 @@ public final class AutomationAuditLog: @unchecked Sendable {
                 if let profile = members["profile"]?.stringValue { return "remote:\(profile):\(path)" }
                 return path
             case .array(let elements):
-                let shown = elements.prefix(3).compactMap(describe).joined(separator: ", ")
+                guard allowArray else { return nil }
+                let shown = elements.prefix(3).compactMap { describe($0, allowArray: false) }.joined(separator: ", ")
                 return elements.count > 3 ? "\(shown) (+\(elements.count - 3) more)" : shown
             case .null, .double: return nil
             }
         }
         guard case .object(let members) = params else { return "" }
-        let skipped: Set<String> = ["content", "offset", "limit", "maxBytes", "timeoutMs", "client"]
-        return members.keys.sorted().filter { !skipped.contains($0) }.compactMap { key in
-            describe(members[key]!).map { "\(key)=\($0)" }
+        let keys = ["action", "algorithm", "archives", "destination", "id", "left", "location", "name", "names",
+                    "newName", "onConflict", "operationId", "pane", "parent", "path", "paths", "right", "roots",
+                    "searchId", "select", "sources"]
+        let summary = keys.compactMap { key -> String? in
+            guard let value = members[key], let detail = describe(value) else { return nil }
+            return "\(key)=\(detail)"
         }.joined(separator: " ")
+        return singleLine(summary, limit: 512)
     }
 }

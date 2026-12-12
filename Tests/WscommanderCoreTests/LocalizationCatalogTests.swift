@@ -136,7 +136,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommanderUtilityMenus.swift", "HotlistControllers.swift", "NetworkConnectionWindowController.swift",
             "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift", "CommandLineBarViewController.swift",
             "UserCommandBarViewController.swift", "ExternalOpenHandling.swift", "TextEditorWindowController.swift",
-            "AutomationSettingsViewController.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "UpdateWindowController.swift", "WorkspaceTheme.swift", "FontPickerControl.swift", "HelpWindowController.swift"
+            "AutomationSettingsViewController.swift", "AutomationHUD.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "UpdateWindowController.swift", "WorkspaceTheme.swift", "FontPickerControl.swift", "HelpWindowController.swift"
         ]
         let patterns = [
             #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
@@ -240,7 +240,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "BatchRenameWindowController.swift", "CommanderUtilityMenus.swift", "HotlistControllers.swift",
             "NetworkConnectionWindowController.swift", "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift",
             "CommandLineBarViewController.swift", "UserCommandBarViewController.swift", "ExternalOpenHandling.swift",
-            "AutomationController.swift", "AutomationSettingsViewController.swift",
+            "AutomationController.swift", "AutomationSettingsViewController.swift", "AutomationHUD.swift",
             "AppDelegate.swift", "PaneViewController.swift", "FileOperationPresenter.swift", "CommanderWorkspaceViewController.swift",
             "ApplicationCommandRegistrar.swift", "ConnectionCommandRegistrar.swift", "FileOperationCommandRegistrar.swift",
             "PaneCommandRegistrar.swift", "UtilityCommandRegistrar.swift", "ViewCommandRegistrar.swift",

@@ -22,6 +22,12 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \
   | nc -U "$HOME/Library/Application Support/Wscommander/ipc/api.sock"
 ```
 
+## Live session controls
+
+**Pause writes** makes both permissions in `api.hello` and `app.state` false. Reads and navigation stay available. Mutating requests fail with `permissionDenied`, including requests that were waiting when you paused and requests received during a pause. **Resume writes** applies your current settings to new calls only. **Stop automation** additionally disconnects every client and removes the socket until you choose **Restart automation**. Both controls use the same withdrawal rules as turning off file changes. They reset when you turn off the API or quit.
+
+**Automation activity** shows the running requests and up to 100 recent calls from the in-memory audit log. The owner-only JSONL records include `durationMS` for the request, measured from dispatch to its result. A refusal before dispatch records zero. A successful response may represent an operation still waiting for confirmation or execution. Use `operation.status` for its outcome.
+
 ## Types
 
 **TypedPath** names a location or an entry. `type` selects the other keys; unknown keys are rejected.

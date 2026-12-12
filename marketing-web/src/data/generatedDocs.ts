@@ -763,6 +763,27 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         "codeLanguage": "bash"
       },
       {
+        "heading": "Monitor and stop automation",
+        "anchor": "monitor-and-stop-automation",
+        "body": "Click Automation activity at the bottom of the main window to see running requests and the last 100 calls from this app session. The bar stays visible for 15 seconds after the last client disconnects. Check Operations for the outcome of queued file changes.",
+        "bodyHtml": "Click <strong>Automation activity</strong> at the bottom of the main window to see running requests and the last 100 calls from this app session. The bar stays visible for 15 seconds after the last client disconnects. Check <strong>Operations</strong> for the outcome of queued file changes.",
+        "bullets": [
+          "Click Pause writes to block file changes from all clients. Reading and navigation remain available. Resume writes applies only to new requests.",
+          "Click Stop automation to disconnect all clients and close the socket. Restart automation reopens it using your current permissions. These controls last until you quit or turn off the API in Settings > Automation.",
+          "Both actions withdraw queued automation work. A running operation stops before its next change and may finish the file it is writing. Files already changed stay changed.",
+          "To require confirmation for Trash and deletion and refuse unattended overwrites, leave Allow destructive operations without confirmation off in Settings > Automation."
+        ],
+        "bulletsHtml": [
+          "Click <strong>Pause writes</strong> to block file changes from all clients. Reading and navigation remain available. <strong>Resume writes</strong> applies only to new requests.",
+          "Click <strong>Stop automation</strong> to disconnect all clients and close the socket. <strong>Restart automation</strong> reopens it using your current permissions. These controls last until you quit or turn off the API in <strong>Settings &gt; Automation</strong>.",
+          "Both actions withdraw queued automation work. A running operation stops before its next change and may finish the file it is writing. Files already changed stay changed.",
+          "To require confirmation for Trash and deletion and refuse unattended overwrites, leave <strong>Allow destructive operations without confirmation</strong> off in <strong>Settings &gt; Automation</strong>."
+        ],
+        "callouts": [],
+        "code": null,
+        "codeLanguage": null
+      },
+      {
         "heading": "Install Agent Guard rules",
         "anchor": "install-agent-guard-rules",
         "body": "Run wsc guard to install rules that make AI coding assistants send deletions, copies, moves, archive operations, and bulk transfers through the WS Commander MCP tools instead of shell commands such as rm, mv, or rsync.",
@@ -780,7 +801,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         "codeLanguage": "bash"
       }
     ],
-    "plainText": "Connect an AI agent to the local MCP server\nWS Commander includes a command-line launcher, wsc, and a 30-tool Model Context Protocol server that you start with wsc mcp. Before an agent can connect, turn on Enable local automation API (read and navigate) in Settings > Automation; all three permission switches there are off by default.\n- The server communicates only over the Unix domain socket ~/Library/Application Support/Wscommander/ipc/api.sock, which has mode 0600 inside a 0700 folder. It opens no TCP listeners.\n- Even when you allow file changes, protected root paths, remote changes, shell escapes, and unattended destructive operations stay blocked or wait for you to confirm them in a sheet.\nln -sf \"/Applications/WS Commander.app/Contents/Resources/bin/wsc\" /usr/local/bin/wsc\nclaude mcp add --transport stdio --scope user ws-commander -- \\\n  \"/Applications/WS Commander.app/Contents/Resources/bin/wsc\" mcp\n\nInstall Agent Guard rules\nRun wsc guard to install rules that make AI coding assistants send deletions, copies, moves, archive operations, and bulk transfers through the WS Commander MCP tools instead of shell commands such as rm, mv, or rsync.\nTip: Add --dry-run to preview the changes before anything is written.\nwsc guard install claude-code --dry-run\nwsc guard install codex --dry-run"
+    "plainText": "Connect an AI agent to the local MCP server\nWS Commander includes a command-line launcher, wsc, and a 30-tool Model Context Protocol server that you start with wsc mcp. Before an agent can connect, turn on Enable local automation API (read and navigate) in Settings > Automation; all three permission switches there are off by default.\n- The server communicates only over the Unix domain socket ~/Library/Application Support/Wscommander/ipc/api.sock, which has mode 0600 inside a 0700 folder. It opens no TCP listeners.\n- Even when you allow file changes, protected root paths, remote changes, shell escapes, and unattended destructive operations stay blocked or wait for you to confirm them in a sheet.\nln -sf \"/Applications/WS Commander.app/Contents/Resources/bin/wsc\" /usr/local/bin/wsc\nclaude mcp add --transport stdio --scope user ws-commander -- \\\n  \"/Applications/WS Commander.app/Contents/Resources/bin/wsc\" mcp\n\nMonitor and stop automation\nClick Automation activity at the bottom of the main window to see running requests and the last 100 calls from this app session. The bar stays visible for 15 seconds after the last client disconnects. Check Operations for the outcome of queued file changes.\n- Click Pause writes to block file changes from all clients. Reading and navigation remain available. Resume writes applies only to new requests.\n- Click Stop automation to disconnect all clients and close the socket. Restart automation reopens it using your current permissions. These controls last until you quit or turn off the API in Settings > Automation.\n- Both actions withdraw queued automation work. A running operation stops before its next change and may finish the file it is writing. Files already changed stay changed.\n- To require confirmation for Trash and deletion and refuse unattended overwrites, leave Allow destructive operations without confirmation off in Settings > Automation.\n\nInstall Agent Guard rules\nRun wsc guard to install rules that make AI coding assistants send deletions, copies, moves, archive operations, and bulk transfers through the WS Commander MCP tools instead of shell commands such as rm, mv, or rsync.\nTip: Add --dry-run to preview the changes before anything is written.\nwsc guard install claude-code --dry-run\nwsc guard install codex --dry-run"
   },
   {
     "id": "keyboard-shortcuts",

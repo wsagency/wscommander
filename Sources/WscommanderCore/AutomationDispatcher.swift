@@ -130,7 +130,7 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
 
     func identify(as newName: String) {
         // The name is shown to the user: keep it to one printable line.
-        let cleaned = String(newName.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7f }.prefix(80).map(Character.init))
+        let cleaned = AutomationAuditLog.singleLine(newName, limit: 80)
         guard !cleaned.isEmpty else { return }
         lock.lock()
         name = cleaned
@@ -169,11 +169,12 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
                 admission = .busy
             } else {
                 admission = .started
+                let access = dispatcher.captureAccess()
                 tasks[id] = Task { [self] in
                     let outcome: Result<JSONValue, AutomationError>
                     do {
                         try await gate.waitForTurn(connection)
-                        outcome = await dispatcher.perform(request, session: self)
+                        outcome = await dispatcher.perform(request, session: self, access: access)
                         gate.leave(connection, ran: true)
                     } catch {
                         gate.leave(connection, ran: false)
@@ -240,7 +241,16 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
 /// view and queue work is delegated to the host.
 public final class AutomationDispatcher: @unchecked Sendable {
     private let host: any AutomationHost
-    private let permissions: @Sendable () -> AutomationPermissions
+    private let settings: @Sendable () -> AutomationPermissions
+    private let activity = AutomationActivity()
+    public var activeRequests: [AutomationActiveRequest] { activity.active }
+    public func setWritesPaused(_ paused: Bool) { activity.setPaused(paused) }
+
+    fileprivate func captureAccess() -> @Sendable () -> AutomationPermissions { activity.capture(settings) }
+
+    @TaskLocal private static var requestAccess: (@Sendable () -> AutomationPermissions)?
+    private var permissions: @Sendable () -> AutomationPermissions { Self.requestAccess ?? captureAccess() }
+
     private let auditLog: AutomationAuditLog?
     let searches = AutomationSearchSessions()
     public let ledger = AutomationOperationLedger()
@@ -250,19 +260,22 @@ public final class AutomationDispatcher: @unchecked Sendable {
     public init(host: any AutomationHost, permissions: @escaping @Sendable () -> AutomationPermissions,
                 auditLog: AutomationAuditLog? = nil, homeDirectory: String = NSHomeDirectory()) {
         self.host = host
-        self.permissions = permissions
+        self.settings = permissions
         self.auditLog = auditLog
         protectedLocations = ProtectedLocations(homeDirectory: homeDirectory)
     }
 
     /// Stops background work started for clients.
-    public func shutdown() { searches.stopAll() }
+    public func shutdown() { activity.stop(); searches.shutdown() }
 
     func connectionClosed(_ session: AutomationSession) { searches.stopAll(startedBy: ObjectIdentifier(session)) }
 
-    func audit(session: AutomationSession, method: String, tier: String, params: JSONValue, outcome: String) {
-        auditLog?.record(client: session.clientLabel, processID: session.processID, method: method, tier: tier,
-                         target: AutomationAuditLog.target(of: params), outcome: outcome)
+    func audit(session: AutomationSession, method: String, tier: String, params: JSONValue, outcome: String, durationMS: Int = 0) {
+        // Do not display unrecognized method names or fields from an unvalidated request.
+        let name = AutomationMethod.named(method)?.rawValue ?? "(invalid)"
+        let safeParams: JSONValue = tier.isEmpty || outcome == AutomationErrorCode.invalidParams.rawValue ? .null : params
+        auditLog?.record(client: session.clientLabel, processID: session.processID, method: name, tier: tier,
+                         target: AutomationAuditLog.target(of: safeParams), outcome: outcome, durationMS: durationMS)
     }
 
     /// Whether the request a piece of code works for was cancelled. `Task.isCancelled` answers
@@ -278,9 +291,16 @@ public final class AutomationDispatcher: @unchecked Sendable {
     @TaskLocal private static var requestCancellation: RequestCancellation?
 
     public func perform(_ request: AutomationRequest, session: AutomationSession) async -> Result<JSONValue, AutomationError> {
+        await perform(request, session: session, access: captureAccess())
+    }
+
+    fileprivate func perform(_ request: AutomationRequest, session: AutomationSession,
+                             access: @escaping @Sendable () -> AutomationPermissions) async -> Result<JSONValue, AutomationError> {
         let cancellation = RequestCancellation()
         return await withTaskCancellationHandler {
-            await Self.$requestCancellation.withValue(cancellation) { await performTracked(request, session: session) }
+            await Self.$requestAccess.withValue(access) {
+                await Self.$requestCancellation.withValue(cancellation) { await performTracked(request, session: session) }
+            }
         } onCancel: {
             cancellation.cancel()
         }
@@ -291,13 +311,16 @@ public final class AutomationDispatcher: @unchecked Sendable {
             audit(session: session, method: request.method, tier: "", params: .null, outcome: AutomationErrorCode.methodNotFound.rawValue)
             return .failure(AutomationError(.methodNotFound, "Unknown method: \(request.method)"))
         }
+        let active = AutomationActiveRequest(client: session.clientLabel, method: method, started: .now)
+        activity.begin(active)
         var tier = method.descriptor.tier.rawValue
         let outcome: Result<JSONValue, AutomationError>
         do {
+            guard !activity.isStopped else { throw CancellationError() }
             try AutomationSchemaValidator.validate(request.params, against: method.descriptor.schema)
             if method.descriptor.tier == .mutating, !permissions().mutations {
                 throw AutomationError(.permissionDenied,
-                    "\(method.rawValue) changes files. The user has not enabled \"Allow file changes\" in WS Commander Settings > Automation.")
+                    "\(method.rawValue) changes files. This request requires \"Allow file changes\" in Settings > Automation and uninterrupted write access.")
             }
             try Task.checkCancellation()
             outcome = .success(try await run(method, Parameters(request.params), session: session, tier: &tier))
@@ -309,7 +332,10 @@ public final class AutomationDispatcher: @unchecked Sendable {
         case .success: result = "ok"
         case .failure(let error): result = error.code.rawValue
         }
-        audit(session: session, method: method.rawValue, tier: tier, params: request.params, outcome: result)
+        activity.end(active.id)
+        let elapsed = active.started.duration(to: .now).components
+        let durationMS = Int(elapsed.seconds) * 1000 + Int(elapsed.attoseconds / 1_000_000_000_000_000)
+        audit(session: session, method: method.rawValue, tier: tier, params: request.params, outcome: result, durationMS: durationMS)
         return outcome
     }
 
@@ -488,13 +514,14 @@ public final class AutomationDispatcher: @unchecked Sendable {
                                unattendedDestructive: Bool = false) -> AutomationAuthorization {
         let permissions = self.permissions
         let cancellation = Self.requestCancellation
+        let activity = self.activity
         return {
-            guard session.isOpen, !Task.isCancelled, cancellation?.isCancelled != true else { throw CancellationError() }
+            guard !activity.isStopped, session.isOpen, !Task.isCancelled, cancellation?.isCancelled != true else { throw CancellationError() }
             guard mutations else { return }
             let current = permissions()
             guard current.mutations else {
                 throw AutomationError(.permissionDenied,
-                    "\(method) changes files. The user has not enabled \"Allow file changes\" in WS Commander Settings > Automation.")
+                    "\(method) changes files. This request requires \"Allow file changes\" in Settings > Automation and uninterrupted write access.")
             }
             guard !unattendedDestructive || current.unattendedDestructive else {
                 throw AutomationError(.destructiveNotAllowed,

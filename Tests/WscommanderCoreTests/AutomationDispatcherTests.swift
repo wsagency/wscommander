@@ -1007,6 +1007,91 @@ final class AutomationDispatcherTests: XCTestCase {
         XCTAssertEqual(AutomationAuditLog.target(of: ["names": ["a", "b", "c", "d", "e"]]), "names=a, b, c (+2 more)")
     }
 
+    func testPauseRevokesInFlightAndConfirmedWritesAcrossResume() async throws {
+        let copy: JSONValue = ["sources": [local(fixture.file)], "destination": local(fixture.right)]
+        _ = await call(.operationCopy, copy)
+        _ = await call(.operationTrash, ["paths": [local(fixture.file)]])
+        let queued = try XCTUnwrap(host.submissions.first?.events)
+        let confirmation = try XCTUnwrap(host.submissions.last?.events)
+        let gate = DispatchSemaphore(value: 0)
+        host.gates["submit"] = gate
+        let replies = ReplyCollector()
+        session.receive(AutomationRequest(id: .int(3), method: "operation.copy", params: copy).line, reply: replies.add)
+        try await waitUntil { self.host.calls.filter { $0 == "submit" }.count == 3 }
+        XCTAssertEqual(dispatcher.activeRequests.map(\.method), [.operationCopy])
+        dispatcher.setWritesPaused(true)
+        let read = await call(.appState)
+        XCTAssertEqual(read.value?["permissions"]?["mutations"], false)
+        let denied = await call(.operationCopy, copy)
+        XCTAssertEqual(denied.errorCode, .permissionDenied)
+        dispatcher.setWritesPaused(false)
+        gate.signal()
+        let reply = try await replies.next()
+        XCTAssertEqual(reply["error"]?["data"]?["code"], "permissionDenied")
+        XCTAssertTrue(dispatcher.activeRequests.isEmpty)
+        XCTAssertFalse(queued.mayStart())
+        XCTAssertThrowsError(try queued.authority.requireFileChanges())
+        XCTAssertThrowsError(try confirmation.authorize())
+        XCTAssertEqual(host.submissions.count, 2)
+        host.gates = [:]
+        let fresh = await call(.operationCopy, copy)
+        XCTAssertNotNil(fresh.value)
+        dispatcher.shutdown()
+        dispatcher.setWritesPaused(false)
+        XCTAssertFalse(try XCTUnwrap(host.submissions.last).events.mayStart())
+        let stale = await call(.operationCopy, copy)
+        XCTAssertEqual(stale.errorCode, .cancelled)
+    }
+
+    func testWaitingWritesCannotCrossPauseAndActiveCallsAreBounded() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        host.workspaceStateGate = gate
+        let replies = ReplyCollector()
+        let count = AutomationAPI.maximumRunningRequestsPerConnection
+        for id in 0..<count {
+            session.receive(AutomationRequest(id: .int(Int64(id)), method: "app.state", params: [:]).line, reply: replies.add)
+        }
+        try await waitUntil { self.host.calls.filter { $0 == "workspaceState" }.count == count }
+        XCTAssertEqual(Set(dispatcher.activeRequests.map(\.id)).count, count)
+        let write = AutomationRequest(id: .int(99), method: "operation.trash", params: ["paths": [local(fixture.file)]])
+        session.receive(write.line, reply: replies.add)
+        dispatcher.setWritesPaused(true)
+        dispatcher.setWritesPaused(false)
+        for _ in 0..<count { gate.signal() }
+        try await waitUntil { replies.count == count + 1 }
+        XCTAssertTrue(dispatcher.activeRequests.isEmpty)
+        XCTAssertTrue(host.submissions.isEmpty)
+        XCTAssertTrue(audit.entries.contains { $0.method == "operation.trash" && $0.outcome == "permissionDenied" })
+        XCTAssertTrue(audit.entries.allSatisfy { $0.durationMS >= 0 && $0.json["durationMS"] != nil })
+    }
+
+    func testStoppingDuringPaneLookupCannotStartAnOrphanedSearch() async throws {
+        host.paneLocation = .local(fixture.left)
+        let gate = DispatchSemaphore(value: 0)
+        host.workspaceStateGate = gate
+        let replies = ReplyCollector()
+        session.receive(AutomationRequest(id: .int(1), method: "search.start", params: ["pane": "left"]).line,
+                        reply: replies.add)
+        try await waitUntil { self.host.calls.contains("workspaceState") }
+        dispatcher.shutdown()
+        XCTAssertTrue(dispatcher.activeRequests.isEmpty)
+        gate.signal()
+        let reply = try await replies.next()
+        XCTAssertEqual(reply["error"]?["data"]?["code"], "cancelled")
+        XCTAssertEqual(dispatcher.searches.activeCount, 0)
+    }
+
+    func testActivityDoesNotExposeArbitraryPayloadsOrControlCharacters() async throws {
+        _ = await call(.hello, ["client": ["name": "Agent\u{202e}name\u{2028}"]])
+        XCTAssertEqual(session.clientLabel, "Agentname")
+        _ = await call(.fileReadText, ["token": "secret", "password": "sensitive", "content": "private"])
+        XCTAssertEqual(audit.entries.last?.target, "")
+        let summary = AutomationAuditLog.target(of: ["path": ["path": .string("/a\n" + String(repeating: "b", count: 1000))]])
+        XCTAssertLessThanOrEqual(summary.unicodeScalars.count, 512)
+        XCTAssertTrue(summary.hasPrefix("path=/a"))
+        XCTAssertFalse(summary.contains("\n"))
+    }
+
     func testAuditLogFileIsOwnerOnlyAppendOnlyAndRotates() throws {
         let url = fixture.root.appendingPathComponent("audit.jsonl")
         let log = AutomationAuditLog(fileURL: url, capacity: 2)
@@ -1070,6 +1155,7 @@ final class AutomationDispatcherTests: XCTestCase {
         try await waitUntil { self.host.calls.contains { $0.hasPrefix("list:") } }
         session.receive(Data(#"{"jsonrpc":"2.0","method":"api.cancel","params":{"id":2}}"#.utf8), reply: replies.add)
         let cancelled = try await replies.next()
+        XCTAssertTrue(dispatcher.activeRequests.isEmpty)
         XCTAssertEqual(cancelled["id"], 2)
         XCTAssertEqual(cancelled["error"]?["data"]?["code"], "cancelled")
         XCTAssertEqual(cancelled["error"]?["code"], .int(Int64(AutomationErrorCode.cancelled.rpcCode)))
@@ -1079,6 +1165,7 @@ final class AutomationDispatcherTests: XCTestCase {
         try await waitUntil { self.host.calls.filter { $0.hasPrefix("list:") }.count > before }
         session.closed()
         let closed = try await replies.next()
+        XCTAssertTrue(dispatcher.activeRequests.isEmpty)
         XCTAssertEqual(closed["error"]?["data"]?["code"], "cancelled")
         XCTAssertEqual(replies.count, 4, "the notification without an id got no reply")
     }

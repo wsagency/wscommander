@@ -11,6 +11,38 @@ final class AutomationController: AutomationHost {
         var name: String?
     }
 
+    /// Each listener owns its own directory. Late callbacks from a stopped listener
+    /// cannot revive clients in its replacement, even during a rapid stop/restart.
+    private final class ClientDirectory: @unchecked Sendable {
+        private let lock = NSLock()
+        private var connected: [Client] = []
+        private var recent: (client: Client, expires: ContinuousClock.Instant)?
+
+        func connect(_ peer: AutomationSocketServer.Peer) {
+            lock.withLock { connected.append(Client(id: peer.id, processID: peer.processID, name: nil)) }
+        }
+
+        func identify(_ id: UUID, name: String) {
+            lock.withLock {
+                if let index = connected.firstIndex(where: { $0.id == id }) { connected[index].name = name }
+            }
+        }
+
+        func disconnect(_ id: UUID) {
+            lock.withLock {
+                guard let index = connected.firstIndex(where: { $0.id == id }) else { return }
+                recent = (connected.remove(at: index), .now.advanced(by: .seconds(15)))
+            }
+        }
+
+        func snapshot() -> (clients: [Client], recent: Client?) {
+            lock.withLock {
+                if let recent, recent.expires <= .now { self.recent = nil }
+                return (connected, recent?.client)
+            }
+        }
+    }
+
     private final class PermissionsBox: @unchecked Sendable {
         private let lock = NSLock()
         private var value = AutomationPermissions()
@@ -27,6 +59,12 @@ final class AutomationController: AutomationHost {
     private var server: AutomationSocketServer?
     private var dispatcher: AutomationDispatcher?
     private(set) var clients: [Client] = []
+    private(set) var writesPaused = false
+    private(set) var sessionsStopped = false
+    private var refreshTimer: Timer?
+    private var lastAuditID: UUID?
+    private var directory = ClientDirectory()
+    lazy var hud = AutomationHUD(controller: self)
     /// Why the endpoint is not listening although the API is enabled.
     private(set) var startError: String?
 
@@ -34,9 +72,6 @@ final class AutomationController: AutomationHost {
         self.app = app
         socketURL = supportDirectory.appendingPathComponent("ipc", isDirectory: true).appendingPathComponent("api.sock")
         auditLog = AutomationAuditLog(fileURL: supportDirectory.appendingPathComponent("automation-audit.jsonl"))
-        auditLog.onChange = { [weak self] in
-            Task { @MainActor [weak self] in self?.notifyStateChange() }
-        }
     }
 
     var isListening: Bool { server?.isRunning == true }
@@ -50,33 +85,78 @@ final class AutomationController: AutomationHost {
         guard let settings = app?.settingsCoordinator.settings.automation else { return }
         // All three switches: with the API turned off, a request that is still on its way to the
         // queue finds no permission left.
-        let allowsMutations = settings.enabled && settings.allowMutations
+        if !settings.enabled {
+            sessionsStopped = false
+            writesPaused = false
+        }
+        let allowsMutations = settings.enabled && settings.allowMutations && !sessionsStopped && !writesPaused
         permissions.set(AutomationPermissions(mutations: allowsMutations,
                                               unattendedDestructive: allowsMutations && settings.allowUnattendedDestructive))
         // In this same turn: an operation a client queued under a switch that is now off, and
         // that has not started, is withdrawn. One that runs stops before its next change, or
         // asks before its next overwrite, also when the switch is turned on again.
         app?.operationPresenter.withdrawUnpermittedOperations()
-        if settings.enabled { start() } else { stop() }
+        if settings.enabled && !sessionsStopped {
+            start()
+            refreshActivity()
+        } else {
+            stop()
+        }
         notifyStateChange()
+    }
+
+    func togglePause() {
+        guard isListening else { return }
+        writesPaused.toggle()
+        dispatcher?.setWritesPaused(writesPaused)
+        applySettings()
+    }
+
+    /// Keep the endpoint closed even if the bridge automatically retries or another
+    /// permission changes. Only an explicit restart (or disabling the API) resets this.
+    func toggleSessions() {
+        guard app?.settingsCoordinator.settings.automation.enabled == true else { return }
+        sessionsStopped.toggle()
+        applySettings()
+    }
+
+    // Sample bounded Core snapshots at most four times a second during bursts. A call
+    // never posts a main-actor task, accesses AppKit, or waits for the inspector.
+    func refreshActivity() {
+        let snapshot = directory.snapshot()
+        let clientsChanged = clients != snapshot.clients
+        if clientsChanged {
+            clients = snapshot.clients
+            updateIndicator()
+        }
+        let entries = auditLog.entries
+        if clientsChanged || entries.last?.id != lastAuditID {
+            lastAuditID = entries.last?.id
+            notifyStateChange()
+        }
+        hud.refresh(clients: clients.map(clientLabel), recent: snapshot.recent.map(clientLabel),
+                    active: dispatcher?.activeRequests ?? [], entries: entries)
     }
 
     private func start() {
         guard server == nil else { return }
         let permissions = permissions
         let dispatcher = AutomationDispatcher(host: self, permissions: { permissions.get() }, auditLog: auditLog)
+        dispatcher.setWritesPaused(writesPaused)
         let server = AutomationSocketServer(socketURL: socketURL)
         do {
-            try server.start(connected: { [weak self] peer in
-                Task { @MainActor [weak self] in self?.clientConnected(peer) }
-                return AutomationSession(dispatcher: dispatcher, processID: peer.processID) { [weak self] name in
-                    Task { @MainActor [weak self] in self?.clientIdentified(peer.id, as: name) }
+            let directory = self.directory
+            try server.start(connected: { peer in
+                directory.connect(peer)
+                return AutomationSession(dispatcher: dispatcher, processID: peer.processID) { name in
+                    directory.identify(peer.id, name: name)
                 }
-            }, disconnected: { [weak self] peer in
-                Task { @MainActor [weak self] in self?.clientDisconnected(peer.id) }
-            })
+            }, disconnected: { peer in directory.disconnect(peer.id) })
             self.server = server
             self.dispatcher = dispatcher
+            refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshActivity() }
+            }
             startError = nil
             ApplicationLog.record("The automation endpoint is listening.", level: .information)
         } catch {
@@ -86,33 +166,16 @@ final class AutomationController: AutomationHost {
     }
 
     func stop() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        permissions.set(AutomationPermissions())
+        dispatcher?.shutdown()
         server?.stop()
         server = nil
-        dispatcher?.shutdown()
         dispatcher = nil
         startError = nil
-        clients = []
-        updateIndicator()
-    }
-
-    private func clientConnected(_ peer: AutomationSocketServer.Peer) {
-        guard server != nil else { return }
-        clients.append(Client(id: peer.id, processID: peer.processID, name: nil))
-        updateIndicator()
-        notifyStateChange()
-    }
-
-    private func clientIdentified(_ id: UUID, as name: String) {
-        guard let index = clients.firstIndex(where: { $0.id == id }) else { return }
-        clients[index].name = name
-        updateIndicator()
-        notifyStateChange()
-    }
-
-    private func clientDisconnected(_ id: UUID) {
-        clients.removeAll { $0.id == id }
-        updateIndicator()
-        notifyStateChange()
+        directory = ClientDirectory()
+        refreshActivity()
     }
 
     func clientLabel(_ client: Client) -> String {

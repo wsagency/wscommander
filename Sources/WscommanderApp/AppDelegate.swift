@@ -309,7 +309,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         NSApp.servicesProvider = servicesProvider
         NSUpdateDynamicServices()
         installMenus()
-        automationController = AutomationController(app: self, supportDirectory: support)
+        let automation = AutomationController(app: self, supportDirectory: support)
+        automationController = automation
+        workspaceController.installAutomationHUD(automation.hud.bar)
         // Changes from a client's operation can move the cursor when a pane is refreshed.
         ViewChangeTurn.hasUnfinishedAutomationOperation = { [weak self] in self?.operationPresenter.hasUnfinishedAutomationOperation ?? false }
         automationController?.applySettings()

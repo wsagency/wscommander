@@ -38,6 +38,15 @@ claude mcp add --transport stdio --scope user ws-commander -- \
   "/Applications/WS Commander.app/Contents/Resources/bin/wsc" mcp
 ```
 
+## Monitor and stop automation
+
+Click **Automation activity** at the bottom of the main window to see running requests and the last 100 calls from this app session. The bar stays visible for 15 seconds after the last client disconnects. Check **Operations** for the outcome of queued file changes.
+
+- Click **Pause writes** to block file changes from all clients. Reading and navigation remain available. **Resume writes** applies only to new requests.
+- Click **Stop automation** to disconnect all clients and close the socket. **Restart automation** reopens it using your current permissions. These controls last until you quit or turn off the API in **Settings > Automation**.
+- Both actions withdraw queued automation work. A running operation stops before its next change and may finish the file it is writing. Files already changed stay changed.
+- To require confirmation for Trash and deletion and refuse unattended overwrites, leave **Allow destructive operations without confirmation** off in **Settings > Automation**.
+
 ## Install Agent Guard rules
 
 Run `wsc guard` to install rules that make AI coding assistants send deletions, copies, moves, archive operations, and bulk transfers through the WS Commander MCP tools instead of shell commands such as `rm`, `mv`, or `rsync`.

@@ -192,6 +192,10 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
         return material
     }
 
+    func installAutomationHUD(_ bar: NSView) {
+        rootStack.insertArrangedSubview(bar, at: 1)
+    }
+
     func setButtonBarVisible(_ visible: Bool) { buttonBar.view.isHidden = !visible }
     func setFunctionBarVisible(_ visible: Bool) { functionBarHost.isHidden = !visible }
     func setCommandLineVisible(_ visible: Bool) { commandLineBar.view.isHidden = !visible }

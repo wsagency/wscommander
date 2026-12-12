@@ -132,6 +132,10 @@ final class AutomationSettingsViewController: NSViewController, NSTableViewDataS
 
         if !value.enabled {
             endpointStatus.stringValue = String(localized: "The automation API is off.", comment: "Automation endpoint status.")
+        } else if automation?.sessionsStopped == true {
+            endpointStatus.stringValue = String(localized: "Automation stopped. Restart it in the main window.")
+        } else if automation?.writesPaused == true && automation?.isListening == true {
+            endpointStatus.stringValue = String(localized: "Automation writes paused. Reading and navigation remain available.")
         } else if let automation, automation.isListening {
             endpointStatus.stringValue = String.localizedStringWithFormat(
                 String(localized: "Listening on %1$@", comment: "Automation endpoint status with the socket path."), automation.socketURL.path)
