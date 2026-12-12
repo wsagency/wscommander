@@ -34,6 +34,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \
 
 **Pane selector:** `"left"`, `"right"`, `"active"`, or `"inactive"`.
 
+Pane state may include a cached `git` object once a local repository has been inspected. It reports `branch` (absent for detached HEAD), `oid` (or `(initial)` before the first commit), `changes` (excluding ignored files), and `ahead` and `behind` when Git reports an upstream. Listing completion does not wait for Git. Branch switching and stashing require confirmation in the app and are unavailable through the API.
+
 **Entry:** `{"name","kind":"file|directory|symbolicLink","size"?,"modified"? (ISO 8601),"attributes"?,"path":TypedPath}`.
 
 **Operation status:** `{"operationId","kind","title","origin":"api|user","client"?,"state","progress":{"completedItems","totalItems","bytes","currentPath"?},"bytesPerSecond"?,"items"?:[{"source"?,"destination"?,"outcome","message"?}],"itemsTruncated"?}`. An item's `outcome` is `completed`, `skipped`, `failed`, `cancelled`, `unsupported`, `partial`, or `copied`. `copied` is a move that copied the item and kept its source, with the reason in `message`; it does not make the operation `failed` (see [Uploads to a server](#uploads-to-a-server)). `state` is `awaitingConfirmation`, `declined`, `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`, or `removed`. `declined` means nothing was queued: the user declined the confirmation, or confirmed after the client had disconnected or after "Allow file changes" was turned off. `cancelled` also covers an operation that was withdrawn before it started because its switch was turned off. An operation that was stopped while it ran is `failed`, and the items it did not complete carry the message “Stopped: permission revoked. …”. `items` is present once the operation has ended (at most 500).
@@ -56,7 +58,7 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 |---|---|---|---|---|
 | `api.hello` | — | read | `client?:{name,version?}`, `apiVersion?` | `apiVersion`, `app:{name,version,build}`, `permissions:{mutations,unattendedDestructive}` |
 | `api.methods` | — | read | — | `methods:[{name,tier,destructive,tool?,schema}]` |
-| `app.state` | `get_state` | read | — | `activePane`, `panes:{left,right}` (location, display path, tabs, view mode, sort, hidden files, listing generation/loading/count, cursor, selection count, capabilities, connection state, status), `permissions`, `pendingOperations` |
+| `app.state` | `get_state` | read | — | `activePane`, `panes:{left,right}` (location, display path, tabs, view mode, sort, hidden files, listing generation/loading/count, cursor, selection count, capabilities, connection state, status, optional Git summary), `permissions`, `pendingOperations` |
 | `pane.list` | `list_directory` | read | `pane` **or** `location:TypedPath`; `offset?` (0), `limit?` (500, max 5000), `includeHidden?` (location only) | `location`, `entries`, `total`, `offset`, `nextOffset?` |
 | `pane.selection` | `get_selection` | read | `pane`, `offset?`, `limit?` | `cursor?`, `entries`, `total`, `nextOffset?` |
 | `file.info` | `get_file_info` | read | `path:TypedPath` | Entry plus, for local paths, `created`, `accessed`, `permissions`, `mode`, `owner`, `group`, `hidden`, `symlinkTarget?` |

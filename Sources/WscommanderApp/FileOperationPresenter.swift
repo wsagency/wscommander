@@ -311,7 +311,18 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var inProgressRows: [OperationRow] { rows.filter(\.hasUnfinishedWork) }
     private var completedRows: [OperationRow] { Array(rows.filter { !$0.hasUnfinishedWork }.reversed()) }
 
-    var hasPendingOperations: Bool { interactiveRenameTask != nil || rows.contains(where: \.hasUnfinishedWork) }
+    private var switchingGitBranch = false
+    var hasPendingOperations: Bool { switchingGitBranch || interactiveRenameTask != nil || rows.contains(where: \.hasUnfinishedWork) }
+
+    func switchGitBranch(_ branch: GitBranch, in snapshot: GitSnapshot, stash: Bool) async throws {
+        guard !isTerminating, !switchingGitBranch else { throw GitError.unsafeSwitch }
+        switchingGitBranch = true
+        defer {
+            switchingGitBranch = false
+            finishTerminationIfReady()
+        }
+        try await GitRepository.shared.switchBranch(branch, in: snapshot, stash: stash, admission: admissionOrder)
+    }
     var activeTransferProgress: OperationProgressDisplay? {
         let transfers = rows.filter { $0.transferKind != nil && $0.isActive }
         guard !transfers.isEmpty, !isTerminating else { return nil }

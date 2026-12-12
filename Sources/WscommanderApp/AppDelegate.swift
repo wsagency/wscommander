@@ -1191,6 +1191,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func wire(_ pane: PaneViewController, index: Int) {
+        pane.onSwitchGitBranch = { [weak self, weak pane] branch, snapshot, stash in
+            guard let self, let pane, !pane.hasPendingLocationChange, pane.gitSnapshot == snapshot else {
+                throw GitError.unsafeSwitch
+            }
+            defer {
+                if !self.isTerminating {
+                    for current in [self.leftPane, self.rightPane].compactMap({ $0 })
+                    where current.gitSnapshot?.root == snapshot.root && !current.hasPendingLocationChange {
+                        current.refresh(origin: .ambient)
+                    }
+                }
+            }
+            try await self.operationPresenter.switchGitBranch(branch, in: snapshot, stash: stash)
+        }
         pane.onColumnLayoutEdit = { [weak self, weak pane] edit in
             guard let self, let pane else { return false }
             do {

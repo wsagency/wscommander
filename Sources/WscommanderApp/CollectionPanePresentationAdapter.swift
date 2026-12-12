@@ -39,6 +39,18 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         return max(1, Int((width + spacing) / (itemWidth + spacing)))
     }
 
+    private var git: GitSnapshot?
+    func updateGit(_ value: GitSnapshot?) {
+        git = value
+        for item in collectionView.visibleItems() {
+            guard let item = item as? PaneCollectionViewItem,
+                  let row = collectionView.indexPath(for: item)?.item,
+                  let snapshot, snapshot.entries.indices.contains(row) else { continue }
+            let entry = snapshot.entries[row]
+            item.applyGit(value?.badge(for: entry.name), to: entry)
+        }
+    }
+
     private var snapshot: PanePresentationSnapshot?
     private var palette: WorkspacePalette?
     private var titleFont = NSFont.systemFont(ofSize: 12)
@@ -204,6 +216,8 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
                        isMarked: snapshot.selectedIDs.contains(snapshot.entries[indexPath.item].id),
                        isCursor: snapshot.cursorID == snapshot.entries[indexPath.item].id,
                        usesCursorFillWhenUnmarked: snapshot.selectedIDs.isEmpty)
+        let entry = snapshot.entries[indexPath.item]
+        item.applyGit(git?.badge(for: entry.name), to: entry)
         return item
     }
 
@@ -463,20 +477,13 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
         self.isCursor = isCursor
         self.usesCursorFillWhenUnmarked = usesCursorFillWhenUnmarked
         titleLabel.font = font
-        titleLabel.textColor = (entry.isDirectory && entry.name != "..")
-            ? (palette?.folderText ?? palette?.text ?? .labelColor)
-            : (palette?.text ?? .labelColor)
         updateSelectionAppearance()
-        let displayName = entry.displayName
-        titleLabel.stringValue = displayName
-        view.toolTip = entry.networkVolumeLabel == nil ? nil : displayName
         stack.orientation = mode == .thumbnails ? .vertical : .horizontal
         stack.alignment = mode == .thumbnails ? .centerX : .centerY
         stack.spacing = mode == .thumbnails ? 6 : 4
         thumbnailImageView.isHidden = mode == .brief
         titleLabel.maximumNumberOfLines = mode == .brief ? 1 : 2
         titleLabel.alignment = mode == .thumbnails ? .center : .left
-        titleLabel.setAccessibilityLabel(displayName)
         thumbnailImageView.setAccessibilityLabel(String(localized: "Icon for \(entry.name)"))
         thumbnailImageView.setAccessibilityIdentifier("thumbnail-icon-\(paneID)-\(entry.name)")
         let icon: String
@@ -495,6 +502,18 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
         thumbnailWidthConstraint?.constant = thumbnailSize
         thumbnailHeightConstraint?.constant = thumbnailSize
         view.setAccessibilityIdentifier("pane-\(paneID)-item-\(entry.name)")
+    }
+
+    func applyGit(_ badge: GitBadge?, to entry: PaneEntry) {
+        let color = (entry.isDirectory && entry.name != "..")
+            ? (palette?.folderText ?? palette?.text ?? .labelColor)
+            : (palette?.text ?? .labelColor)
+        titleLabel.textColor = badge == .ignored ? color.withAlphaComponent(0.55) : color
+        let prefix = badge.map { $0 == .ignored ? "" : "[" + $0.symbol + "] " } ?? ""
+        titleLabel.stringValue = prefix + entry.displayName
+        titleLabel.setAccessibilityLabel(entry.displayName)
+        titleLabel.setAccessibilityHelp(badge?.label)
+        view.toolTip = badge?.label ?? (entry.networkVolumeLabel == nil ? nil : entry.displayName)
     }
 
     func showThumbnail(_ image: NSImage, paneID: String) {

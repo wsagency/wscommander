@@ -92,7 +92,7 @@ enum AdmittedOperation: Sendable {
         private let staging: [StagingAccess]
         private let transferSiblingsByParent: [[String]: Set<String>]
 
-        fileprivate init(_ locations: [PaneLocation], archiveWrites: Set<URL> = [], localTransferOutputs: [URL] = []) {
+        init(_ locations: [PaneLocation], archiveWrites: Set<URL> = [], localTransferOutputs: [URL] = []) {
             let outputs = localTransferOutputs.map(LocalAccess.init)
             let paths = outputs + locations.compactMap {
                 switch $0 {

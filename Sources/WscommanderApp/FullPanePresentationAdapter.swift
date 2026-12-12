@@ -55,6 +55,15 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         set { tableView.onContextMenu = newValue }
     }
 
+    private var git: GitSnapshot?
+    func updateGit(_ value: GitSnapshot?) {
+        git = value
+        let rows = tableView.rows(in: tableView.visibleRect)
+        guard rows.length > 0, let column = tableView.tableColumns.firstIndex(where: { $0.identifier.rawValue == "name" }) else { return }
+        tableView.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<NSMaxRange(rows)),
+                             columnIndexes: IndexSet(integer: column))
+    }
+
     private var snapshot: PanePresentationSnapshot?
     private var appearance: WorkspaceAppearance?
     private var palette: WorkspacePalette? { appearance?.palette }
@@ -514,7 +523,27 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         case "name":
             let displayName = entry.displayName
             cell.textField?.stringValue = displayName
-            cell.toolTip = entry.networkVolumeLabel == nil ? nil : displayName
+            let gitBadge = git?.badge(for: entry.name)
+            if let badge = cell.subviews.first(where: { $0.identifier?.rawValue == "gitBadge" }) as? NSTextField {
+                badge.removeFromSuperview()
+            }
+            if let gitBadge, gitBadge != .ignored {
+                let badge = NSTextField(labelWithString: gitBadge.symbol)
+                badge.identifier = .init("gitBadge")
+                badge.font = .monospacedSystemFont(ofSize: 10, weight: .bold)
+                badge.alignment = .center
+                badge.textColor = gitBadge == .conflict ? .systemRed : (palette?.accent ?? .controlAccentColor)
+                badge.setAccessibilityLabel(gitBadge.label)
+                badge.translatesAutoresizingMaskIntoConstraints = false
+                cell.addSubview(badge)
+                NSLayoutConstraint.activate([
+                    badge.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+                    badge.widthAnchor.constraint(equalToConstant: 13),
+                    badge.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+                ])
+            }
+            cell.setAccessibilityHelp(gitBadge?.label)
+            cell.toolTip = gitBadge?.label ?? (entry.networkVolumeLabel == nil ? nil : displayName)
             cell.textField?.font = regularRowFont
             cell.imageView?.image = snapshot.settings.iconsEnabled ? icon(for: entry) : nil
             cell.imageView?.isHidden = !snapshot.settings.iconsEnabled
@@ -566,7 +595,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         }
         if columnID.rawValue == PaneColumn.finderTags.rawValue {
             cell.textField?.attributedStringValue = finderTagText(cell.textField?.stringValue ?? "")
-        } else if snapshot.cutEntryIDs.contains(entry.id) {
+        } else if snapshot.cutEntryIDs.contains(entry.id) || (columnID.rawValue == "name" && git?.badge(for: entry.name) == .ignored) {
             cell.textField?.textColor = palette?.text?.withAlphaComponent(0.55) ?? .secondaryLabelColor
         } else if columnID.rawValue == "name", entry.isDirectory, entry.name != ".." {
             cell.textField?.textColor = palette?.folderText ?? palette?.text ?? .labelColor

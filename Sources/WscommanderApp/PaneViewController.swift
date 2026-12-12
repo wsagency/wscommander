@@ -31,6 +31,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var trackedSelectedRows = IndexSet()
     private var visibleRowsRequestID = UUID()
     private var visibleRowsTask: Task<PaneVisibleRowsResult, Never>?
+    private let gitAdapter = PaneGitAdapter()
+    var gitSnapshot: GitSnapshot? { gitAdapter.snapshot }
+    var onSwitchGitBranch: ((GitBranch, GitSnapshot, Bool) async throws -> Void)? {
+        didSet { gitAdapter.performSwitch = onSwitchGitBranch }
+    }
     private let volumeStatusAdapter = PaneVolumeStatusAdapter()
     private var listingModel: PaneListingModel!
     private var listingRequest: PaneListingRequest?
@@ -248,6 +253,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         tabStripAdapter = PaneTabStripAdapter(paneID: paneID)
         branchViewAdapter.onStart = { [weak self] in
             guard let self else { return }
+            self.gitAdapter.refresh(nil)
             self.cancelRecursiveSizeCalculation(notifyStatus: false)
             self.recursiveSizes.removeAll()
             self.displayedRecursiveSizes.removeAll()
@@ -318,6 +324,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             },
             setStatus: { [weak self] message in self?.setStatus(message) }
         ))
+        gitAdapter.onChange = { [weak self] value in
+            self?.fullPresentation.updateGit(value)
+            self?.collectionPresentation.updateGit(value)
+        }
         volumeStatusAdapter.onChange = { [weak self] in self?.updateStatus() }
         fullPresentation.onColumnLayoutEdit = { [weak self] edit in
             self?.onColumnLayoutEdit?(edit) ?? false
@@ -542,10 +552,16 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         locationMenuAdapter.control.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         locationMenuAdapter.control.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         let filterWidth = filterField.widthAnchor.constraint(equalToConstant: 180)
+        filterWidth.priority = .init(500)
+        let minimumPathWidth = pathField.widthAnchor.constraint(greaterThanOrEqualToConstant: 65)
+        minimumPathWidth.priority = .defaultHigh
+        minimumPathWidth.isActive = true
         filterWidthConstraint = filterWidth
         filterWidth.isActive = true
         header.addArrangedSubview(locationMenuAdapter.control)
         header.addArrangedSubview(pathField)
+        gitAdapter.button.setAccessibilityIdentifier("pane-\(paneID)-git")
+        header.addArrangedSubview(gitAdapter.button)
         header.addArrangedSubview(filterField)
         header.addArrangedSubview(branchViewAdapter.cancelButton)
         table.onSwitchPane = { [weak self] in self?.onSwitchPane?() }
@@ -1979,6 +1995,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
 
     private func displayActiveTab() {
+        gitAdapter.refresh(nil)
         pathAutocomplete.dismiss()
         locationMenuAdapter.dismissPicker(restoreFocus: false)
         navigationRequestID = UUID()
@@ -2516,6 +2533,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 showsFullDiskAccessPrompt = false
                 let didChangeLocation = listingModel.navigation.location != tabs.activeNavigation.location
                 tabs.activeNavigation = listingModel.navigation
+                gitAdapter.refresh(navigation.location)
                 if didChangeLocation { filterField.stringValue = "" }
                 if didChangeLocation {
                     refreshFullPresentation()

@@ -355,6 +355,9 @@ enum WscommanderAppSmoke {
                 try runPaneContextMenuSmoke(appDelegate: appDelegate, home: home)
                 print("SMOKE PHASE PASS: context-menu (row, marked-selection, folder, mixed-selection, empty-area, Brief, Copy Path, Open With)")
             }
+            if smoke.succeeded, requestedPhase == nil || requestedPhase == .paneStatus {
+                try runGitPaneSmoke(home: home)
+            }
             if requestedPhase != .deleteNoTrash {
                 try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
             }
@@ -13115,6 +13118,82 @@ private struct SlowSmokeDirectoryListing: DirectoryListing {
         if let error { throw POSIXError(error) }
         return try await LocalDirectoryListing().list(directory)
     }
+}
+
+@MainActor
+private func runGitPaneSmoke(home: URL) throws {
+    let root = home.appendingPathComponent("git-smoke", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    func git(_ args: String...) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+                               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CEILING_DIRECTORIES": home.path]
+        process.arguments = ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Smoke",
+                             "-c", "user.email=smoke@example.invalid"] + args
+        process.currentDirectoryURL = root
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw smokeError("Could not create the Git smoke fixture.") }
+    }
+    try git("init", "-q", "-b", "main")
+    try git("commit", "-qm", "empty", "--allow-empty")
+    try git("branch", "topic")
+    try Data("new".utf8).write(to: root.appendingPathComponent("note.txt"))
+    let pane = PaneViewController(paneID: "git", tabLocations: [.local(root)], activeTabIndex: 0,
+                                  sort: .nameAscending, showHidden: false, recents: [],
+                                  router: PaneLocationRouter(remote: RemotePaneLocationProvider(profiles: [])))
+    var switchRequested = false
+    pane.onSwitchGitBranch = { _, _, _ in switchRequested = true }
+    let window = NSWindow(contentViewController: pane)
+    window.setContentSize(NSSize(width: 520, height: 360))
+    window.makeKeyAndOrderFront(nil)
+    defer { window.orderOut(nil) }
+    try waitForSmokeCondition("Git status did not arrive after the pane listing.") {
+        pane.gitSnapshot?.branch == "main" && pane.gitSnapshot?.changes == 1 && !pane.isListingInProgress
+    }
+    guard let button = findSmokeView("pane-git-git", in: pane.view) as? NSButton,
+          !button.isHidden, button.title.contains("main"), button.accessibilityLabel() != nil,
+          let table = pane.focusView as? NSTableView,
+          let row = (0..<table.numberOfRows).first(where: {
+              (table.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue == "note.txt"
+          }),
+          let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true),
+          cell.subviews.contains(where: { ($0 as? NSTextField)?.stringValue == "?" }) else {
+        throw smokeError("Missing Git header or untracked file badge.")
+    }
+    button.performClick(nil)
+    func pickerControl(_ identifier: String) -> NSView? {
+        NSApp.windows.compactMap { window in
+            window.contentView.flatMap { findSmokeView(identifier, in: $0) }
+        }.first
+    }
+    try waitForSmokeCondition("Git branch picker did not list both local branches.") {
+        (pickerControl("git-branch-table") as? NSTableView)?.numberOfRows == 2
+    }
+    guard let search = pickerControl("git-branch-search") as? NSSearchField,
+          let branches = pickerControl("git-branch-table") as? NSTableView,
+          let action = pickerControl("git-branch-switch") as? NSButton,
+          [search, branches, action].allSatisfy({ $0.accessibilityLabel() != nil }) else {
+        throw smokeError("Git picker controls are not labeled.")
+    }
+    search.stringValue = "TOPIC"
+    NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: search)
+    try waitForSmokeCondition("Git branch search did not filter the branch list.") { branches.numberOfRows == 1 }
+    branches.selectRowIndexes([0], byExtendingSelection: false)
+    guard action.isEnabled else { throw smokeError("The chosen Git branch is disabled.") }
+    action.performClick(nil)
+    try waitForSmokeCondition("A dirty Git switch did not open a confirmation sheet.") { window.attachedSheet != nil }
+    guard let sheet = window.attachedSheet else { throw smokeError("Missing Git confirmation.") }
+    window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+    pane.goToLocation(.local(home))
+    try waitForSmokeCondition("Git information survived navigation outside the repository.") {
+        pane.gitSnapshot == nil && button.isHidden && !pane.isListingInProgress
+    }
+    guard !switchRequested, try String(contentsOf: root.appendingPathComponent("note.txt")) == "new" else {
+        throw smokeError("Cancelling the Git switch lost an untracked change.")
+    }
+    print("GIT PANE PASS: header, badge, search, labels, dirty switch cancellation and navigation")
 }
 
 @MainActor
