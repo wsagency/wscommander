@@ -8562,11 +8562,14 @@ private final class AppKitSmoke {
         let archiveDisabled = utilityItems.allSatisfy { !utilityDispatcher.validateMenuItem($0) }
         leftPane.navigation = PaneNavigation(location: .remote(profileID: "smoke-sftp", path: "/"),
                                             home: originalNavigation.location)
-        let remoteDisabled = utilityItems.allSatisfy { !utilityDispatcher.validateMenuItem($0) }
+        let remoteUtilities = utilityItems.filter { utilityDispatcher.validateMenuItem($0) }
         leftPane.navigation = originalNavigation
-        guard archiveDisabled, remoteDisabled else {
-            fputs("SMOKE FAIL: archive/remote locations did not disable utility menu items.\n", stderr); return false
+        guard archiveDisabled, remoteUtilities.count == 1,
+              remoteUtilities.first?.representedObject as? String == "utility.synchronizeDirectories" else {
+            fputs("SMOKE FAIL: expected no archive utilities and only Synchronize Directories for local/SFTP panes.\n", stderr)
+            return false
         }
+        print("SMOKE ASSERT PASS: only Synchronize Directories is available for local/SFTP panes")
         guard let row = rowIndex(named: "left-marker.txt", in: table) else {
             fputs("SMOKE FAIL: left-marker.txt row not found for Copy Names.\n", stderr); return false
         }

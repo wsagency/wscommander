@@ -193,6 +193,9 @@ public struct PaneOperationItemResult: Sendable, Equatable {
 public struct PaneOperationReport: Sendable, Equatable {
     public let items: [PaneOperationItemResult]
     public let wasCancelled: Bool
+    /// A sync stopped after publication. The copied item still contributes to progress,
+    /// but the queue must distinguish this from a move that intentionally kept its source.
+    public internal(set) var hasUnverifiedSyncUpload = false
     public init(items: [PaneOperationItemResult], wasCancelled: Bool) { self.items = items; self.wasCancelled = wasCancelled }
     public var succeeded: Bool { !wasCancelled && !items.isEmpty && items.allSatisfy { $0.outcome == .completed || $0.outcome == .skipped } }
 }

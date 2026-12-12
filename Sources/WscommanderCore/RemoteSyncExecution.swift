@@ -135,7 +135,9 @@ struct RemoteSyncSelection: Sendable {
                 } else { outcome = .failed(error.localizedDescription) }
                 results.append(.init(source: pair.source, destination: pair.destination, outcome: outcome))
             }
-            return .init(items: results, wasCancelled: cancelled)
+            var report = PaneOperationReport(items: results, wasCancelled: cancelled)
+            report.hasUnverifiedSyncUpload = publishedUpload
+            return report
         }
         return .init(items: results, wasCancelled: false)
     }

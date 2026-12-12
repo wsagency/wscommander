@@ -219,6 +219,12 @@ final class RemoteSyncTests: XCTestCase {
             let job = try XCTUnwrap(snapshot.operations.first)
             let report = try XCTUnwrap(job.report)
             XCTAssertEqual(report.wasCancelled, cancel)
+            XCTAssertTrue(report.hasUnverifiedSyncUpload)
+            if cancel {
+                XCTAssertEqual(job.state, .cancelled)
+            } else {
+                guard case .failed = job.state else { return XCTFail("Unverified publication appeared as a completed sync") }
+            }
             XCTAssertFalse(report.succeeded)
             XCTAssertEqual(job.progress.completedItems, 1)
             XCTAssertEqual(job.progress.completedBytes, 3)

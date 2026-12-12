@@ -395,7 +395,7 @@ public actor PaneOperationQueue {
         entries[index].task = nil
         if report.wasCancelled || report.items.contains(where: { $0.outcome == .cancelled }) {
             entries[index].terminalState = .cancelled
-        } else if report.items.contains(where: { item in
+        } else if report.hasUnverifiedSyncUpload || report.items.contains(where: { item in
             switch item.outcome {
             case .failed, .unsupported: return true
             default: return false

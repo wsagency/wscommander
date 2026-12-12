@@ -1886,7 +1886,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
     private static func state(for report: PaneOperationReport) -> FileOperationQueueState {
         if report.wasCancelled || report.items.contains(where: { $0.outcome == .cancelled }) { return .cancelled }
-        if report.items.contains(where: { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }) {
+        if report.hasUnverifiedSyncUpload || report.items.contains(where: { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }) {
             return .failed(String(localized: "Operation failed"))
         }
         return .completed
