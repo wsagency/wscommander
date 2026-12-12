@@ -507,13 +507,18 @@ final class OperationUndoJournalTests: XCTestCase {
 
     func testPaneCancellationPropagatesRetainedClonePath() async throws {
         let source = try folder("src"), dest = try folder("dest")
+        let tail = try file("second"), last = try file("last")
         try payload.write(to: source.appendingPathComponent("leaf"))
         let report = await Task {
             await LocalFileOperations.$beforeClonePublication.withValue({ staged, _ in
                 XCTAssertEqual(setxattr(staged.appendingPathComponent("leaf").path, "com.example.undo-test", "edited", 6, 0, 0), 0)
                 withUnsafeCurrentTask { $0?.cancel() }
-            }) { await self.pane.perform(.copy([.local(source)], to: .local(dest))) }
+            }) { await self.pane.perform(.copy([.local(source), .local(tail), .local(last)], to: .local(dest))) }
         }.value
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertEqual(report.items.map(\.source), [.local(source), .local(tail), .local(last)])
+        XCTAssertEqual(report.items.dropFirst().map(\.outcome), [.cancelled, .cancelled])
+        XCTAssertTrue(report.items.allSatisfy { $0.undoReceipt == nil })
         let workshop = try XCTUnwrap(try files.contentsOfDirectory(at: dest, includingPropertiesForKeys: nil)
             .first { $0.lastPathComponent.hasPrefix(StagedEntry.Workshop.namePrefix) })
         guard case .failed(let reason) = report.items.first?.outcome else {
@@ -521,6 +526,91 @@ final class OperationUndoJournalTests: XCTestCase {
         }
         XCTAssertTrue(reason.contains(dest.appendingPathComponent(workshop.lastPathComponent).appendingPathComponent("payload").path))
         XCTAssertFalse(files.fileExists(atPath: dest.appendingPathComponent("src").path))
+    }
+
+    func testEarlyStagedChangesCannotAuthorizeCleanupOrUndo() async throws {
+        let source = try folder("source"), tail = try file("tail")
+        let original = source.appendingPathComponent("leaf")
+        try payload.write(to: original)
+        let fork = "com.apple.ResourceFork", attr = "org.wscommander.early"
+        for key in [fork, attr] { XCTAssertEqual(setxattr(original.path, key, "before", 6, 0, 0), 0) }
+        for change in [fork, attr, "data"] {
+            for cancel in [true, false] {
+                let dest = try folder(UUID().uuidString)
+                let report = await Task {
+                    await LocalFileOperations.$beforeCloneSnapshot.withValue({ staged in
+                        let leaf = staged.appendingPathComponent("leaf")
+                        if change == "data" {
+                            var info = stat()
+                            XCTAssertEqual(lstat(leaf.path, &info), 0)
+                            let fd = open(leaf.path, O_WRONLY | O_NOFOLLOW)
+                            XCTAssertGreaterThanOrEqual(fd, 0)
+                            XCTAssertEqual(pwrite(fd, "edited", 6, 0), 6)
+                            var times = [info.st_atimespec, info.st_mtimespec]
+                            XCTAssertEqual(futimens(fd, &times), 0)
+                            close(fd)
+                        } else {
+                            XCTAssertEqual(setxattr(leaf.path, change, "edited", 6, 0, 0), 0)
+                        }
+                        if cancel { withUnsafeCurrentTask { $0?.cancel() } }
+                    }) {
+                        await self.pane.perform(.copy(cancel ? [.local(source), .local(tail)] : [.local(source)], to: .local(dest)))
+                    }
+                }.value
+                XCTAssertEqual(report.wasCancelled, cancel)
+                XCTAssertTrue(report.items.allSatisfy { $0.undoReceipt == nil })
+                let tree: URL
+                if cancel {
+                    XCTAssertEqual(report.items.map(\.source), [.local(source), .local(tail)])
+                    XCTAssertEqual(report.items.last?.outcome, .cancelled)
+                    let entries = try files.contentsOfDirectory(at: dest, includingPropertiesForKeys: nil)
+                    let work = try XCTUnwrap(entries.first { $0.lastPathComponent.hasPrefix(StagedEntry.Workshop.namePrefix) })
+                    tree = dest.appendingPathComponent(work.lastPathComponent).appendingPathComponent("payload")
+                    guard case .failed(let reason) = report.items.first?.outcome else { return XCTFail("Missing recovery path") }
+                    XCTAssertTrue(reason.contains(tree.path))
+                } else {
+                    XCTAssertTrue(report.succeeded)
+                    tree = dest.appendingPathComponent("source")
+                }
+                let leaf = tree.appendingPathComponent("leaf")
+                if change == "data" {
+                    XCTAssertEqual(try Data(contentsOf: leaf), Data("edited".utf8))
+                } else {
+                    var value = [UInt8](repeating: 0, count: 6)
+                    XCTAssertEqual(getxattr(leaf.path, change, &value, 6, 0, 0), 6)
+                    XCTAssertEqual(value, Array("edited".utf8))
+                }
+                XCTAssertEqual(try Data(contentsOf: original), payload)
+            }
+        }
+    }
+
+    func testPaneCancellationCleansProvenCloneAndReportsOversizedClone() async throws {
+        let source = try folder("src"), tail = try file("second")
+        for count in [1, 4097] {
+            let dest = try folder(UUID().uuidString)
+            for i in 0..<count { try payload.write(to: source.appendingPathComponent("f\(i)")) }
+            let report = await Task {
+                await LocalFileOperations.$beforeClonePublication.withValue({ _, _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }) { await self.pane.perform(.copy([.local(source), .local(tail)], to: .local(dest))) }
+            }.value
+            XCTAssertTrue(report.wasCancelled)
+            XCTAssertEqual(report.items.map(\.source), [.local(source), .local(tail)])
+            XCTAssertEqual(report.items.last?.outcome, .cancelled)
+            XCTAssertTrue(report.items.allSatisfy { $0.undoReceipt == nil })
+            let entries = try files.contentsOfDirectory(at: dest, includingPropertiesForKeys: nil)
+            if count == 1 {
+                XCTAssertEqual(report.items.first?.outcome, .cancelled)
+                XCTAssertTrue(entries.isEmpty)
+            } else {
+                guard case .failed(let reason) = report.items.first?.outcome else { return XCTFail("Missing recovery path") }
+                let work = try XCTUnwrap(entries.first { $0.lastPathComponent.hasPrefix(StagedEntry.Workshop.namePrefix) })
+                let tree = dest.appendingPathComponent(work.lastPathComponent).appendingPathComponent("payload")
+                XCTAssertTrue(reason.contains(tree.path))
+                XCTAssertEqual(try files.contentsOfDirectory(atPath: tree.path).count, count)
+            }
+        }
     }
 
     func testFailedPublicationPreservesAnEditedStagedResourceFork() async throws {
@@ -560,6 +650,50 @@ final class OperationUndoJournalTests: XCTestCase {
         journal = try OperationUndoJournal(fileURL: fileURL)
         XCTAssertEqual(journal.latest, previous)
         XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("tree/leaf")), payload)
+    }
+
+    func testVersionOnePrivateCloneReceiptIsNotReplayed() async throws {
+        let source = try folder("source"), dest = try folder("dest")
+        try payload.write(to: source.appendingPathComponent("leaf"))
+        try journal.record(await run(.copy(sources: [source], destinationDirectory: dest)))
+        XCTAssertEqual(journal.latest?.kind, .copy)
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        document["version"] = 1
+        try JSONSerialization.data(withJSONObject: document).write(to: fileURL, options: .atomic)
+        XCTAssertNil(try OperationUndoJournal(fileURL: fileURL).latest)
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("source/leaf")), payload)
+    }
+
+    func testVerifiedNativeCloneSupportsRepeatedChildRenamesAndPrivateRecovery() async throws {
+        struct Document: Decodable {
+            struct Record: Decodable { let items: [UndoReceipt] }
+            let records: [Record]
+        }
+        let source = try folder("source"), dest = try folder("dest"), recovery = try folder("recovery")
+        let original = source.appendingPathComponent("a")
+        try payload.write(to: original)
+        try Data().write(to: source.appendingPathComponent("empty"))
+        try files.createSymbolicLink(atPath: source.appendingPathComponent("link").path, withDestinationPath: "a")
+        for key in ["com.apple.ResourceFork", "org.wscommander.test"] {
+            XCTAssertEqual(setxattr(original.path, key, "before", 6, 0, 0), 0)
+        }
+        journal = try OperationUndoJournal(fileURL: fileURL)
+        try journal.record(await run(.copy(sources: [source], destinationDirectory: dest)))
+        XCTAssertEqual(journal.latest?.kind, .copy)
+        let tree = dest.appendingPathComponent("source")
+        for (old, new) in [("a", "b"), ("b", "z")] {
+            try journal.record(await run(.rename(source: tree.appendingPathComponent(old), destination: tree.appendingPathComponent(new))))
+        }
+        try await undo(.rename)
+        try await undo(.rename)
+        let saved = try JSONDecoder().decode(Document.self, from: Data(contentsOf: fileURL))
+        let receipt = try XCTUnwrap(saved.records.last?.items.first)
+        XCTAssertTrue(receipt.unchanged())
+        let target = recovery.appendingPathComponent("copy")
+        _ = try UndoReceipt.rename(tree, parent: receipt.parent, expected: receipt.stamp, to: target,
+                                   targetParent: XCTUnwrap(UndoReceipt.Identity.parent(of: target)), trash: true)
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("a")), payload)
+        XCTAssertEqual(getxattr(target.appendingPathComponent("a").path, "com.apple.ResourceFork", nil, 0, 0, 0), 6)
     }
 
     func testDirectoryCloneDoesNotAdoptAddedOrEditedChildren() async throws {

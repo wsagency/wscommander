@@ -728,6 +728,11 @@ public struct PaneFileOperations: Sendable {
                     else { progress(reporter.completed(index: index + 1, path: label(source))) }
                 }
             }
+        } catch PaneOperationFailure.cancelledWithOutput(let message) {
+            let source = operation.sources.dropFirst(results.count).first
+            results.append(.init(source: source, destination: nil, outcome: .failed(message)))
+            results += operation.sources.dropFirst(results.count).map { .init(source: $0, destination: nil, outcome: .cancelled) }
+            return PaneOperationReport(items: results, wasCancelled: true)
         } catch is CancellationError {
             return PaneOperationReport(items: results + operation.sources.dropFirst(results.count).map { .init(source: $0, destination: nil, outcome: .cancelled) }, wasCancelled: true)
         } catch PaneOperationFailure.unsupported(let message) {
@@ -2014,7 +2019,11 @@ public struct PaneFileOperations: Sendable {
         if report.wasCancelled {
             // Cleanup failures carry the recovery path even when cancellation stopped the batch.
             for item in report.items {
-                if case .failed(let message) = item.outcome { throw PaneOperationFailure.failed(message) }
+                switch item.outcome {
+                case .failed(let message), .partialOutput(_, let message):
+                    throw PaneOperationFailure.cancelledWithOutput(message)
+                default: continue
+                }
             }
             throw CancellationError()
         }
@@ -2317,8 +2326,10 @@ private final class ConflictAnswers: @unchecked Sendable {
 }
 
 private enum PaneOperationFailure: Error, LocalizedError {
-    case unsupported(String), failed(String)
-    var errorDescription: String? { switch self { case .unsupported(let value), .failed(let value): value } }
+    case unsupported(String), failed(String), cancelledWithOutput(String)
+    var errorDescription: String? {
+        switch self { case .unsupported(let value), .failed(let value), .cancelledWithOutput(let value): value }
+    }
 }
 private final class PaneOperationProgressReporter: @unchecked Sendable {
     private let lock = NSLock()

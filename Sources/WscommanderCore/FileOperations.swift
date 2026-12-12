@@ -2059,6 +2059,7 @@ public struct LocalFileOperations: FileOperations {
         return true
     }
 
+    @TaskLocal static var beforeCloneSnapshot: (@Sendable (URL) -> Void)?
     @TaskLocal static var beforeClonePublication: (@Sendable (URL, URL) -> Void)?
     @TaskLocal static var afterClonePublication: (@Sendable (URL) -> Void)?
 
@@ -2083,22 +2084,39 @@ public struct LocalFileOperations: FileOperations {
                   unlinkat(parent, name, AT_REMOVEDIR) == 0 else { throw Self.stagedEntryKept(at: workURL.path) }
         }
         guard info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o700,
-              (try? smbReservationHasNoACL(work, at: workURL)) == true else {
+              (try? Self.hasNoExtendedACL(work, path: workURL.path)) == true else {
             try removeEmptyWorkshop()
             return nil
         }
         var before: UndoReceipt.Stamp?
+        var cloned = false
         let result: Bool?
         do {
+            let original = UndoReceipt.CloneProof()
+            let sourceStamp = UndoReceipt.Stamp.read(source, in: sourceDirectory, component: ".", collecting: original)
             try Task.checkCancellation()
+            try requireTransferDestination(folder, in: parent)
+            guard StagedEntry.identity(named: name, in: parent) == stage.created,
+                  StagedEntry.identity(at: workURL) == stage.created else {
+                throw Self.stagedEntryKept(at: workURL.path)
+            }
             try OperationAuthority.current?.requireFileChanges()
+            let start = clock_gettime_nsec_np(CLOCK_REALTIME)
             if try capabilities.cloneFile(sourceDescriptor: sourceDirectory, source: source,
                                           destinationDirectory: work, destinationName: "payload", destination: staged) {
+                cloned = true
+                Self.beforeCloneSnapshot?(staged)
+                let end = clock_gettime_nsec_np(CLOCK_REALTIME)
                 guard let identity = StagedEntry.identity(named: "payload", in: work) else {
                     throw Self.stagedEntryKept(at: staged.path)
                 }
-                StagedEntry.recordTree(named: "payload", in: work, into: stage.contents)
-                before = UndoReceipt.Stamp.read(staged, in: work, created: stage.contents)
+                if end >= start {
+                    let copy = UndoReceipt.CloneProof(manifest: stage.contents, interval: start...end)
+                    if let stamp = UndoReceipt.Stamp.read(staged, in: work, collecting: copy),
+                       stamp.tree != nil, sourceStamp?.tree != nil, copy.finish() == original.finish() {
+                        before = stamp
+                    }
+                }
                 Self.beforeClonePublication?(staged, output)
                 try Task.checkCancellation()
                 if let before, UndoReceipt.Stamp.read(staged, in: work, created: stage.contents) != before {
@@ -2133,7 +2151,7 @@ public struct LocalFileOperations: FileOperations {
         } catch {
             // A manifest alone cannot distinguish an in-place edit to a file
             // or its resource fork. Never discard an unverifiable payload.
-            if !stage.contents.isEmpty {
+            if cloned {
                 guard let before, before.tree != nil,
                       UndoReceipt.Stamp.read(staged, in: work, created: stage.contents) == before else {
                     throw Self.stagedEntryKept(at: staged.path)
@@ -2673,10 +2691,14 @@ public struct LocalFileOperations: FileOperations {
     }
 
     private func smbReservationHasNoACL(_ descriptor: Int32, at url: URL) throws -> Bool {
+        try Self.hasNoExtendedACL(descriptor, path: url.path)
+    }
+
+    static func hasNoExtendedACL(_ descriptor: Int32, path: @autoclosure () -> String) throws -> Bool {
         guard let acl = Darwin.acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
             let code = errno
             if code == ENOENT || code == ENOTSUP || code == EOPNOTSUPP { return true }
-            throw CorePOSIXError(code: code, path: url.path)
+            throw CorePOSIXError(code: code, path: path())
         }
         defer { Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
         // SMB can expose inherited or translated ACL entries on a new file. The
@@ -2684,11 +2706,11 @@ public struct LocalFileOperations: FileOperations {
         var entry: acl_entry_t?
         if Darwin.acl_get_entry(acl, ACL_FIRST_ENTRY.rawValue, &entry) == 0 { return false }
         guard errno == EINVAL, Darwin.acl_valid(acl) == 0 else {
-            throw CorePOSIXError(code: errno, path: url.path)
+            throw CorePOSIXError(code: errno, path: path())
         }
         var flags: acl_flagset_t?
         guard Darwin.acl_get_flagset_np(UnsafeMutableRawPointer(acl), &flags) == 0, let flags else {
-            throw CorePOSIXError(code: errno, path: url.path)
+            throw CorePOSIXError(code: errno, path: path())
         }
         return Darwin.acl_get_flag_np(flags, ACL_FLAG_DEFER_INHERIT) == 0
             && Darwin.acl_get_flag_np(flags, ACL_FLAG_NO_INHERIT) == 0

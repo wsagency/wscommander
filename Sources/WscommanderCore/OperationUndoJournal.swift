@@ -52,14 +52,14 @@ public struct OperationUndoJournal {
         self.capacity = max(1, capacity)
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         let document = try JSONDecoder().decode(Document.self, from: Data(contentsOf: fileURL))
-        guard document.version == 1, document.records.reduce(0, { $0 + $1.items.count }) <= 1024,
+        guard (1...2).contains(document.version), document.records.reduce(0, { $0 + $1.items.count }) <= 1024,
               document.records.allSatisfy({ Self.valid($0.items) }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        // Old copy records could have adopted descendants after publication.
+        // Old copy records could have adopted descendants during staging or after publication.
         // Never replay even one side of such a transaction.
         let trusted = document.records.filter { record in
-            !record.items.contains { $0.kind == .copy && $0.stamp.tree != nil && $0.ownedTree != true }
+            !record.items.contains { $0.kind == .copy && $0.stamp.tree != nil && (document.version < 2 || $0.ownedTree != true) }
         }
         history.publish(Array(trusted.suffix(self.capacity)))
     }
@@ -161,7 +161,7 @@ public struct OperationUndoJournal {
     }
 
     private mutating func save(_ updated: [Record]) throws {
-        let data = try JSONEncoder().encode(Document(version: 1, records: updated))
+        let data = try JSONEncoder().encode(Document(version: 2, records: updated))
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: fileURL, options: .atomic)
         history.publish(updated)
@@ -260,6 +260,93 @@ struct UndoReceipt: Codable, Equatable, Sendable {
         }
     }
 
+    /// Independent evidence from the held source before fclonefileat. A staged
+    /// listing alone could adopt edits made before its first entry was read.
+    final class CloneProof {
+        private let manifest: StagedEntry.Manifest?
+        private let interval: ClosedRange<UInt64>?
+        private var hash = SHA256()
+        private var remaining = 8 * 1024 * 1024
+
+        init(manifest: StagedEntry.Manifest? = nil, interval: ClosedRange<UInt64>? = nil) {
+            self.manifest = manifest
+            self.interval = interval
+        }
+
+        func finish() -> Data { Data(hash.finalize()) }
+
+        private func add(_ bytes: Data) {
+            withUnsafeBytes(of: bytes.count) { hash.update(bufferPointer: $0) }
+            hash.update(data: bytes)
+        }
+
+        func include(_ entry: stat, name: String, depth: Int, in parent: Int32) -> Bool {
+            let type = entry.st_mode & S_IFMT
+            // Once cloned, finish the bounded ownership check even on cancellation.
+            guard manifest != nil || !Task.isCancelled,
+                  type == S_IFREG || type == S_IFDIR || type == S_IFLNK else { return false }
+            if let interval {
+                let time = entry.st_ctimespec
+                guard time.tv_sec >= 0, time.tv_sec <= Int(UInt32.max),
+                      interval.contains(UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)) else { return false }
+            }
+            let flags = type == S_IFLNK ? O_SYMLINK : O_NOFOLLOW
+            let fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | flags)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            var actual = stat()
+            guard fstat(fd, &actual) == 0, Stamp(actual) == Stamp(entry),
+                  (try? LocalFileOperations.hasNoExtendedACL(fd, path: name)) == true else { return false }
+            let header = [Int64(depth), Int64(entry.st_mode), Int64(entry.st_flags), Int64(entry.st_uid),
+                          Int64(entry.st_gid), Int64(entry.st_birthtimespec.tv_sec), Int64(entry.st_birthtimespec.tv_nsec),
+                          type == S_IFDIR ? 0 : entry.st_size, type == S_IFDIR ? 0 : Int64(entry.st_mtimespec.tv_sec),
+                          type == S_IFDIR ? 0 : Int64(entry.st_mtimespec.tv_nsec)]
+            header.withUnsafeBytes { hash.update(bufferPointer: $0) }
+            add(depth == 0 ? Data() : Data(name.utf8))
+            if type == S_IFREG, entry.st_size > 0 {
+                // APFS reports the same data-stream ID for pure clones. No
+                // second read of large files, and no content-only fallback.
+                var list = attrlist()
+                list.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+                list.forkattr = attrgroup_t(ATTR_CMNEXT_CLONEID)
+                var result = [UInt32](repeating: 0, count: 3)
+                guard fgetattrlist(fd, &list, &result, 12, UInt32(FSOPT_ATTR_CMN_EXTENDED)) == 0,
+                      result[0] == 12, result[1] != 0 || result[2] != 0 else { return false }
+                result.withUnsafeBytes { hash.update(bufferPointer: $0) }
+            } else if type == S_IFLNK {
+                guard entry.st_size > 0, entry.st_size <= MAXPATHLEN else { return false }
+                var link = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+                guard readlinkat(parent, name, &link, link.count) == entry.st_size else { return false }
+                link.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0.prefix(Int(entry.st_size)))) }
+            }
+            guard attributes(fd), fstat(fd, &actual) == 0, Stamp(actual) == Stamp(entry) else { return false }
+            manifest?.record(StagedEntry.Identity(entry))
+            return true
+        }
+
+        // Include every name and value, including com.apple.ResourceFork.
+        // An unreadable, changing or oversized attribute invalidates the proof.
+        private func attributes(_ fd: Int32) -> Bool {
+            let count = flistxattr(fd, nil, 0, 0)
+            guard count >= 0, count <= remaining, count <= 65536 else { return false }
+            remaining -= count
+            var names = [UInt8](repeating: 0, count: count)
+            guard flistxattr(fd, &names, count, 0) == count, count == 0 || names.last == 0 else { return false }
+            withUnsafeBytes(of: count) { hash.update(bufferPointer: $0) }
+            for bytes in names.split(separator: 0).sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+                guard let name = String(bytes: bytes, encoding: .utf8) else { return false }
+                let size = fgetxattr(fd, name, nil, 0, 0, 0)
+                guard size >= 0, size <= remaining else { return false }
+                remaining -= size
+                var value = Data(count: size)
+                guard value.withUnsafeMutableBytes({ fgetxattr(fd, name, $0.baseAddress, size, 0, 0) }) == size else { return false }
+                add(Data(bytes))
+                add(value)
+            }
+            return true
+        }
+    }
+
     struct Stamp: Codable, Equatable, Sendable {
         let identity: Identity
         let mode: mode_t
@@ -294,12 +381,13 @@ struct UndoReceipt: Codable, Equatable, Sendable {
             modified == other.modified && tree == other.tree
         }
 
-        static func read(_ url: URL, in directory: Int32 = AT_FDCWD,
+        static func read(_ url: URL, in directory: Int32 = AT_FDCWD, component: String? = nil,
                          created: StagedEntry.Manifest? = nil, versions: CopyVersions? = nil,
-                         proving proof: AncestorProof? = nil) -> Self? {
+                         proving proof: AncestorProof? = nil, collecting clone: CloneProof? = nil) -> Self? {
             var info = stat()
-            let name = directory == AT_FDCWD ? url.path : url.lastPathComponent
+            let name = component ?? (directory == AT_FDCWD ? url.path : url.lastPathComponent)
             guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  clone?.include(info, name: name, depth: 0, in: directory) != false,
                   versions?.matches(info) != false else { return nil }
             if info.st_mode & S_IFMT != S_IFDIR { return proof == nil ? Self(info) : nil }
             // The persistent stamp hashes metadata. A directory mtime alone does not
@@ -323,6 +411,7 @@ struct UndoReceipt: Codable, Equatable, Sendable {
                     var entry = stat()
                     guard fstatat(folder, child, &entry, AT_SYMLINK_NOFOLLOW) == 0, entry.st_dev == info.st_dev,
                           created?.contains(StagedEntry.Identity(entry)) != false, versions?.matches(entry) != false,
+                          clone?.include(entry, name: child, depth: depth + 1, in: folder) != false,
                           let bytes = try? encoder.encode(Self(entry)) else { return false }
                     hash.update(data: Data(child.utf8))
                     hash.update(data: bytes)
