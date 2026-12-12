@@ -351,9 +351,8 @@ enum WscommanderAppSmoke {
             print("SMOKE_APPKIT_DURATION seconds=\(String(format: "%.3f", Date().timeIntervalSince(appKitStartedAt)))")
             print("SMOKE_RUNTIME_BEFORE_TEARDOWN seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
             fflush(stdout)
-            if smoke.succeeded, requestedPhase == nil || requestedPhase == .contextMenu {
+            if smoke.succeeded, requestedPhase == .contextMenu {
                 try runPaneContextMenuSmoke(appDelegate: appDelegate, home: home)
-                print("SMOKE PHASE PASS: context-menu (row, marked-selection, folder, mixed-selection, empty-area, Brief, Copy Path, Open With)")
             }
             if requestedPhase != .deleteNoTrash {
                 try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
@@ -963,8 +962,9 @@ private final class AppKitSmoke {
     private var uploadSource: URL { targetPath.appendingPathComponent("upload-source", isDirectory: true) }
     private var downloadTarget: URL { targetPath.appendingPathComponent("download-target", isDirectory: true) }
     private var unpackTarget: URL { targetPath.appendingPathComponent("unpack-target", isDirectory: true) }
+    private var ownedSmokeHome: URL { targetPath.deletingLastPathComponent().deletingLastPathComponent() }
     private var packCancellationSource: URL {
-        targetPath.deletingLastPathComponent().deletingLastPathComponent()
+        ownedSmokeHome
             .appendingPathComponent("PackCancellation", isDirectory: true)
             .appendingPathComponent("pack-cancel-source.bin")
     }
@@ -3856,7 +3856,7 @@ private final class AppKitSmoke {
 
         // 1. Off by default; enabling creates a private endpoint inside the owned smoke home.
         let socketURL = controller.socketURL
-        let ownedHome = targetPath.deletingLastPathComponent().deletingLastPathComponent().path
+        let ownedHome = ownedSmokeHome.path
         guard socketURL.path.hasPrefix(ownedHome + "/"), socketURL.path.hasSuffix("/Wscommander/ipc/api.sock") else {
             throw smokeFailure("The automation socket is not inside the owned smoke home: \(socketURL.path)")
         }
@@ -5123,7 +5123,7 @@ private final class AppKitSmoke {
                 }
                 return
             }
-            // The menu assertions run after the run loop stops, alongside the full smoke's post-run checks.
+            // The isolated phase runs the menu assertions after the run loop stops.
             finishSmokePhase()
             succeeded = true
             timer.invalidate()
@@ -6165,6 +6165,16 @@ private final class AppKitSmoke {
             return
         }
         if !didVerifyQueuedCopies {
+            // Get Info submits its rename to the queue. The upcoming termination
+            // conflict permanently shuts that queue down in the full run.
+            if requestedPhase == nil {
+                do {
+                    try runPaneContextMenuSmoke(appDelegate: appDelegate, home: ownedSmokeHome)
+                } catch {
+                    fail(error.localizedDescription, timer: timer)
+                    return
+                }
+            }
             didVerifyQueuedCopies = true
             return
         }
@@ -13727,6 +13737,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
         pane.navigation.location == previousLocation && !pane.isListingInProgress
     }
     try? FileManager.default.removeItem(at: root)
+    print("SMOKE PHASE PASS: context-menu (row, marked-selection, folder, mixed-selection, empty-area, Brief, Copy Path, Open With)")
 }
 
 actor SmokeInjectedCredentialStore: RemoteCredentialStore {
