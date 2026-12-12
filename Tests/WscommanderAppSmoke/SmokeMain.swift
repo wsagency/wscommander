@@ -2522,7 +2522,14 @@ private final class AppKitSmoke {
         pane.refresh()
     }
     private func beginSearchReadinessPhase(timer: Timer) {
-        let controller = SearchWindowController(root: uploadSource, commandDispatcher: appDelegate.commandDispatcher)
+        appDelegate.rightPane.onActivate?()
+        appDelegate.find(nil)
+        guard let controller = application.windows.compactMap({ $0.windowController as? SearchWindowController })
+            .first(where: { $0.window?.isVisible == true }) else {
+            fail("Find Files did not open.", timer: timer)
+            return
+        }
+        controller.setRoot(uploadSource)
         phaseSearchController = controller
         controller.showWindow(self)
         phaseSearchGeneration = controller.completedSearchGeneration
@@ -3933,6 +3940,21 @@ private final class AppKitSmoke {
               rightPane.navigation.location.localStandardizedURL == targetPath.standardizedFileURL else {
             throw smokeFailure("Listing a location failed or moved a pane.")
         }
+        let hits = [leftPath.appendingPathComponent("left-marker.txt"), targetPath.appendingPathComponent("left-marker.txt")]
+        try Data("different".utf8).write(to: hits[1])
+        guard leftPane.showSearchResults(SearchPaneResults(query: "*", roots: [leftPath, targetPath], urls: hits)) else {
+            throw smokeFailure("Could not prepare search results for automation.")
+        }
+        try await wait("search hits") { !leftPane.isListingInProgress && leftPane.displayedEntries.count == 2 }
+        let hitList = try await value("pane.list", ["pane": "left"])
+        guard Set(hitList["entries"]?.arrayValue?.compactMap { $0["path"]?["path"]?.stringValue } ?? []) == Set(hits.map(\.path)) else {
+            throw smokeFailure("pane.list did not preserve the exact paths of same-named results.")
+        }
+        try await refusal("pane.select", ["pane": "left", "mode": "replace", "names": ["left-marker.txt"]], .invalidParams)
+        try await refusal("command.run", ["id": "search.feedToPane"], .commandUnavailable)
+        _ = try await value("pane.navigate", ["pane": "left", "location": local(leftPath)])
+        try FileManager.default.removeItem(at: hits[1])
+        guard !leftPane.isShowingSearchResults else { throw smokeFailure("Navigation did not exit search results.") }
         let selected = try await value("pane.select", ["pane": "left", "mode": "replace", "names": ["left-marker.txt"]])
         guard selected["selected"] == ["left-marker.txt"], leftPane.selectedEntries.map(\.name) == ["left-marker.txt"] else {
             throw smokeFailure("pane.select did not mark left-marker.txt.")
@@ -5037,6 +5059,10 @@ private final class AppKitSmoke {
             let interactionSmokePassed = verifyPaneInteractionSmoke(leftPane: leftPane, rightPane: rightPane,
                                                                     leftTable: leftTable, rightTable: rightTable)
             fputs("SMOKE_PHASE pane-interactions: interaction helper returned.\n", stderr)
+            if interactionSmokePassed {
+                do { try verifySearchPaneInteractions(leftPane, table: leftTable) }
+                catch { fail(error.localizedDescription, timer: timer); return }
+            }
             isRunningPaneInteractionSmoke = false
             guard interactionSmokePassed else {
                 fail("Pane interaction phase failed its clipboard, cursor, selection, or compare assertions.", timer: timer)
@@ -5067,6 +5093,46 @@ private final class AppKitSmoke {
             guard snapshot.resultCount == 1, !snapshot.isSearching,
                   snapshot.status.contains("1 results · Complete results") else {
                 fail("Search phase returned unexpected terminal results: rows=\(snapshot.resultCount), status=\(snapshot.status).", timer: timer)
+                return
+            }
+            isRunningPaneInteractionSmoke = true
+            defer { isRunningPaneInteractionSmoke = false }
+            let pane = appDelegate.rightPane!
+            let generation = pane.listingSnapshot.generation
+            let hit = uploadSource.appendingPathComponent("search-nested/reveal-marker.txt")
+            guard let window = phaseSearchController?.window, let content = window.contentView,
+                  let feed = findView(content, identifier: "search-feed-to-pane", as: NSButton.self),
+                  feed.isEnabled else {
+                fail("Completed search has no enabled Feed to Pane button.", timer: timer)
+                return
+            }
+            feed.performClick(nil)
+            guard awaitListing(pane, after: generation, matching: { $0.entries.map(\.id) == [.local(hit.path)] }) != nil,
+                  pane.isShowingSearchResults, !appDelegate.leftPane.isShowingSearchResults,
+                  pane.cursorEntry?.id == .local(hit.path),
+                  let table = findView(pane.view, identifier: "right-pane-table", as: CommanderTableView.self),
+                  table.tableColumn(withIdentifier: .init("path"))?.isHidden == false,
+                  appDelegate.commandDispatcher.invoke("mark.copyPaths"),
+                  NSPasteboard.general.string(forType: .string) == hit.path else {
+                fail("Feed to Pane did not expose the active pane's exact hit, path column and Copy Paths.", timer: timer)
+                return
+            }
+            let beforeShortcut = pane.listingSnapshot.generation
+            window.makeKeyAndOrderFront(nil)
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                               timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil,
+                                               characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+                  window.performKeyEquivalent(with: event), !window.isVisible,
+                  awaitListing(pane, after: beforeShortcut, matching: { $0.entries.map(\.id) == [.local(hit.path)] }) != nil else {
+                fail("Command-Return did not feed the completed search.", timer: timer)
+                return
+            }
+            let beforeExit = pane.listingSnapshot.generation
+            pane.goUp()
+            guard awaitListing(pane, after: beforeExit, matching: { $0.location == .local(self.rightPath) }) != nil,
+                  !pane.isShowingSearchResults else {
+                fail("Going up from results did not restore the original folder.", timer: timer)
                 return
             }
             phaseSearchController?.close()
@@ -7648,6 +7714,61 @@ private final class AppKitSmoke {
         fputs("SMOKE_PHASE sheet wait: click \(title) did not dismiss or replace the sheet.\n", stderr)
         return false
     }
+    private func verifySearchPaneInteractions(_ pane: PaneViewController, table: NSTableView) throws {
+        let a = leftPath.appendingPathComponent("left-marker.txt")
+        let b = rightPath.appendingPathComponent("left-marker.txt")
+        let c = targetPath.appendingPathComponent("target-marker.txt")
+        try Data("other folder".utf8).write(to: b)
+        let feed = SearchPaneResults(query: "*marker*", roots: [leftPath, rightPath, targetPath], urls: [a, b, c])
+        let tab = pane.tabs.activeID
+        let generation = pane.listingSnapshot.generation
+        pane.onActivate?()
+        pane.setViewMode(.brief)
+        guard pane.showSearchResults(feed),
+              awaitListing(pane, after: generation, matching: { $0.entries.count == 3 }) != nil,
+              pane.viewMode == .full, table.numberOfRows == 3,
+              pane.selectEntries(named: ["left-marker.txt"]) == ["left-marker.txt"], pane.markedEntries.isEmpty,
+              let row = pane.displayedEntries.firstIndex(where: { $0.id == .local(b.path) }) else {
+            throw smokeFailure("Mixed-folder results lost duplicate names or allowed ambiguous marking.")
+        }
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        pane.toggleCurrentMarkAndAdvance()
+        pane.sort = .nameDescending
+        guard pane.markedEntries.map(\.id) == [.local(b.path)], pane.displayedEntries.first?.name == c.lastPathComponent,
+              appDelegate.commandDispatcher.invoke("mark.copyPaths"), NSPasteboard.general.string(forType: .string) == b.path else {
+            throw smokeFailure("Sorting or Copy Paths lost the identity of a marked search hit.")
+        }
+        let beforeTab = pane.listingSnapshot.generation
+        pane.createTab(at: .local(targetPath))
+        guard awaitListing(pane, after: beforeTab, matching: { $0.location == .local(self.targetPath) }) != nil,
+              !pane.isShowingSearchResults else { throw smokeFailure("Search results leaked into another tab.") }
+        let beforeClose = pane.listingSnapshot.generation
+        pane.closeTab()
+        guard awaitListing(pane, after: beforeClose, matching: { $0.entries.count == 3 }) != nil,
+              pane.tabs.activeID == tab, pane.isShowingSearchResults else { throw smokeFailure("Search tab was lost.") }
+        let beforeMove = appDelegate.operationTerminalSnapshot.generation
+        let beforeRefresh = pane.listingSnapshot.generation
+        guard pane.selectEntries(named: [c.lastPathComponent]).isEmpty,
+              appDelegate.commandDispatcher.invoke("file.cutClipboard") else { throw smokeFailure("Could not cut a search hit.") }
+        appDelegate.rightPane.onActivate?()
+        guard appDelegate.commandDispatcher.invoke("file.pasteClipboard"),
+              awaitOperation(after: beforeMove, titleContaining: c.lastPathComponent),
+              awaitListing(pane, after: beforeRefresh, matching: { $0.entries.count == 2 }) != nil,
+              pane.isShowingSearchResults,
+              !FileManager.default.fileExists(atPath: c.path),
+              try Data(contentsOf: rightPath.appendingPathComponent(c.lastPathComponent)) == Data("target fixture".utf8) else {
+            throw smokeFailure("Moving a search hit did not reconcile the virtual listing.")
+        }
+        let beforeExit = pane.listingSnapshot.generation
+        guard let exit = findView(pane.view, identifier: "pane-left-exit-search", as: NSButton.self) else {
+            throw smokeFailure("Search results did not have an exit button.")
+        }
+        exit.performClick(nil)
+        guard awaitListing(pane, after: beforeExit, matching: { $0.location == .local(self.leftPath) }) != nil,
+              !pane.isShowingSearchResults, pane.viewMode == .brief else { throw smokeFailure("Search exit lost the prior view.") }
+        print("SMOKE ASSERT PASS: mixed-folder marks, sort, tab isolation, move, refresh and exit")
+    }
+
     private func verifyPaneInteractionSmoke(leftPane: PaneViewController, rightPane: PaneViewController,
                                             leftTable: CommanderTableView, rightTable: CommanderTableView) -> Bool {
         let board = NSPasteboard.general

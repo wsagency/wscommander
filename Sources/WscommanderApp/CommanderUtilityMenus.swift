@@ -92,12 +92,20 @@ final class CommanderUtilityMenus: NSObject {
             return true
         }
         guard localDirectory != nil else { return false }
+        if pane.isShowingSearchResults {
+            switch commandID {
+            case "utility.synchronizeDirectories", "utility.createChecksums", "mark.saveSelection",
+                 "mark.loadSelection", "mark.restoreClipboardSelection":
+                return false
+            default: break
+            }
+        }
         switch commandID {
         case "utility.synchronizeDirectories":
-            return localDirectory(for: leftPane()) != nil && localDirectory(for: rightPane()) != nil
+            return !otherPane().isShowingSearchResults && localDirectory(for: leftPane()) != nil && localDirectory(for: rightPane()) != nil
         case "utility.splitFile", "utility.combineFiles", "utility.createSymbolicLink",
              "utility.createHardLink", "utility.encodeFile", "utility.decodeFile":
-            return localDirectory(for: otherPane()) != nil
+            return !otherPane().isShowingSearchResults && localDirectory(for: otherPane()) != nil
         case "utility.compareContent":
             return selectedLocalEntries.count >= 2 || localDirectory(for: otherPane()) != nil
         default:

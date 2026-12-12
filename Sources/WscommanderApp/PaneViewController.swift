@@ -91,6 +91,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private let contentHost = NSView()
     private var thumbnailControls: NSStackView { collectionPresentation.thumbnailControls }
     private var branchViewAdapter: PaneBranchViewAdapter!
+    private var searchResultsByTab: [UUID: SearchPaneResults] = [:]
+    private var searchResults: SearchPaneResults? { searchResultsByTab[tabs.activeID] }
+    private var searchPaths: [PaneEntryID: String] = [:]
+    private let exitSearchButton = NSButton(title: String(localized: "Exit Search"), target: nil, action: nil)
+    var isShowingSearchResults: Bool { searchResults != nil }
+    private var usesFlatTable: Bool { isShowingSearchResults || branchViewAdapter.isActive }
     private let dragDropAdapter = PaneDragDropAdapter()
     private let quickLookAdapter = PaneQuickLookPreviewAdapter()
     private(set) lazy var contextMenuController = PaneContextMenuController { [weak self] in
@@ -159,12 +165,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var sort: DirectorySort {
         didSet { if isViewLoaded { updateVisibleRows(); onSortChanged?() } }
     }
-    var viewMode: PaneViewMode { tabs.activeViewMode }
+    var viewMode: PaneViewMode { isShowingSearchResults ? .full : tabs.activeViewMode }
     var isBranchViewActive: Bool { branchViewAdapter.isActive }
     var isSelectedBranchViewActive: Bool { branchViewAdapter.isSelectedOnly }
     var isShowingOnlySelected: Bool { showOnlySelected }
     var canCancelBranchListing: Bool { branchViewAdapter.isLoading }
-    var canShowBranchView: Bool { if case .local = navigation.location { true } else { false } }
+    var canShowBranchView: Bool { if case .local = navigation.location { !isShowingSearchResults } else { false } }
     var canShowSelectedBranchView: Bool {
         canShowBranchView && selectedEntries.contains { $0.isDirectory && $0.name != ".." }
     }
@@ -309,7 +315,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         dragDropAdapter.setCallbacks(PaneDragDropCallbacks(
             visibleEntries: { [weak self] in self?.visibleEntries ?? [] },
             location: { [weak self] in self?.navigation.location ?? .local(FileManager.default.homeDirectoryForCurrentUser) },
-            capabilities: { [weak self] in self?.currentCapabilities ?? [] },
+            capabilities: { [weak self] in self?.isShowingSearchResults == true ? [] : self?.currentCapabilities ?? [] },
             childLocation: { [weak self] entry, location in self?.router.childLocation(for: entry, in: location) },
             navigate: { [weak self] location in self?.navigate(.openLocation(location)) },
             onDropEntries: { [weak self] entries, location, move in self?.onDropEntries?(entries, location, move) },
@@ -425,13 +431,16 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         filterField.font = uiTypography.regular
         status.font = uiTypography.small
         headerHeightConstraint?.constant = max(native ? 36 : 28, pathField.intrinsicContentSize.height + 6)
-        filterWidthConstraint?.constant = native ? 130 : 180
+        filterWidthConstraint?.constant = filterWidth
         status.textColor = appearance.palette.statusText
         tabStripAdapter.applyTheme(appearance.theme)
     }
 
     private var headerHeightConstraint: NSLayoutConstraint?
     private var filterWidthConstraint: NSLayoutConstraint?
+    private var filterWidth: CGFloat {
+        isShowingSearchResults ? 100 : (panelSettings.workspaceAppearance.theme.usesNativeStyle ? 130 : 180)
+    }
 
     private func rowHeight(for density: RowDensity) -> CGFloat {
         let base: CGFloat
@@ -483,10 +492,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                         recursiveSizes: recursiveSizes,
                                         calculatingRecursiveSizeIDs: calculatingRecursiveSizeIDs,
                                         recursiveSizeProgress: recursiveSizeProgress,
-                                        branchPaths: branchViewAdapter.paths,
+                                        branchPaths: isShowingSearchResults ? searchPaths : branchViewAdapter.paths,
                                         cutEntryIDs: cutEntryIDs, settings: panelSettings,
-                                        mode: tabs.activeViewMode,
+                                        mode: viewMode,
                                         isBranchView: branchViewAdapter.isActive,
+                                        isSearchResults: isShowingSearchResults,
                                         rowHeight: rowHeight(for: panelSettings.rowDensity),
                                         columnLayouts: columnLayouts,
                                         metadataValue: { [weak self] entry, column in
@@ -548,6 +558,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         header.addArrangedSubview(pathField)
         header.addArrangedSubview(filterField)
         header.addArrangedSubview(branchViewAdapter.cancelButton)
+        exitSearchButton.target = self
+        exitSearchButton.action = #selector(exitSearch)
+        exitSearchButton.setAccessibilityIdentifier("pane-\(paneID)-exit-search")
+        exitSearchButton.setAccessibilityLabel(exitSearchButton.title)
+        exitSearchButton.isHidden = true
+        header.addArrangedSubview(exitSearchButton)
         table.onSwitchPane = { [weak self] in self?.onSwitchPane?() }
         status.setAccessibilityIdentifier("pane-\(paneID)-status")
         status.setAccessibilityLabel(String(localized: "Pane status"))
@@ -716,7 +732,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
 
-    private var usesCollectionPresentation: Bool { !branchViewAdapter.isActive && tabs.activeViewMode != .full }
+    private var usesCollectionPresentation: Bool { !usesFlatTable && tabs.activeViewMode != .full }
     private var currentSelectedIndexes: IndexSet {
         IndexSet(visibleEntries.indices.filter {
             visibleEntries[$0].name != ".." && selectedIDs.contains(visibleEntries[$0].id)
@@ -767,6 +783,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         trackedSelectedRows = indexes
     }
     func setViewMode(_ mode: PaneViewMode) {
+        if isShowingSearchResults {
+            tabs.activeViewMode = mode
+            exitSearch()
+            onViewModeChanged?()
+            return
+        }
         let wasBranchView = branchViewAdapter.isActive
         if wasBranchView { cancelBranchView() }
         guard tabs.activeViewMode != mode || wasBranchView else { return }
@@ -814,7 +836,27 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         isListing = false
         pendingListingPublication = false
     }
+    func showSearchResults(_ results: SearchPaneResults) -> Bool {
+        guard case .local = navigation.location, !results.urls.isEmpty else { return false }
+        searchResultsByTab[tabs.activeID] = results
+        displayActiveTab()
+        return true
+    }
+
+    @objc private func exitSearch() {
+        searchResultsByTab[tabs.activeID] = nil
+        displayActiveTab()
+    }
+
+    func recordSearchRenames(_ replacements: [String: URL]) {
+        guard !replacements.isEmpty else { return }
+        for id in searchResultsByTab.keys {
+            searchResultsByTab[id]?.recordRenames(replacements)
+        }
+    }
+
     func toggleBranchView(selectedOnly: Bool) {
+        guard !isShowingSearchResults else { return }
         if branchViewAdapter.isActive {
             cancelBranchView()
             sourceEntries = []
@@ -1091,8 +1133,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         return true
     }
 
-    var canUseBriefNavigation: Bool { tabs.activeViewMode == .brief && !branchViewAdapter.isActive }
-    var canUseThumbnailNavigation: Bool { tabs.activeViewMode == .thumbnails && !branchViewAdapter.isActive }
+    var canUseBriefNavigation: Bool { tabs.activeViewMode == .brief && !usesFlatTable }
+    var canUseThumbnailNavigation: Bool { tabs.activeViewMode == .thumbnails && !usesFlatTable }
     var commandBindingScope: BindingScope { canUseBriefNavigation ? .paneBrief : .pane }
     func moveBriefCursor(_ direction: KeyDirection, modifiers: KeyModifiers) -> Bool {
         guard canUseBriefNavigation else { return false }
@@ -1682,6 +1724,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             cancelRecursiveSizeCalculation(notifyStatus: true)
             return
         }
+        if isShowingSearchResults && filterField.stringValue.isEmpty {
+            exitSearch()
+            return
+        }
         super.cancelOperation(sender)
     }
 
@@ -1795,6 +1841,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func exchangeContents(with other: PaneViewController) {
         let previousTabs = tabs
+        let previousSearchResults = searchResultsByTab
+        searchResultsByTab = other.searchResultsByTab
+        other.searchResultsByTab = previousSearchResults
         let previousSort = sort
         let previousRestoreTracker = restoreTracker
         tabs = other.tabs
@@ -1806,7 +1855,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         displayActiveTab()
         other.displayActiveTab()
     }
-    func goUp() { navigate(.up) }
+    func goUp() { if isShowingSearchResults { exitSearch() } else { navigate(.up) } }
     func goHome() { navigate(.home) }
     func goToLocation(_ location: PaneLocation) { navigate(.openLocation(location)) }
     func reveal(_ fileURL: URL) {
@@ -1840,7 +1889,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             setStatus(error.localizedDescription)
         }
     }
-    func goBack() { navigate(.back) }
+    func goBack() { if isShowingSearchResults { exitSearch() } else { navigate(.back) } }
     func goForward() { navigate(.forward) }
     func refresh(selecting name: String? = nil, origin: PaneViewChangeOrigin? = nil) {
         let selectionOrigin = ViewChangeTurn.origin(ofPendingWork: pendingAutomationOrigin ?? origin)
@@ -1854,7 +1903,17 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         loadDirectory(selecting: name, origin: origin)
     }
 
+    func hasAmbiguousName(in names: Set<String>) -> Bool {
+        guard usesFlatTable, !names.isEmpty else { return false }
+        var seen = Set<String>()
+        return sourceEntries.contains { names.contains($0.name) && !seen.insert($0.name).inserted }
+    }
+
     private func selectPendingEntryIfAvailable() {
+        if case .name(let name) = pendingSelection?.target, hasAmbiguousName(in: [name]) {
+            pendingSelection = nil
+            return
+        }
         guard let selection = pendingSelection,
               let row = visibleEntries.firstIndex(where: selection.target.matches) else { return }
         pendingSelection = nil
@@ -1909,7 +1968,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func closeTab() {
         onActivate?()
+        let closedID = tabs.activeID
         guard tabs.closeActiveTab() else { return }
+        searchResultsByTab[closedID] = nil
         displayActiveTab()
     }
     func closeTab(at index: Int) {
@@ -1972,6 +2033,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         refreshCollectionPresentation()
     }
     func markEntries(named names: Set<String>) {
+        guard !hasAmbiguousName(in: names) else { return }
         let ids = Set(sourceEntries.filter { names.contains($0.name) && $0.name != ".." }.map(\.id))
         selectedIDs.formUnion(ids)
         updateVisibleRows()
@@ -1979,6 +2041,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
 
     private func displayActiveTab() {
+        cancelPendingDirectoryListing()
+        dragDropAdapter.cancelSpringLoad()
+        if isShowingSearchResults || !exitSearchButton.isHidden {
+            showOnlySelected = false
+            filterField.stringValue = ""
+            selectionModel = PaneSelectionModel()
+            searchPaths.removeAll()
+        }
         pathAutocomplete.dismiss()
         locationMenuAdapter.dismissPicker(restoreFocus: false)
         navigationRequestID = UUID()
@@ -2031,7 +2101,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let query = filterField.stringValue
         let sortValues: [PaneEntryID: String]
         if let column = PaneVisibleRows.metadataSortColumn(for: sort) {
-            if column == .location {
+            if column == .location && isShowingSearchResults {
+                sortValues = searchPaths
+            } else if column == .location {
                 refreshLocationContext()
                 sortValues = Dictionary(uniqueKeysWithValues: sourceEntries.map { ($0.id, locationDisplay(for: $0).text) })
             } else {
@@ -2045,7 +2117,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             : selectedIDs
         let input = PaneVisibleRowsInput(
             sourceEntries: sourceEntries,
-            showHiddenFiles: showHiddenFiles,
+            showHiddenFiles: isShowingSearchResults || showHiddenFiles,
             showOnlySelected: showOnlySelected && !branchViewAdapter.isActive,
             selectedIDs: effectiveFilterIDs,
             query: query,
@@ -2090,7 +2162,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             && selectedIDs.allSatisfy { !sourceIDs.contains($0) }
         visibleEntries = prepared.entries
         visibleStatistics = prepared.statistics
-        if !branchViewAdapter.isActive, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
+        if !usesFlatTable, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
         if branchViewAdapter.isActive { visibleStatistics = PaneEntryStatistics(entries: visibleEntries, recursiveSizes: recursiveSizes) }
         let entriesUnchanged = sameLocationReload
             && !branchViewAdapter.isActive
@@ -2121,8 +2193,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         updateStatus()
         table.tableColumns.forEach { column in
             let identifier = column.identifier.rawValue
-            let label = PaneColumn(rawValue: identifier)?.title ?? (identifier == "path" ? "Path" : identifier)
-            let isSortColumn = identifier == "modified" ? sort.column == .date : sort.column.rawValue == identifier
+            let label = PaneColumn(rawValue: identifier)?.title ?? (identifier == "path" ? String(localized: "Path") : identifier)
+            let isSortColumn = isShowingSearchResults && sort.column == .location
+                ? identifier == "path"
+                : (identifier == "modified" ? sort.column == .date : sort.column.rawValue == identifier)
             column.title = label + (isSortColumn ? (sort.ascending ? " ▲" : " ▼") : "")
         }
         if let selection = pendingSelection {
@@ -2240,6 +2314,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     @discardableResult
     func selectEntries(named names: Set<String>, extendSelection: Bool = false) -> [String] {
+        guard !hasAmbiguousName(in: names) else { return names.sorted() }
         var indexes = extendSelection ? currentSelectedIndexes : IndexSet()
         var foundNames = Set<String>()
         var firstRow: Int?
@@ -2258,6 +2333,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     func deselectEntries(named names: Set<String>) {
+        guard !hasAmbiguousName(in: names) else { return }
         var indexes = currentSelectedIndexes
         for (row, entry) in visibleEntries.enumerated() where names.contains(entry.name) { indexes.remove(row) }
         setSelectedRows(indexes)
@@ -2317,19 +2393,28 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let side = String(localized: paneID == "left" ? "Left pane" : "Right pane")
         return "\(side), \(router.displayString(for: navigation.location))"
     }
+    func searchDisplayTitle(for tabID: UUID) -> String? {
+        guard let results = searchResultsByTab[tabID] else { return nil }
+        return String(localized: "Search results") + " · " + results.query + " · " + results.roots.map(\.path).joined(separator: ", ")
+    }
+
     private func updatePathDisplay() {
         guard isViewLoaded else { return }
+        exitSearchButton.isHidden = !isShowingSearchResults
+        filterWidthConstraint?.constant = filterWidth
+        let searchTitle = searchDisplayTitle(for: tabs.activeID)
+        pathField.cell?.lineBreakMode = isShowingSearchResults ? .byTruncatingTail : .byTruncatingHead
         if pathField.currentEditor() == nil {
-            pathField.stringValue = displayedPath(for: navigation.location)
+            pathField.stringValue = searchTitle ?? displayedPath(for: navigation.location)
             pathField.setAccessibilityValue(pathField.stringValue)
         }
-        table.setAccessibilityLabel(accessibilityPaneLabel)
+        table.setAccessibilityLabel(searchTitle.map { accessibilityPaneLabel + ", " + $0 } ?? accessibilityPaneLabel)
         let router = self.router
         locationMenuAdapter.render(location: navigation.location,
                                    recentLocations: navigation.recentLocations,
                                    sizeFormat: panelSettings.sizeFormat,
                                    displayString: { router.displayString(for: $0) })
-        pathField.toolTip = locationMenuAdapter.currentLocationToolTip
+        pathField.toolTip = searchTitle ?? locationMenuAdapter.currentLocationToolTip
     }
     private func displayedPath(for location: PaneLocation) -> String {
         guard case .local(let url) = location else { return router.displayString(for: location) }
@@ -2350,6 +2435,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         tabStripAdapter.render(
             navigations: tabs.navigations,
             activeIndex: tabs.activeIndex,
+            titleOverride: { self.searchDisplayTitle(for: self.tabs.ids[$0]) },
             displayString: { router.displayString(for: $0) },
             toolTip: { location in
                 locationMenu?.locationToolTip(
@@ -2449,6 +2535,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let listingRequest = plan.map { listingModel.begin($0, selecting: selectionName) }
             ?? listingModel.beginRefresh(selecting: selectionName)
         self.listingRequest = listingRequest
+        let feed = listingRequest.isNavigation ? nil : searchResults
         let isNavigation = listingRequest.destination != navigation.location
         if isNavigation || origin == .user {
             cancelRecursiveSizeCalculation(notifyStatus: false)
@@ -2503,7 +2590,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 promptRemoteOnListing = false
             }
             do {
-                let listing = try await router.list(destination)
+                let listing: PaneListing
+                if let feed { listing = try await feed.listing() }
+                else { listing = try await router.list(destination) }
                 guard !Task.isCancelled, generation == request else { return }
                 let didCommitListing = listingModel.commit(listingRequest, listing: listing)
                 guard didCommitListing else {
@@ -2514,7 +2603,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 }
                 listingError = nil
                 showsFullDiskAccessPrompt = false
-                let didChangeLocation = listingModel.navigation.location != tabs.activeNavigation.location
+                let leavingSearch = isShowingSearchResults && feed == nil
+                if leavingSearch {
+                    searchResultsByTab[tabID] = nil
+                    searchPaths.removeAll()
+                    showOnlySelected = false
+                    selectionModel = PaneSelectionModel()
+                    displayedLocation = nil
+                }
+                let didChangeLocation = listingModel.navigation.location != tabs.activeNavigation.location || leavingSearch
                 tabs.activeNavigation = listingModel.navigation
                 if didChangeLocation { filterField.stringValue = "" }
                 if didChangeLocation {
@@ -2530,6 +2627,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 connectionState = listing.connectionState
                 currentCapabilities = listing.capabilities
                 sourceEntries = listing.entries
+                if feed != nil {
+                    searchPaths = Dictionary(uniqueKeysWithValues: listing.entries.compactMap { entry in
+                        guard case .local(let url) = entry.reference else { return nil }
+                        return (entry.id, url.deletingLastPathComponent().path)
+                    })
+                    selectedIDs.formIntersection(searchPaths.keys)
+                }
+                if leavingSearch { updatePresentation() }
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }
                 if let name = listingRequest.cursorTargetName { pendingSelection = PendingSelection(target: .name(name), origin: origin) }
@@ -2549,7 +2654,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 self.listingRequest = nil
                 if case .remote = destination { connectionState = .failed(error.localizedDescription) }
                 if isRestore, restoreUnavailableLocation(destination, tab: tabID, error: error, origin: origin) { return }
-                pathField.stringValue = router.displayString(for: navigation.location)
+                updatePathDisplay()
                 listingError = String.localizedStringWithFormat(
                     String(localized: "%1$@: %2$@"), router.displayString(for: destination), error.localizedDescription
                 )
@@ -2562,7 +2667,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                     return false
                 }()
                 updateStatus()
-                if watchToken == nil { startWatching(navigation.location) }
+                if !isShowingSearchResults, watchToken == nil { startWatching(navigation.location) }
             }
         }
     }

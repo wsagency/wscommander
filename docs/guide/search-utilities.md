@@ -38,6 +38,17 @@ Press Cmd+F to search the active pane, the selected folders, or whole local volu
 - Turn on **Search in archives** to look inside nested ZIP, TAR, and 7z entries.
 - Save a search as a reusable JSON template, or switch to indexed Spotlight search.
 
+## Work with search results in a pane
+
+After a search finishes, click **Feed to Pane** or press Cmd+Return. The active local tab shows the local matches and their parent folders. Entries inside archives stay in **Find Files**.
+
+- Mark rows and press F5 to copy or F6 to move them to the other pane. If two items would have the same name, transfer them separately.
+- Press Shift+Cmd+M to rename items in their own folders. Select folders separately from their contents.
+- Refresh to check the original paths again. Run a new search to find new matches.
+- Click **Exit Search** or go up to return to the tab’s folder. The results last only for this session.
+
+> **Warning:** F8 acts on the original items in their respective folders.
+
 ## Rename many files at once
 
 Select files and press Shift+Cmd+M to open Batch Rename. It shows the old and new names side by side while you type.

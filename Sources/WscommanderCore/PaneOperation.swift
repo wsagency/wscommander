@@ -207,7 +207,18 @@ public struct PaneFileOperations: Sendable {
     @TaskLocal private static var pinnedRemoteGenerations: [String: Int]?
     private let local: any FileOperations
     private let remote: RemotePaneLocationProvider
-    public init(local: any FileOperations = LocalFileOperations(), remote: RemotePaneLocationProvider) { self.local = local; self.remote = remote }
+    private let conflictDescription: @Sendable (LocalSelectionConflict) -> String
+    public init(local: any FileOperations = LocalFileOperations(), remote: RemotePaneLocationProvider,
+                conflictDescription: @escaping @Sendable (LocalSelectionConflict) -> String = { conflict in
+                    switch conflict {
+                    case .nestedItems: return CocoaError(.fileWriteInvalidFileName).localizedDescription
+                    case .duplicateName(let name): return "\(name): \(CocoaError(.fileWriteFileExists).localizedDescription)"
+                    }
+                }) {
+        self.local = local
+        self.remote = remote
+        self.conflictDescription = conflictDescription
+    }
 
     /// A UI rename bypasses FIFO only after reserving its paths against started operations.
     /// Dedicated API requests use `perform` through the queue, with their existing authority.
@@ -261,6 +272,9 @@ public struct PaneFileOperations: Sendable {
                  confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation,
                  remoteGenerations: [String: Int]?, beforeTransferItem: TransferCheckpoint?,
                  progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
+        if let conflict = LocalSelectionConflict.check(operation) {
+            return unsupported(operation, conflictDescription(conflict))
+        }
         if let directCopy = operation.directCopy {
             return await directCopy.perform(operation, beforeItem: beforeTransferItem, progress: progress)
         }

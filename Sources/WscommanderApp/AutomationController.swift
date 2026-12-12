@@ -161,10 +161,10 @@ final class AutomationController: AutomationHost {
             side: pane === app.leftPane ? .left : .right,
             isActive: pane === app.activePane,
             location: pane.navigation.location,
-            displayPath: pane.router.displayString(for: pane.navigation.location),
+            displayPath: pane.searchDisplayTitle(for: pane.tabs.activeID) ?? pane.router.displayString(for: pane.navigation.location),
             tabs: pane.tabs.navigations.enumerated().map { index, navigation in
                 AutomationTabState(location: navigation.location,
-                                   displayPath: pane.router.displayString(for: navigation.location),
+                                   displayPath: pane.searchDisplayTitle(for: pane.tabs.ids[index]) ?? pane.router.displayString(for: navigation.location),
                                    isActive: index == pane.tabs.activeIndex)
             },
             viewMode: pane.viewMode, sort: pane.sort, showsHiddenFiles: pane.showHiddenFiles,
@@ -264,6 +264,9 @@ final class AutomationController: AutomationHost {
     func select(_ selector: AutomationPaneSelector, mode: AutomationSelectionMode, names: [String],
                 pattern: String?) async throws -> AutomationSelectionResult {
         let pane = pane(selector, in: try readyApp())
+        guard !pane.hasAmbiguousName(in: Set(names)) else {
+            throw AutomationError(.invalidParams, "A name matches multiple entries in this pane.", path: "params.names")
+        }
         var missing: [String] = []
         ViewChangeTurn.automation {
             switch mode {

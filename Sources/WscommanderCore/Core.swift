@@ -848,6 +848,7 @@ public struct PaneListingRequest: Sendable {
     public let destination: PaneLocation
     /// Name of the entry that should receive the cursor once this listing commits.
     public let cursorTargetName: String?
+    public var isNavigation: Bool { plan != nil }
     fileprivate let plan: NavigationPlan?
 }
 

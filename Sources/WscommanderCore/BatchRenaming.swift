@@ -606,8 +606,9 @@ public struct BatchRenameExecutor: Sendable {
         }
 
         let sourceURLs = plan.pairs.map(\.source)
+        var seen = Set<URL>()
         for i in sourceURLs.indices {
-            if sourceURLs[..<i].contains(sourceURLs[i]) {
+            if !seen.insert(sourceURLs[i]).inserted {
                 issues.append(BatchRenameIssue(kind: .duplicateSource, pairIndices: [i], message: String(localized: "The same source item appears more than once in the selection.", bundle: .main, comment: "Batch rename error.")))
             }
         }
@@ -615,44 +616,51 @@ public struct BatchRenameExecutor: Sendable {
             issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: String(localized: "‘\(pair.newName)’ is not a valid single filename component.", bundle: .main, comment: "Batch rename error.")))
         }
 
-        let parent = plan.pairs[0].source.deletingLastPathComponent().standardizedFileURL
-        if plan.pairs.contains(where: { $0.source.deletingLastPathComponent().standardizedFileURL != parent || $0.destination.deletingLastPathComponent().standardizedFileURL != parent }) {
-            issues.append(BatchRenameIssue(kind: .differentDirectory, pairIndices: Array(plan.pairs.indices), message: String(localized: "All selected items and targets must be in the same directory.", bundle: .main, comment: "Batch rename error.")))
+        // Every pair stays in its own directory. Validate all directories before
+        // staging anything, retaining the original preview indices and rollback order.
+        let groups = Dictionary(grouping: plan.pairs.indices) { sourceURLs[$0].deletingLastPathComponent().standardizedFileURL }
+        if plan.pairs.contains(where: {
+            $0.source.deletingLastPathComponent().standardizedFileURL != $0.destination.deletingLastPathComponent().standardizedFileURL
+        }) || (groups.count > 1 && LocalSelectionConflict.containsNestedItems(sourceURLs)) {
+            issues.append(BatchRenameIssue(kind: .differentDirectory, pairIndices: Array(plan.pairs.indices), message: String(localized: "Keep each item in its own folder and select folders separately from their contents.", bundle: .main, comment: "Batch rename error.")))
             return uniqueIssues(issues)
         }
 
-        let caseSensitive = fileSystem.isCaseSensitive(at: parent)
-        for i in plan.pairs.indices {
-            let name = plan.pairs[i].newName
-            let duplicates = plan.pairs.indices.filter { $0 < i && namesEqual(name, plan.pairs[$0].newName, caseSensitive: caseSensitive) }
-            if !duplicates.isEmpty {
-                issues.append(BatchRenameIssue(kind: .duplicateTarget, pairIndices: duplicates + [i], message: String(localized: "Two selected items would have the same target name on this volume.", bundle: .main, comment: "Batch rename error.")))
-            }
-        }
-
-        let entries: [URL]
-        do { entries = try fileSystem.listEntries(in: parent) }
-        catch {
-            issues.append(BatchRenameIssue(kind: .unreadableDirectory, pairIndices: Array(plan.pairs.indices), message: String(localized: "Could not inspect the target directory: \(error.localizedDescription)", bundle: .main, comment: "Batch rename error.")))
-            return uniqueIssues(issues)
-        }
-
-        for (index, pair) in plan.pairs.enumerated() {
-            do { _ = try fileSystem.identity(of: pair.source) }
-            catch {
-                issues.append(BatchRenameIssue(kind: .missingSource, pairIndices: [index], message: String(localized: "The selected source is unavailable: \(error.localizedDescription)", bundle: .main, comment: "Batch rename error.")))
-            }
-        }
-
-        for (index, pair) in plan.pairs.enumerated() {
-            for entry in entries where namesEqual(entry.lastPathComponent, pair.newName, caseSensitive: caseSensitive) {
-                let selectedEntry = plan.pairs.contains { selected in
-                    selected.source.deletingLastPathComponent().standardizedFileURL == parent &&
-                    namesEqual(entry.lastPathComponent, selected.source.lastPathComponent, caseSensitive: caseSensitive)
+        for (parent, indices) in groups {
+            let caseSensitive = fileSystem.isCaseSensitive(at: parent)
+            for i in indices {
+                let name = plan.pairs[i].newName
+                let duplicates = indices.filter { $0 < i && namesEqual(name, plan.pairs[$0].newName, caseSensitive: caseSensitive) }
+                if !duplicates.isEmpty {
+                    issues.append(BatchRenameIssue(kind: .duplicateTarget, pairIndices: duplicates + [i], message: String(localized: "Two selected items would have the same target name on this volume.", bundle: .main, comment: "Batch rename error.")))
                 }
-                if !selectedEntry {
-                    issues.append(BatchRenameIssue(kind: .existingDestination, pairIndices: [index], message: String(localized: "A target named ‘\(pair.newName)’ already exists outside the selection.", bundle: .main, comment: "Batch rename error.")))
-                    break
+            }
+
+            let entries: [URL]
+            do { entries = try fileSystem.listEntries(in: parent) }
+            catch {
+                issues.append(BatchRenameIssue(kind: .unreadableDirectory, pairIndices: indices, message: String(localized: "Could not inspect the target directory: \(error.localizedDescription)", bundle: .main, comment: "Batch rename error.")))
+                continue
+            }
+
+            for index in indices {
+                let pair = plan.pairs[index]
+                do { _ = try fileSystem.identity(of: pair.source) }
+                catch {
+                    issues.append(BatchRenameIssue(kind: .missingSource, pairIndices: [index], message: String(localized: "The selected source is unavailable: \(error.localizedDescription)", bundle: .main, comment: "Batch rename error.")))
+                }
+            }
+
+            for index in indices {
+                let pair = plan.pairs[index]
+                for entry in entries where namesEqual(entry.lastPathComponent, pair.newName, caseSensitive: caseSensitive) {
+                    let selectedEntry = indices.contains { i in
+                        namesEqual(entry.lastPathComponent, sourceURLs[i].lastPathComponent, caseSensitive: caseSensitive)
+                    }
+                    if !selectedEntry {
+                        issues.append(BatchRenameIssue(kind: .existingDestination, pairIndices: [index], message: String(localized: "A target named ‘\(pair.newName)’ already exists outside the selection.", bundle: .main, comment: "Batch rename error.")))
+                        break
+                    }
                 }
             }
         }

@@ -604,6 +604,33 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         "codeLanguage": null
       },
       {
+        "heading": "Work with search results in a pane",
+        "anchor": "work-with-search-results-in-a-pane",
+        "body": "After a search finishes, click Feed to Pane or press Cmd+Return. The active local tab shows the local matches and their parent folders. Entries inside archives stay in Find Files.",
+        "bodyHtml": "After a search finishes, click <strong>Feed to Pane</strong> or press Cmd+Return. The active local tab shows the local matches and their parent folders. Entries inside archives stay in <strong>Find Files</strong>.",
+        "bullets": [
+          "Mark rows and press F5 to copy or F6 to move them to the other pane. If two items would have the same name, transfer them separately.",
+          "Press Shift+Cmd+M to rename items in their own folders. Select folders separately from their contents.",
+          "Refresh to check the original paths again. Run a new search to find new matches.",
+          "Click Exit Search or go up to return to the tab’s folder. The results last only for this session."
+        ],
+        "bulletsHtml": [
+          "Mark rows and press F5 to copy or F6 to move them to the other pane. If two items would have the same name, transfer them separately.",
+          "Press Shift+Cmd+M to rename items in their own folders. Select folders separately from their contents.",
+          "Refresh to check the original paths again. Run a new search to find new matches.",
+          "Click <strong>Exit Search</strong> or go up to return to the tab’s folder. The results last only for this session."
+        ],
+        "callouts": [
+          {
+            "kind": "warning",
+            "text": "F8 acts on the original items in their respective folders.",
+            "html": "F8 acts on the original items in their respective folders."
+          }
+        ],
+        "code": null,
+        "codeLanguage": null
+      },
+      {
         "heading": "Rename many files at once",
         "anchor": "rename-many-files-at-once",
         "body": "Select files and press Shift+Cmd+M to open Batch Rename. It shows the old and new names side by side while you type.",
@@ -642,7 +669,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         "codeLanguage": null
       }
     ],
-    "plainText": "Find files\nPress Cmd+F to search the active pane, the selected folders, or whole local volumes. You can match file names by wildcard or regular expression, and filter by content, size, date, age, file attributes, and archive contents.\n- Content search reads UTF-8, UTF-16, Latin-1, and Windows-1252 text, with case-sensitive, whole-word, and NOT options.\n- Turn on Search in archives to look inside nested ZIP, TAR, and 7z entries.\n- Save a search as a reusable JSON template, or switch to indexed Spotlight search.\n\nRename many files at once\nSelect files and press Shift+Cmd+M to open Batch Rename. It shows the old and new names side by side while you type.\n- Combine search-and-replace pairs, regular expressions, case changes, and placeholders for name, range, counter, parent folder, and date.\n- Use per-folder counters, and save the rules you reuse as presets.\n- Undo restores the previous names after it checks that the files have not been modified since the rename.\n\nCompare, synchronize, and verify files\nChoose Commands > Synchronize Directories… to compare two folders recursively and review the copy and delete plan before anything changes. Press Shift+F2 to compare the folders in the two panes and highlight the differences in place.\n- The Files menu contains Split File…, Combine Files…, Compare by Content… (Option+Cmd+D) for binary and text files, and Change Attributes… (Option+Cmd+A).\n- Checksums cover CRC-32, MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-512, and BLAKE3.\n- The same menu creates symbolic links and hard links, and encodes or decodes Base64, UUE, and XXE."
+    "plainText": "Find files\nPress Cmd+F to search the active pane, the selected folders, or whole local volumes. You can match file names by wildcard or regular expression, and filter by content, size, date, age, file attributes, and archive contents.\n- Content search reads UTF-8, UTF-16, Latin-1, and Windows-1252 text, with case-sensitive, whole-word, and NOT options.\n- Turn on Search in archives to look inside nested ZIP, TAR, and 7z entries.\n- Save a search as a reusable JSON template, or switch to indexed Spotlight search.\n\nWork with search results in a pane\nAfter a search finishes, click Feed to Pane or press Cmd+Return. The active local tab shows the local matches and their parent folders. Entries inside archives stay in Find Files.\n- Mark rows and press F5 to copy or F6 to move them to the other pane. If two items would have the same name, transfer them separately.\n- Press Shift+Cmd+M to rename items in their own folders. Select folders separately from their contents.\n- Refresh to check the original paths again. Run a new search to find new matches.\n- Click Exit Search or go up to return to the tab’s folder. The results last only for this session.\nWarning: F8 acts on the original items in their respective folders.\n\nRename many files at once\nSelect files and press Shift+Cmd+M to open Batch Rename. It shows the old and new names side by side while you type.\n- Combine search-and-replace pairs, regular expressions, case changes, and placeholders for name, range, counter, parent folder, and date.\n- Use per-folder counters, and save the rules you reuse as presets.\n- Undo restores the previous names after it checks that the files have not been modified since the rename.\n\nCompare, synchronize, and verify files\nChoose Commands > Synchronize Directories… to compare two folders recursively and review the copy and delete plan before anything changes. Press Shift+F2 to compare the folders in the two panes and highlight the differences in place.\n- The Files menu contains Split File…, Combine Files…, Compare by Content… (Option+Cmd+D) for binary and text files, and Change Attributes… (Option+Cmd+A).\n- Checksums cover CRC-32, MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-512, and BLAKE3.\n- The same menu creates symbolic links and hard links, and encodes or decodes Base64, UUE, and XXE."
   },
   {
     "id": "maintenance",

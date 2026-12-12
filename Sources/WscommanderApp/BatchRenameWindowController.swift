@@ -10,7 +10,14 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         let resultText: String
     }
 
-    private var selection: [URL]
+    private var selection: [URL] {
+        didSet { showsParentFolders = Self.hasMultipleParents(selection) }
+    }
+    private var showsParentFolders: Bool
+    private static func hasMultipleParents(_ urls: [URL]) -> Bool {
+        guard let parent = urls.first?.deletingLastPathComponent() else { return false }
+        return urls.contains { $0.deletingLastPathComponent() != parent }
+    }
     private let findField = NSTextField()
     private let replaceField = NSTextField()
     private let regexToggle = NSButton(checkboxWithTitle: String(localized: "Regex", comment: "Use regular expressions to match filename text."), target: nil, action: nil)
@@ -57,11 +64,12 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     private var validationGeneration = UUID()
     private var executionGeneration = UUID()
     private(set) var isRunning = false
-    var onDidApply: (() -> Void)?
+    var onDidApply: ((BatchRenameReport) -> Void)?
     var onOpenHelp: ((HelpSectionLink) -> Void)?
 
     init(selection: [URL], undoDirectoryURL: URL? = nil, presetFileURL: URL? = nil, lastSettingsFileURL: URL? = nil) {
         self.selection = selection
+        self.showsParentFolders = Self.hasMultipleParents(selection)
         let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let base = applicationSupport.appendingPathComponent("Wscommander", isDirectory: true)
         self.undoStore = RenameUndoStore(directoryURL: undoDirectoryURL ?? base.appendingPathComponent("rename-undo", isDirectory: true))
@@ -190,7 +198,9 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
             return view
         }()
         switch identifier.rawValue {
-        case "old": cell.textField?.stringValue = preview.pair.oldName
+        case "old":
+            cell.textField?.stringValue = showsParentFolders ? preview.pair.source.path : preview.pair.oldName
+            cell.toolTip = preview.pair.source.path
         case "new": cell.textField?.stringValue = preview.pair.newName
         default: cell.textField?.stringValue = preview.resultText
         }
@@ -696,7 +706,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         NSAccessibility.post(element: status, notification: .announcementRequested, userInfo: [.announcement: status.stringValue, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         setRuleControlsEnabled(true)
         applyButton.isEnabled = false
-        onDidApply?()
+        onDidApply?(report)
     }
 
     private func progressText(_ update: BatchRenameProgress) -> String {

@@ -4,6 +4,15 @@ import UniformTypeIdentifiers
 import WscommanderCore
 import Darwin
 
+private let selectionConflictDescription: @Sendable (LocalSelectionConflict) -> String = { conflict in
+    switch conflict {
+    case .nestedItems:
+        return String(localized: "Select folders separately from their contents.")
+    case .duplicateName(let name):
+        return String(localized: "More than one item would be named “\(name)”. Rename the items or transfer them separately.")
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, UserCommandContextProvider {
     var applicationLauncher: any ExternalApplicationLaunching = WorkspaceApplicationLauncher()
@@ -268,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.setFrame(savedFrame, display: false)
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
-        operationPresenter.configurePaneOperations(PaneFileOperations(remote: locationRouter().remote))
+        operationPresenter.configurePaneOperations(PaneFileOperations(remote: locationRouter().remote, conflictDescription: selectionConflictDescription))
         operationPresenter.onActivityChange = { [weak self] in
             guard let self else { return }
             self.refreshPaneTransferControls()
@@ -697,7 +706,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 let router = locationRouter(sftpPassword: profile.protocolKind == .sftp ? password : nil)
                 leftPane.router = router
                 rightPane.router = router
-                await operationPresenter.updatePaneExecutor(PaneFileOperations(remote: router.remote))
+                await operationPresenter.updatePaneExecutor(PaneFileOperations(remote: router.remote, conflictDescription: selectionConflictDescription))
                 do {
                     try await router.remote.connect(profileID: profile.id)
                 } catch let error as RemoteFileSystemError {
@@ -1593,9 +1602,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func userCommandParameters() -> UserCommandParameters? {
-        guard case .local(let source) = activePane.navigation.location else { return nil }
+        // A virtual tab has no working directory for relative command parameters.
+        guard !activePane.isShowingSearchResults, case .local(let source) = activePane.navigation.location else { return nil }
         let target: String?
-        if case .local(let url) = otherPane.navigation.location { target = url.path }
+        if !otherPane.isShowingSearchResults, case .local(let url) = otherPane.navigation.location { target = url.path }
         else { target = nil }
         let selection = activePane.selectedEntries
         let paths = activePane.localURLs(for: selection)
@@ -1673,6 +1683,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             WindowCentering.center(searchWindowController.window, on: window)
         } else {
             let controller = SearchWindowController(root: root, commandDispatcher: commandDispatcher)
+            controller.feedHandler = { [weak self] results in
+                guard let self, activePane.showSearchResults(results) else { return false }
+                window.makeKeyAndOrderFront(nil)
+                activePane.focusTable()
+                return true
+            }
             controller.revealHandler = { [weak self] fileURL in
                 self?.activePane.reveal(fileURL)
             }
@@ -1712,7 +1728,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return
         }
         let controller = BatchRenameWindowController(selection: selection)
-        controller.onDidApply = { [weak self] in
+        controller.onDidApply = { [weak self] report in
+            self?.recordSearchRenames(report)
             self?.leftPane.refresh()
             self?.rightPane.refresh()
         }
@@ -1724,6 +1741,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         WindowCentering.center(controller.window, on: window)
         controller.window?.makeKeyAndOrderFront(self)
     }
+    private func recordSearchRenames(_ report: BatchRenameReport) {
+        var replacements: [String: URL] = [:]
+        for item in report.items where item.outcome == .completed {
+            if let source = item.source, let destination = item.destination {
+                replacements[source.standardizedFileURL.path] = destination
+            }
+        }
+        leftPane.recordSearchRenames(replacements)
+        rightPane.recordSearchRenames(replacements)
+    }
+
     @objc func undoLastMultiRename(_ sender: Any?) {
         do {
             let report = try BatchRenameWindowController.undoLast()
@@ -1737,6 +1765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 String.localizedStringWithFormat(String(localized: " Conflicts: %1$@"), conflicts.joined(separator: "  "))
             activePane.setStatus(restoredStatus + conflictStatus)
             if restored > 0 {
+                if let execution = report.execution { recordSearchRenames(execution) }
                 leftPane.refresh()
                 rightPane.refresh()
             }
@@ -2046,6 +2075,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc func createTextFile(_ sender: Any?) {
         let pane = activePane
+        guard canReceiveFiles(pane) else { return }
         guard let request = beginFileOpen(in: pane, createsFile: true) else { return }
         guard case .local(let directory) = request.location else {
             pane.setStatus(String(localized: "New text files can only be created in local folders."))
@@ -2194,7 +2224,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         persistWorkspace()
     }
 
+    private func canReceiveFiles(_ pane: PaneViewController) -> Bool {
+        guard !pane.isShowingSearchResults else {
+            activePane.setStatus(String(localized: "Exit Search in the destination pane first."))
+            return false
+        }
+        return true
+    }
+
     func copySelection() {
+        guard canReceiveFiles(otherPane) else { return }
         guard !isTerminating else { return }
         let sourcePane = activePane
         let selected = sourcePane.selectedEntries
@@ -2211,6 +2250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func moveSelection() {
+        guard canReceiveFiles(otherPane) else { return }
         guard !isTerminating else { return }
         guard activePane.currentCapabilities.contains(.write) else { activePane.setStatus(String(localized: "This location is read-only.")); return }
         let selected = activePane.selectedEntries
@@ -2238,7 +2278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         let text = otherFolder.path.hasSuffix("/") ? otherFolder.path : otherFolder.path + "/"
         let sourcePane = activePane
-        let mayUseDirectCopy = kind == .copy && !commandDispatcher.isInvokingForAutomation
+        let mayUseDirectCopy = kind == .copy && !sourcePane.isShowingSearchResults && !commandDispatcher.isInvokingForAutomation
         TransferDestinationSheet.present(
             on: window, message: message, confirmTitle: kind == .copy ? String(localized: "Copy") : String(localized: "Move"),
             text: text, selection: NSRange(location: 0, length: (text as NSString).length),
@@ -2262,7 +2302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func submitUserCopy(_ operation: PaneOperation, sourceFolder: URL, destination: TransferDestination,
                                 action: TransferDestinationSheet.Action, from sourcePane: PaneViewController) {
-        guard let readPaths = userCommandBar.captureDirectCopyPaths() else {
+        guard !sourcePane.isShowingSearchResults, let readPaths = userCommandBar.captureDirectCopyPaths() else {
             runUserTransfer(operation, action: action, from: sourcePane)
             return
         }
@@ -2287,6 +2327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func copyUsingButton(routePath: String, selection: UserCommandParameters) {
+        guard canReceiveFiles(otherPane) else { return }
         guard !isTerminating, let source = selection.sourcePath, let target = selection.targetPath else { return }
         let sourceFolder = URL(fileURLWithPath: source, isDirectory: true)
         let folder = URL(fileURLWithPath: target, isDirectory: true)
@@ -2351,6 +2392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func pasteClipboard(into pane: PaneViewController, forceMove: Bool) {
+        guard canReceiveFiles(pane) else { return }
         let pasteboard = NSPasteboard.general
         let customType = NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")
         let clipboardData = pasteboard.data(forType: customType)
@@ -2438,7 +2480,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     @objc func compareDirectories(_ sender: Any?) {
-        guard case .local(let left) = leftPane.navigation.location,
+        guard !leftPane.isShowingSearchResults, !rightPane.isShowingSearchResults,
+              case .local(let left) = leftPane.navigation.location,
               case .local(let right) = rightPane.navigation.location else {
             activePane.setStatus(String(localized: "Compare Directories is available only for local directories."))
             return
@@ -2486,6 +2529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
 
     func packSelection() {
+        guard canReceiveFiles(otherPane) else { return }
         let entries = activePane.selectedEntries
         guard !entries.isEmpty else {
             activePane.setStatus(String(localized: "Select one or more items to pack."))
@@ -2516,6 +2560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func unpackSelection() {
+        guard canReceiveFiles(otherPane) else { return }
         let archives = activePane.selectedEntries.compactMap { entry -> PaneEntryReference? in
             guard case .local(let url) = entry.reference, ArchiveFormat.isArchiveFilename(url) else { return nil }
             return .archive(archiveURL: url, path: "")
@@ -2684,6 +2729,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let panes = [leftPane, rightPane].compactMap { $0 }
         let origin = panes.first { $0.showsRenameOrigin(tab: tab, location: location) }
         if item.outcome == .completed, let destination = item.destination {
+            if case .local(let source) = item.source, case .local(let renamed) = destination {
+                for pane in panes { pane.recordSearchRenames([source.standardizedFileURL.path: renamed]) }
+            }
             origin?.refreshAfterRename(selecting: destination)
             let parent: PaneLocation = switch destination {
             case .local(let url): .local(url.deletingLastPathComponent().standardizedFileURL)
@@ -2692,7 +2740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             case .remote(let profile, let path):
                 .remote(profileID: profile, path: (path as NSString).deletingLastPathComponent)
             }
-            for pane in panes where pane !== origin && pane.navigation.location == parent && !pane.isListingInProgress {
+            for pane in panes where pane !== origin && (pane.navigation.location == parent || pane.isShowingSearchResults) && !pane.isListingInProgress {
                 pane.refresh(origin: .ambient)
             }
         } else if case .failed(let message) = item.outcome {
@@ -2828,6 +2876,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return
         }
         let references = selected.map(\.reference)
+        if let conflict = LocalSelectionConflict.check(.delete(references)) {
+            activePane.setStatus(selectionConflictDescription(conflict))
+            return
+        }
         let settings = settingsCoordinator.settings
         let localPane: Bool
         if case .local = activePane.navigation.location { localPane = true } else { localPane = false }
@@ -2961,7 +3013,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func deleteName(_ reference: PaneEntryReference) -> String {
         switch reference {
-        case .local(let url): url.lastPathComponent
+        case .local(let url): activePane.isShowingSearchResults ? url.path : url.lastPathComponent
         case .archive(_, let path), .remote(_, let path): (path as NSString).lastPathComponent
         }
     }

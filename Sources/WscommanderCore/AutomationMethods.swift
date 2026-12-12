@@ -418,7 +418,7 @@ public enum AutomationCommandPolicy: String, Sendable {
     static let otherDeniedCommands: Set<String> = renderingCommands.union([
         "application.quit", "application.onboarding", "application.checkForUpdates", "window.close", "settings.open", "navigation.openHotlist",
         "file.inspect", "file.edit", "file.revealFinder",
-        "search.openResult", "directoryChooser.choose", "directoryChooser.cancel",
+        "search.openResult", "search.feedToPane", "directoryChooser.choose", "directoryChooser.cancel",
         "net.connectServer", "net.disconnect", "remote.connect", "remote.connectSaved", "remote.disconnect",
         "file.openTerminal", "file.share",
         "pane.leftVolumeMenu", "pane.rightVolumeMenu", "pane.open", "view.themeMenu",

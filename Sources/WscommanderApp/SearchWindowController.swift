@@ -64,6 +64,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     var revealHandler: ((URL) -> Void)? {
         didSet { revealButton.title = revealHandler == nil ? String(localized: "Reveal in Finder", comment: "Reveal a search result in Finder.") : String(localized: "Reveal in Pane", comment: "Reveal a search result in the active pane.") }
     }
+    var feedHandler: ((SearchPaneResults) -> Bool)?
+    private let feedButton = NSButton(title: String(localized: "Feed to Pane"), target: nil, action: nil)
+    private var completedResults: SearchPaneResults?
     var revealArchiveHandler: ((URL, String, String) -> Void)?
     var onOpenHelp: ((HelpSectionLink) -> Void)?
     private let status = NSTextField(labelWithString: String(localized: "Enter a query to search this folder and its descendants.", comment: "Initial search status prompt."))
@@ -106,17 +109,26 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     init(root: URL, commandDispatcher: CommandDispatcher) {
         self.root = root.standardizedFileURL
         self.commandDispatcher = commandDispatcher
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 520), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let window = SearchWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 520), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = String(localized: "Search", comment: "Search window title.")
         window.minSize = NSSize(width: 830, height: 380)
         super.init(window: window)
         window.delegate = self
+        window.commandDispatcher = commandDispatcher
         table.routeCommand = { [weak commandDispatcher] event in
             commandDispatcher?.route(event, scope: .search) ?? false
         }
         commandDispatcher.register("search.openResult", handler: { [weak self] sender in
             self?.openSelectedResult(sender as? Int)
         }, validator: { [weak self] in self?.hasSelectedResult == true })
+        commandDispatcher.register("search.feedToPane", handler: { [weak self] _ in
+            guard let self, let completedResults else { return }
+            if feedHandler?(completedResults) == true {
+                self.window?.orderOut(nil)
+            } else {
+                status.stringValue = String(localized: "Choose a local pane for the search results.")
+            }
+        }, validator: { [weak self] in self?.feedButton.isEnabled == true && self?.window?.isVisible == true })
         buildInterface()
         setSearching(false)
         if let criteria = try? SearchTemplateStore.applicationSupportStore().loadLast() {
@@ -131,6 +143,10 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         guard self.root != root.standardizedFileURL else { return }
         searchGeneration = UUID()
         cancelSearch()
+        completedResults = nil
+        feedButton.isEnabled = false
+        results.removeAll()
+        table.reloadData()
         self.root = root.standardizedFileURL
         status.stringValue = String(localized: "Search root: \(self.root.path)", comment: "Search status with the root folder path.")
     }
@@ -246,6 +262,11 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         revealButton.target = self
         revealButton.action = #selector(goToFile(_:))
         revealButton.setAccessibilityIdentifier("search-go-to-file")
+        feedButton.target = self
+        feedButton.action = #selector(feedToPane(_:))
+        feedButton.setAccessibilityIdentifier("search-feed-to-pane")
+        feedButton.setAccessibilityLabel(feedButton.title)
+        feedButton.toolTip = String(localized: "Show local results in the active pane. Archive entries stay in Find Files.")
         cancelButton.title = String(localized: "Stop", comment: "Stop the current search.")
         cancelButton.target = self
         cancelButton.action = #selector(cancelSearchAction(_:))
@@ -286,7 +307,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             ageUnitChoice
         ])
         let attributesRow = row([hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton])
-        let optionsRow = row([modeChoice, progress, cancelButton, revealButton, templateButton, loadTemplateButton, helpButton])
+        let optionsRow = row([modeChoice, progress, cancelButton, templateButton, loadTemplateButton, helpButton])
         let archivesRow = row([searchArchivesButton])
         let generalStack = NSStackView(views: [queryRow, textRow, contentOptions, archivesRow])
         generalStack.orientation = .vertical
@@ -320,7 +341,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
-        let stack = NSStackView(views: [tabs, optionsRow, status, scroll])
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let resultActions = row([status, revealButton, feedButton])
+        let stack = NSStackView(views: [tabs, optionsRow, resultActions, scroll])
         stack.orientation = .vertical
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -329,7 +352,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         window?.defaultButtonCell = searchButton.cell as? NSButtonCell
         window?.initialFirstResponder = queryField
         let tabStrips = tabs.subviews.compactMap { $0 as? NSSegmentedControl }
-        let keyControls: [NSView] = [queryField] + tabStrips + [rootChoice, regexNameButton, contentEnabledButton, contentField, notContainingButton, nameRegexField, caseSensitiveButton, wholeWordsButton, contentRegexButton, encodingChoice, searchButton, modeChoice, depthField, minimumSizeField, maximumSizeField, sizeUnitChoice, modifiedAfterField, modifiedBeforeField, notOlderField, ageUnitChoice, hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton, searchArchivesButton, templateButton, loadTemplateButton, helpButton, table, cancelButton, revealButton]
+        let keyControls: [NSView] = [queryField] + tabStrips + [rootChoice, regexNameButton, contentEnabledButton, contentField, notContainingButton, nameRegexField, caseSensitiveButton, wholeWordsButton, contentRegexButton, encodingChoice, searchButton, modeChoice, depthField, minimumSizeField, maximumSizeField, sizeUnitChoice, modifiedAfterField, modifiedBeforeField, notOlderField, ageUnitChoice, hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton, searchArchivesButton, templateButton, loadTemplateButton, helpButton, table, cancelButton, revealButton, feedButton]
         for (current, next) in zip(keyControls, keyControls.dropFirst()) { current.nextKeyView = next }
         keyControls.last?.nextKeyView = queryField
         NSLayoutConstraint.activate([
@@ -394,6 +417,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         searchArchivesButton.isEnabled = !searching && modeChoice.selectedSegment == 0
         searchButton.isEnabled = !searching
         cancelButton.isEnabled = searching
+        feedButton.isEnabled = !searching && completedResults?.urls.isEmpty == false && feedHandler != nil
         if searching {
             progress.startAnimation(nil)
             announce(String(localized: "Search started.", comment: "Announcement when a file search begins."))
@@ -420,6 +444,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         searchTask?.cancel()
         progressRelay.finish()
         searchGeneration = generation
+        completedResults = nil
         results = []
         table.reloadData()
         setSearching(true)
@@ -440,6 +465,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 let report: DirectorySearchReport
                 var metadata: [URL: SearchResultMetadata]
                 var skippedArchiveEntries = 0
+                let localHits: [URL]
                 if indexed {
                     let indexedResults = try await SpotlightDirectorySearcher().search(request) { update in
                         relay.submit(update) { [weak self] progress in
@@ -451,6 +477,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                     }
                     report = indexedResults.report
                     metadata = indexedResults.metadata
+                    localHits = report.results.map(\.url)
                 } else {
                     let worker = Task.detached(priority: .userInitiated) {
                         try SearchCriteria.walk(roots: roots, criteria: criteria) { update in
@@ -475,7 +502,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                             }
                         }
                     }
-                    (report, metadata) = try await withTaskCancellationHandler {
+                    (report, metadata, localHits) = try await withTaskCancellationHandler {
                         let walk = try await worker.value
                         var metadata: [URL: SearchResultMetadata] = [:]
                         skippedArchiveEntries = walk.skippedLargeArchiveEntries
@@ -492,7 +519,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                             skippedBinaryFiles: 0,
                             skippedLargeFiles: 0
                         )
-                        return (report, metadata)
+                        return (report, metadata, walk.matches.compactMap { $0.isArchiveMember ? nil : $0.url })
                     } onCancel: {
                         worker.cancel()
                     }
@@ -508,6 +535,8 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                         modifiedAt: itemMetadata?.modifiedAt
                     )
                 }
+                completedResults = SearchPaneResults(query: patterns.isEmpty ? "*" : patterns,
+                                                     roots: indexed ? [searchRoot] : roots, urls: localHits)
                 table.reloadData()
                 setSearching(false)
                 let method = indexed ? String(localized: "Indexed results (eventually consistent)", comment: "Description of results from Spotlight search.") : String(localized: "Complete results", comment: "Description of complete filesystem results.")
@@ -708,8 +737,12 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         catch { status.stringValue = String(localized: "Could not remember search criteria: \(error.localizedDescription)", comment: "Error status when saving the last used search criteria.") }
     }
 
+    @objc private func feedToPane(_ sender: Any?) {
+        _ = commandDispatcher.invoke("search.feedToPane")
+    }
+
     @objc private func goToFile(_ sender: Any?) {
-        reveal(results[table.selectedRow].url)
+        openSelectedResult()
     }
     private func reveal(_ resultURL: URL) {
         let path = resultURL.path
@@ -746,6 +779,18 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         _ = commandDispatcher.invoke("search.openResult", sender: clickedRow)
     }
 
+}
+
+/// Keep plain Return on the default Search button while the query field has focus.
+private final class SearchWindow: NSWindow {
+    weak var commandDispatcher: CommandDispatcher?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let commandDispatcher, let binding = AppKitKeyBindingAdapter.binding(for: event, scope: .search),
+           commandDispatcher.effectiveBindings(for: "search.feedToPane").contains(binding),
+           commandDispatcher.invoke("search.feedToPane", sender: event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 private final class SearchResultsTableView: NSTableView {

@@ -17,6 +17,7 @@ struct PanePresentationSnapshot {
     let settings: PanelSettings
     let mode: PaneViewMode
     let isBranchView: Bool
+    var isSearchResults = false
     let rowHeight: CGFloat
     var columnLayouts = PaneColumnLayouts()
     let metadataValue: (PaneEntry, PaneColumn) -> String
@@ -64,6 +65,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     private var configuredLocation: PaneLocation?
     private var configuredLayout: PaneColumnLayout?
     private var configuredBranchView = false
+    private var configuredSearchResults = false
     private var configuredDateFormat: PanelDateFormat?
     private var configuredCustomDateFormat: String?
     private(set) var metadataColumns: Set<PaneColumn> = []
@@ -189,7 +191,8 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         tableView.setAccessibilityIdentifier("\(snapshot.paneID)-pane-table")
         tableView.rowHeight = snapshot.rowHeight
         let layout = snapshot.columnLayout
-        if configuredLocation != snapshot.location || configuredLayout != layout || configuredBranchView != snapshot.isBranchView {
+        if configuredLocation != snapshot.location || configuredLayout != layout
+            || configuredBranchView != snapshot.isBranchView || configuredSearchResults != snapshot.isSearchResults {
             configureColumns(snapshot, layout: layout)
         } else {
             if configuredDateFormat != snapshot.settings.dateFormat || configuredCustomDateFormat != snapshot.settings.customDateFormat {
@@ -322,11 +325,20 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             tableView.addTableColumn(column)
             return column
         }()
-        pathColumn.isHidden = !snapshot.isBranchView
+        pathColumn.isHidden = !snapshot.isBranchView && !snapshot.isSearchResults
+        if snapshot.isSearchResults {
+            // Keep the disambiguating folder in view even with a narrow pane.
+            let nameIndex = tableView.column(withIdentifier: .init("name"))
+            let pathIndex = tableView.column(withIdentifier: pathIdentifier)
+            if nameIndex >= 0, nameIndex + 1 < pathIndex {
+                tableView.moveColumn(pathIndex, toColumn: nameIndex + 1)
+            }
+        }
         tableView.headerView?.menu = buildColumnMenu(snapshot, layout: layout)
         configuredLocation = snapshot.location
         configuredLayout = layout
         configuredBranchView = snapshot.isBranchView
+        configuredSearchResults = snapshot.isSearchResults
         fitColumns(layout, in: snapshot.location)
         updateDateFormatter(dateOnly: usesDateOnlyFormat, settings: snapshot.settings)
         configuredDateFormat = snapshot.settings.dateFormat
@@ -397,7 +409,8 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         isTrackingHeader = false
 
         guard let current = self.snapshot else { return }
-        if headerEditInvalidated || current.location != snapshot.location || current.isBranchView != snapshot.isBranchView {
+        if headerEditInvalidated || current.location != snapshot.location
+            || current.isBranchView != snapshot.isBranchView || current.isSearchResults != snapshot.isSearchResults {
             preservingSelection { configureColumns(current, layout: current.columnLayout) }
             updateResponsiveColumns(windowWidth: tableView.window?.frame.width ?? .greatestFiniteMagnitude)
             return
@@ -462,6 +475,10 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
 
     func sortByClickedColumn(_ tableColumn: NSTableColumn) {
         let key = tableColumn.identifier.rawValue
+        if key == "path", snapshot?.isSearchResults == true {
+            onSort?(.location)
+            return
+        }
         let sortKey = key == "modified" ? SortColumn.date.rawValue : key
         guard let column = SortColumn(rawValue: sortKey) else { return }
         onSort?(column)
@@ -545,6 +562,8 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             cell.textField?.font = monospacedDigitRowFont
         case "path":
             cell.textField?.stringValue = snapshot.branchPaths[entry.id] ?? ""
+            cell.toolTip = snapshot.branchPaths[entry.id]
+            cell.textField?.lineBreakMode = .byTruncatingMiddle
             cell.textField?.font = regularRowFont
         case "attributes":
             cell.textField?.stringValue = entry.attributes ?? ""

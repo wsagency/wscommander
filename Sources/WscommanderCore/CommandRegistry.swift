@@ -335,6 +335,7 @@ public enum BuiltInCommands {
         command("pane.markCurrent", "Mark Current Entry", .mark, [.palette], tc: [key(.insert), key(.help)]),
         command("pane.invertSelection", "Invert Selection", .mark, [.palette], tc: [key(.keypadMultiply)]),
         command("pane.quickSearch", "Quick Search", .pane, [.palette]),
+        command("search.feedToPane", "Feed to Pane", .search, [.palette], tc: [key(.returnKey, [.command], .search)]),
         command("search.openResult", "Open Search Result", .search, [.palette], tc: [key(.returnKey, [], .search), key(.keypadEnter, [], .search)]),
         command("settings.open", "Settings…", .settings, app, menu: ["App"], tc: [key(.character(","), [.command])], mac: [key(.character(","), [.command])]),
         command("commandPalette.show", "Show Command Palette", .settings, [.menu], menu: ["Navigate"], tc: [key(.character("k"), [.command]), key(.character("p"), [.command, .shift])], mac: [key(.character("k"), [.command]), key(.character("p"), [.command, .shift])]),

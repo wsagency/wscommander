@@ -372,6 +372,20 @@ public enum HelpCatalog {
                     ]
                 ),
                 HelpSection(
+                    heading: "Work with search results in a pane",
+                    anchor: "work-with-search-results-in-a-pane",
+                    body: "After a search finishes, click Feed to Pane or press Cmd+Return. The active local tab shows the local matches and their parent folders. Entries inside archives stay in Find Files.",
+                    bullets: [
+                        "Mark rows and press F5 to copy or F6 to move them to the other pane. If two items would have the same name, transfer them separately.",
+                        "Press Shift+Cmd+M to rename items in their own folders. Select folders separately from their contents.",
+                        "Refresh to check the original paths again. Run a new search to find new matches.",
+                        "Click Exit Search or go up to return to the tab’s folder. The results last only for this session."
+                    ],
+                    callouts: [
+                        HelpCallout(kind: .warning, text: "F8 acts on the original items in their respective folders.")
+                    ]
+                ),
+                HelpSection(
                     heading: "Rename many files at once",
                     anchor: "rename-many-files-at-once",
                     body: "Select files and press Shift+Cmd+M to open Batch Rename. It shows the old and new names side by side while you type.",

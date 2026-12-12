@@ -58,6 +58,7 @@ final class PaneTabStripAdapter: NSObject {
     }
 
     func render(navigations: [PaneNavigation], activeIndex: Int,
+                titleOverride: (Int) -> String? = { _ in nil },
                 displayString: (PaneLocation) -> String,
                 toolTip: ((PaneLocation) -> String)? = nil) {
         self.activeIndex = activeIndex
@@ -67,9 +68,10 @@ final class PaneTabStripAdapter: NSObject {
         }
         tabButtons.removeAll(keepingCapacity: true)
         for (index, navigation) in navigations.enumerated() {
-            let path = displayString(navigation.location)
-            let resolvedToolTip = toolTip?(navigation.location) ?? path
-            let button = PaneTabButton(title: navigation.location.displayTitle,
+            let title = titleOverride(index)
+            let path = title ?? displayString(navigation.location)
+            let resolvedToolTip = title ?? toolTip?(navigation.location) ?? path
+            let button = PaneTabButton(title: title ?? navigation.location.displayTitle,
                                        target: self, action: #selector(selectTab(_:)))
             button.tag = index
             button.bezelStyle = theme.usesNativeStyle ? .accessoryBar : .texturedRounded

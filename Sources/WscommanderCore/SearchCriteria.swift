@@ -154,9 +154,11 @@ public struct SearchMatch: Sendable, Equatable, Identifiable {
     public let size: UInt64
     public let modifiedAt: Date
 
+    public let isArchiveMember: Bool
     public var id: URL { url }
 
-    public init(url: URL, name: String, isDirectory: Bool, isSymbolicLink: Bool, size: UInt64, modifiedAt: Date) {
+    public init(url: URL, name: String, isDirectory: Bool, isSymbolicLink: Bool, size: UInt64, modifiedAt: Date, isArchiveMember: Bool = false) {
+        self.isArchiveMember = isArchiveMember
         self.url = url
         self.name = name
         self.isDirectory = isDirectory
@@ -561,7 +563,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                     }
                     if found {
                         let match = SearchMatch(url: resultURL, name: name, isDirectory: entry.isDirectory,
-                                                isSymbolicLink: entry.isSymbolicLink, size: size, modifiedAt: modified)
+                                                isSymbolicLink: entry.isSymbolicLink, size: size, modifiedAt: modified, isArchiveMember: true)
                         matches.append(match)
                         progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: resultURL, match: match))
                     } else {
