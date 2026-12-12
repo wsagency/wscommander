@@ -491,6 +491,28 @@ final class OperationUndoJournalTests: XCTestCase {
         }
     }
 
+    func testCombinedSearchBatchAcrossFoldersDoesNotOfferPartialUndo() async throws {
+        let prior = try file("prior")
+        try journal.record(await run(.rename(source: prior, destination: root.appendingPathComponent("renamed"))))
+        let previous = try XCTUnwrap(journal.latest)
+        var items: [FileOperationItemResult] = []
+        for name in ["left", "right"] {
+            let folder = try folder(name)
+            let source = folder.appendingPathComponent("old")
+            try payload.write(to: source)
+            let report = BatchRenameExecutor().execute(.init(pairs: [.init(source: source, newName: "new")]))
+            XCTAssertNotNil(report.items.first?.undoReceipt)
+            items += report.items
+        }
+        try journal.record(BatchRenameReport(items: items, validationIssues: [], wasCancelled: false))
+        XCTAssertEqual(journal.latest, previous)
+        XCTAssertEqual(try OperationUndoJournal(fileURL: fileURL).latest, previous)
+        try await undo(.rename)
+        for name in ["left", "right"] {
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(name + "/new")), payload)
+        }
+    }
+
     func testRolledBackBatchUndoCanRetryAfterRemovingCollisionAndReopening() async throws {
         let a = try file("a"), b = try file("b")
         let second = Data("second".utf8), unrelated = Data("unrelated".utf8)

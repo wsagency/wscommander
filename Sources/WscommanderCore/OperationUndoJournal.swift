@@ -80,8 +80,17 @@ public struct OperationUndoJournal {
     public mutating func record(_ report: BatchRenameReport) throws {
         let changed = report.items.filter { $0.source?.path != $0.destination?.path }
         let receipts = changed.compactMap(\.undoReceipt)
-        // Never undo just one side of a swap.
-        if receipts.count == changed.count { try append(receipts) }
+        // The staging executor validates one directory. A combined search
+        // result must never borrow the first folder's identity or offer a
+        // partial inverse. Preserve the previous transaction instead.
+        guard receipts.count == changed.count, let first = receipts.first else { return }
+        let folder = first.current.deletingLastPathComponent().standardizedFileURL
+        guard receipts.allSatisfy({
+            $0.parent == first.parent && $0.originalParent == first.parent &&
+            $0.current.deletingLastPathComponent().standardizedFileURL == folder &&
+            $0.original.deletingLastPathComponent().standardizedFileURL == folder
+        }) else { return }
+        try append(receipts)
     }
 
     private mutating func append(_ items: [UndoReceipt]) throws {
